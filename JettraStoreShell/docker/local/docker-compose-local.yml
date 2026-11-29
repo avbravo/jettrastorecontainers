@@ -1,0 +1,49 @@
+# ==============================================================================
+# JettraStoreShell - Docker Compose con Imagen Local (Bajo Consumo RAM/CPU)
+# Archivo: docker/local/docker-compose-local.yml
+#
+# Prerrequisito: compilar el Uber JAR con `mvn clean package` en JettraStoreShell/
+# Ejecución interactiva:
+#   docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
+# Conexión a un clúster remoto:
+#   CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+#   docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
+# ==============================================================================
+services:
+  jettra-shell:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    pull_policy: build
+    image: ${JETTRA_SHELL_LOCAL_IMAGE:-jettrastoreshell:1.0-SNAPSHOT}
+    container_name: ${JETTRA_SHELL_CONTAINER_NAME:-jettra-shell-local}
+    network_mode: host
+    stdin_open: true
+    tty: true
+    restart: "no"
+    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
+    mem_reservation: 48m
+    cpus: ${JETTRA_SHELL_CPUS:-0.5}
+    environment:
+      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
+      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
+      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
+      - JETTRA_HOST=${JETTRA_HOST:-127.0.0.1}
+      - JETTRA_PORT=${JETTRA_PORT:-50001}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
+    volumes:
+      - jettra_shell_local_data:/home/jettra/.jettra
+      - jettra_shell_local_config:/app/config
+      - jettra_shell_local_state:/app/cluster-state
+
+volumes:
+  jettra_shell_local_data:
+    name: jettra_shell_local_data
+    driver: local
+  jettra_shell_local_config:
+    name: jettra_shell_local_config
+    driver: local
+  jettra_shell_local_state:
+    name: jettra_shell_local_state
+    driver: local

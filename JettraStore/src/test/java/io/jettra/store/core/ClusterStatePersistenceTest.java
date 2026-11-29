@@ -171,22 +171,20 @@ public class ClusterStatePersistenceTest {
                 "Dockerfile debe aplicar cluster.conf/cluster.config condicionalmente solo al nodo PRIMARY");
 
         Path composeMultiPath = java.util.List.of(
+                        Path.of("docker/docker-compose-cluster-nodes.yml"),
                         Path.of("docker/local/docker-compose-local-all-nodes.yml"),
-                        Path.of("docker/local/docker-compose-lodal-all-nodes.yml"),
-                        Path.of("docker/local/docker-compose-all-nodes.yml"),
                         Path.of("docker/docker-compose.yml"),
                         Path.of("docker-compose.yml"))
                 .stream().filter(Files::exists).findFirst()
-                .orElse(Path.of("docker/local/docker-compose-local-all-nodes.yml"));
+                .orElse(Path.of("docker/docker-compose-cluster-nodes.yml"));
         String composeMulti = Files.readString(composeMultiPath, StandardCharsets.UTF_8);
-        assertTrue(composeMulti.contains("jettra_state_node01:/jettra/cluster-state"));
-        assertTrue(composeMulti.contains("jettra_state_node02:/jettra/cluster-state"));
-        assertTrue(composeMulti.contains("jettra_state_node03:/jettra/cluster-state"));
+        assertTrue(composeMulti.contains(":/jettra/cluster-state"));
         assertTrue(composeMulti.contains("CLUSTER_NODE_IP="));
         assertTrue(composeMulti.contains("CLUSTER_NODE_GRPC_PORT="));
         assertTrue(composeMulti.contains("CLUSTER_NODE_REST_PORT="));
+        assertTrue(composeMulti.contains("avbravo/jettrastore:1.0-SNAPSHOT"));
 
-        // Verificar que los servicios SECONDARY en docker-compose local all-nodes no montan cluster.config/cluster.conf
+        // Verificar que los servicios SECONDARY en docker/docker-compose-cluster-nodes.yml no montan cluster.config
         int node2Idx = composeMulti.indexOf("\n  jettra-node-02:");
         assertTrue(node2Idx > 0, "Debe existir servicio jettra-node-02");
         String secondaryBlock = composeMulti.substring(node2Idx);
@@ -195,27 +193,9 @@ public class ClusterStatePersistenceTest {
         assertFalse(secondaryBlock.contains("/jettra/config/cluster.config"),
                 "Los nodos SECONDARY no deben montar cluster.config/cluster.conf");
 
-        // Verificar docker/hub/docker-compose-hub-all-node.yml (1 PRIMARY con cluster.config + 2 SECONDARY sin cluster.config)
-        Path hubAllPath = Path.of("docker/hub/docker-compose-hub-all-node.yml");
-        assertTrue(Files.exists(hubAllPath), "Debe existir docker/hub/docker-compose-hub-all-node.yml");
-        String hubAllYaml = Files.readString(hubAllPath, StandardCharsets.UTF_8);
-        assertTrue(hubAllYaml.contains("avbravo/jettrastore:1.0-SNAPSHOT"));
-        assertTrue(hubAllYaml.contains("jettra_hub_state_node01:/jettra/cluster-state"));
-        assertTrue(hubAllYaml.contains("jettra_hub_state_node02:/jettra/cluster-state"));
-        assertTrue(hubAllYaml.contains("jettra_hub_state_node03:/jettra/cluster-state"));
-        int hubNode2Idx = hubAllYaml.indexOf("\n  jettra-node-02:");
-        assertTrue(hubNode2Idx > 0, "docker-compose-hub-all-node.yml debe definir jettra-node-02");
-        String hubSecBlock = hubAllYaml.substring(hubNode2Idx);
-        assertFalse(hubSecBlock.contains("JETTRA_CLUSTER_CONFIG_PATH"),
-                "SECONDARY en docker-compose-hub-all-node.yml no debe definir JETTRA_CLUSTER_CONFIG_PATH");
-        assertFalse(hubSecBlock.contains("/jettra/config/cluster.config"),
-                "SECONDARY en docker-compose-hub-all-node.yml no debe montar cluster.config");
-
         for (Path composePath : java.util.List.of(
-                Path.of("docker/local/docker-compose-local-one-node.yml"),
-                Path.of("docker/local/docker-compose-local-all-nodes.yml"),
-                Path.of("docker/hub/docker-compose-hub-one-node.yml"),
-                Path.of("docker/hub/docker-compose-hub-all-node.yml"))) {
+                Path.of("docker/docker-compose-one-node.yml"),
+                Path.of("docker/docker-compose-cluster-nodes.yml"))) {
             assertTrue(Files.exists(composePath), "Debe existir " + composePath);
             String yaml = Files.readString(composePath, StandardCharsets.UTF_8);
             assertTrue(yaml.contains("CLUSTER_NODE_IP="), composePath + " debe pasar CLUSTER_NODE_IP");
@@ -227,8 +207,15 @@ public class ClusterStatePersistenceTest {
                     composePath + " debe montar volumen persistente en /jettra/cluster-state");
         }
 
+        // Verificar script/generate-docker-image-to-dockerhub.sh
+        assertTrue(Files.exists(Path.of("script/generate-docker-image-to-dockerhub.sh")),
+                "Debe existir script/generate-docker-image-to-dockerhub.sh");
+
         // RF-41: Verificar que guide/book.md integra dockerhub.md y enlaza imágenes válidas en guide/images/
         String bookMd = Files.readString(Path.of("guide/book.md"), StandardCharsets.UTF_8);
+        assertTrue(bookMd.contains("docker-compose-cluster-nodes.yml"), "guide/book.md debe documentar docker-compose-cluster-nodes.yml");
+        assertTrue(bookMd.contains("docker-compose-one-node.yml"), "guide/book.md debe documentar docker-compose-one-node.yml");
+        assertTrue(bookMd.contains("generate-docker-image-to-dockerhub.sh"), "guide/book.md debe documentar generate-docker-image-to-dockerhub.sh");
         for (String img : java.util.List.of(
                 "00-createrepository.png", "01-datosrepository.png", "02-datosgenerales.png",
                 "03-images.png", "04-creartag.png", "05-tag.png", "06-pull.png")) {
@@ -432,23 +419,22 @@ public class ClusterStatePersistenceTest {
         assertEquals(0, bashCheck.waitFor(), "script/start-node.sh debe tener sintaxis bash válida");
 
         Path storeComposePath = java.util.List.of(
+                        Path.of("docker/docker-compose-cluster-nodes.yml"),
                         Path.of("docker/local/docker-compose-local-all-nodes.yml"),
-                        Path.of("docker/local/docker-compose-lodal-all-nodes.yml"),
-                        Path.of("docker/local/docker-compose-all-nodes.yml"),
                         Path.of("docker/docker-compose.yml"))
                 .stream().filter(Files::exists).findFirst()
-                .orElse(Path.of("docker/local/docker-compose-local-all-nodes.yml"));
+                .orElse(Path.of("docker/docker-compose-cluster-nodes.yml"));
         String storeCompose = Files.readString(storeComposePath, StandardCharsets.UTF_8);
-        assertTrue(storeCompose.contains("JETTRA_CLUSTER_CONFIG_PATH=/jettra/config/cluster.config"));
-        assertTrue(storeCompose.contains("jettra_state_node01:/jettra/cluster-state"));
-        assertTrue(storeCompose.contains("jettra_state_node02:/jettra/cluster-state"));
-        assertTrue(storeCompose.contains("jettra_state_node03:/jettra/cluster-state"));
+        assertTrue(storeCompose.contains("JETTRA_CLUSTER_CONFIG_PATH="));
+        assertTrue(storeCompose.contains("jettra_hub_state_node01:/jettra/cluster-state"));
+        assertTrue(storeCompose.contains("jettra_hub_state_node02:/jettra/cluster-state"));
+        assertTrue(storeCompose.contains("jettra_hub_state_node03:/jettra/cluster-state"));
 
         Path hubComposePath = java.util.List.of(
-                        Path.of("docker/hub/docker-compose-hub-one-node.yml"),
-                        Path.of("docker/hub/docker-compose-hub.yml"))
+                        Path.of("docker/docker-compose-one-node.yml"),
+                        Path.of("docker/hub/docker-compose-hub-one-node.yml"))
                 .stream().filter(Files::exists).findFirst()
-                .orElse(Path.of("docker/hub/docker-compose-hub-one-node.yml"));
+                .orElse(Path.of("docker/docker-compose-one-node.yml"));
         String hubCompose = Files.readString(hubComposePath, StandardCharsets.UTF_8);
         assertTrue(hubCompose.contains("JETTRA_CLUSTER_CONFIG_PATH=${JETTRA_CLUSTER_CONFIG_PATH:-}"));
         assertTrue(hubCompose.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state"));
@@ -624,10 +610,11 @@ public class ClusterStatePersistenceTest {
         assertTrue(dockerfile.contains("-Dcluster.node.rest.port="));
 
         Path hubComposeRf37 = java.util.List.of(
+                        Path.of("docker/docker-compose-one-node.yml"),
                         Path.of("docker/hub/docker-compose-hub-one-node.yml"),
                         Path.of("docker/hub/docker-compose-hub.yml"))
                 .stream().filter(Files::exists).findFirst()
-                .orElse(Path.of("docker/hub/docker-compose-hub-one-node.yml"));
+                .orElse(Path.of("docker/docker-compose-one-node.yml"));
         String hubCompose = Files.readString(hubComposeRf37, StandardCharsets.UTF_8);
         assertTrue(hubCompose.contains("CLUSTER_NODE_IP="));
         assertTrue(hubCompose.contains("CLUSTER_NODE_GRPC_PORT="));

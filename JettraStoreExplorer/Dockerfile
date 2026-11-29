@@ -13,11 +13,12 @@ RUN rm -f /staging/original-JettraStoreExplorer-*.jar && \
     elif [ -f /staging/JettraStoreExplorer-*.jar ]; then \
         mv /staging/JettraStoreExplorer-*.jar /staging/JettraStoreExplorer.jar; \
     fi && \
+    test -f /staging/JettraStoreExplorer.jar && \
     chmod +x /staging/start.sh
 
 FROM bellsoft/liberica-runtime-container:jre-25-stream-musl
 LABEL maintainer="Jettra Ecosystem <dev@jettra.io>"
-LABEL description="JettraStoreExplorer - Consola Web Multimodelo de bajo consumo para JettraStore"
+LABEL description="JettraStoreExplorer - Consola Web Multimodelo de bajo consumo para JettraStore (Java 25+)"
 
 RUN if command -v apk > /dev/null; then \
         apk add --no-cache curl ca-certificates tzdata && rm -rf /var/cache/apk/* /tmp/*; \
@@ -34,6 +35,7 @@ COPY --from=packager --chown=1000:1000 /staging/JettraStoreExplorer.jar /app/Jet
 COPY --from=packager --chown=1000:1000 /staging/config/microprofile-config.properties /app/config/microprofile-config.properties
 COPY --from=packager --chown=1000:1000 /staging/start.sh /app/start.sh
 
+# Flags Java 25+ (Generational ZGC por defecto en -XX:+UseZGC + Compact Object Headers)
 ENV SERVER_HOST=0.0.0.0 \
     SERVER_PORT=8085 \
     STORAGE_MODE=OFF_HEAP \
@@ -42,7 +44,7 @@ ENV SERVER_HOST=0.0.0.0 \
     JETTRA_CONNECTION_CONFIG_DIR=/app/config \
     JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state \
     CLUSTER_IP_NODES=127.0.0.1:50001 \
-    JAVA_TOOL_OPTIONS="-XX:+UseContainerSupport -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2 -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders -XX:MaxRAMPercentage=70.0 --enable-preview --enable-native-access=ALL-UNNAMED" \
+    JAVA_TOOL_OPTIONS="-XX:+UseContainerSupport -XX:+UseZGC -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders -XX:CICompilerCount=2 -XX:MaxRAMPercentage=70.0 --enable-preview --enable-native-access=ALL-UNNAMED" \
     JAVA_OPTS="-Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m"
 
 EXPOSE 8085
@@ -50,8 +52,8 @@ EXPOSE 8085
 VOLUME ["/app/memory", "/app/config", "/app/cluster-state"]
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=8s --retries=3 \
-    CMD curl -fsS http://localhost:${SERVER_PORT}/health || exit 1
+    CMD curl -fsS http://localhost:${SERVER_PORT:-8085}/health || exit 1
 
 USER 1000:1000
 
-ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\"; exec java $JAVA_OPTS -Dmicroprofile.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.explorer.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state} -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-127.0.0.1:50001} -jar /app/JettraStoreExplorer.jar \"$@\"", "--"]
+ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\"; exec java $JAVA_OPTS -Dserver.host=${SERVER_HOST:-0.0.0.0} -Dserver.port=${SERVER_PORT:-8085} -Dmicroprofile.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.explorer.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.connection.config.dir=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config} -Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state} -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-127.0.0.1:50001} -jar /app/JettraStoreExplorer.jar \"$@\"", "--"]

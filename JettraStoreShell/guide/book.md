@@ -2964,7 +2964,224 @@ Al ejecutar `ADD NODE`, el `PRIMARY` actualiza su `cluster-state.config`, lo rep
 * **Evento 2 (`SECONDARY`):** Los nodos secundarios obtienen `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` exclusivamente de `microprofile-config.properties` (o variables `CLUSTER_NODE_IP`, `CLUSTER_NODE_GRPC_PORT`, `CLUSTER_NODE_REST_PORT` en Docker / `start-node.sh`) **sin leer `cluster.config`**.
 * Cuando ejecutas `ADD NODE <id> <ip> <grpcPort> SECONDARY <restPort>` en **`JettraStoreShell`**, el nodo `PRIMARY` actualiza `cluster-state.config` y replica automáticamente la topología al `jettra.cluster_state_config_dir` del `SECONDARY` incorporado.
 
+---
 
+## Despliegue en Docker (Local y Docker Hub) y Publicación en `avbravo/jettrastoreshell` (RF-43)
 
+### 1. `Dockerfile` Oficial (Java 25+ Alpaquita/musl, ZGC Generacional y Bajo Consumo)
+`JettraStoreShell` incluye `.dockerignore` y un `Dockerfile` multi-etapa optimizado (48–192 MB RAM, usuario no-root `1000:1000`, `-XX:+UseZGC` con Generational ZGC y `-XX:+UseCompactObjectHeaders`).
 
+| Variable de Entorno | Valor por Defecto | Propósito |
+| :--- | :--- | :--- |
+| `CLUSTER_IP_NODES` | `127.0.0.1:50001` | Semilla inicial `host:port` (o lista separada por comas) hacia el clúster `JettraStore`. |
+| `JETTRA_CONNECTION_CONFIG_DIR` | `/app/config` | Directorio persistente donde se almacena `conecction.config`. |
+| `JETTRA_CLUSTER_STATE_CONFIG_DIR` | `/app/cluster-state` | Directorio persistente local de estado de clúster (`cluster-state.config`). |
+| `MICROPROFILE_CONFIG_FILE` | `/app/config/microprofile-config.properties` | Archivo MicroProfile Config del cliente Shell. |
+| `JAVA_OPTS` | `-Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m` | Límites de memoria JVM para bajo consumo. |
 
+```dockerfile
+# ==============================================================================
+# JettraStoreShell Interactive CLI (Java 25+ Panama FFM & JettraStoreDriver)
+# Multi-stage Alpaquita/musl build optimizado para bajo consumo de RAM y CPU
+# ==============================================================================
+FROM bellsoft/liberica-runtime-container:jre-25-stream-musl AS packager
+WORKDIR /staging
+COPY target/JettraStoreShell-*.jar /staging/
+COPY src/main/resources/META-INF/microprofile-config.properties /staging/config/microprofile-config.properties
+COPY start.sh /staging/start.sh
+RUN rm -f /staging/original-JettraStoreShell-*.jar && \
+    if [ -f /staging/JettraStoreShell-*-uber.jar ]; then \
+        mv /staging/JettraStoreShell-*-uber.jar /staging/JettraStoreShell.jar && rm -f /staging/JettraStoreShell-*.jar; \
+    elif [ -f /staging/JettraStoreShell-*.jar ]; then \
+        mv /staging/JettraStoreShell-*.jar /staging/JettraStoreShell.jar; \
+    fi && \
+    test -f /staging/JettraStoreShell.jar && \
+    chmod +x /staging/start.sh
+
+FROM bellsoft/liberica-runtime-container:jre-25-stream-musl
+LABEL maintainer="Jettra Ecosystem <dev@jettra.io>"
+LABEL description="JettraStoreShell - Consola CLI interactiva de bajo consumo para JettraStore (Java 25+)"
+
+RUN if command -v apk > /dev/null; then \
+        apk add --no-cache curl ca-certificates tzdata && rm -rf /var/cache/apk/* /tmp/*; \
+    elif command -v apt-get > /dev/null; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tzdata && rm -rf /var/lib/apt/lists/* /tmp/*; \
+    fi
+
+WORKDIR /app
+
+RUN mkdir -p /home/jettra/.jettra /app/config /app/cluster-state && \
+    chown -R 1000:1000 /home/jettra /app
+
+COPY --from=packager --chown=1000:1000 /staging/JettraStoreShell.jar /app/JettraStoreShell.jar
+COPY --from=packager --chown=1000:1000 /staging/config/microprofile-config.properties /app/config/microprofile-config.properties
+COPY --from=packager --chown=1000:1000 /staging/start.sh /app/start.sh
+
+# Flags Java 25+ (Generational ZGC por defecto en -XX:+UseZGC + Compact Object Headers)
+ENV HOME=/home/jettra \
+    MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties \
+    JETTRA_CONNECTION_CONFIG_DIR=/app/config \
+    JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state \
+    CLUSTER_IP_NODES=127.0.0.1:50001 \
+    JETTRA_HOST=127.0.0.1 \
+    JETTRA_PORT=50001 \
+    JAVA_TOOL_OPTIONS="-XX:+UseContainerSupport -XX:+UseZGC -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders -XX:CICompilerCount=2 -XX:MaxRAMPercentage=70.0 --enable-preview --enable-native-access=ALL-UNNAMED" \
+    JAVA_OPTS="-Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m"
+
+VOLUME ["/home/jettra/.jettra", "/app/config", "/app/cluster-state"]
+
+USER 1000:1000
+
+ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\"; exec java $JAVA_OPTS -Dmicroprofile.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.shell.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.connection.config.dir=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config} -Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state} -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-127.0.0.1:50001} -jar /app/JettraStoreShell.jar \"$@\"", "--"]
+```
+
+### 2. Compilación, Etiquetado y Publicación en Docker Hub (`avbravo/jettrastoreshell`)
+```bash
+# 1. Compilar y empaquetar el Uber JAR (validado con JettraTestRunner)
+cd JettraStoreShell
+mvn clean package
+
+# 2. Construir la imagen local
+docker build -t jettrastoreshell:1.0-SNAPSHOT -t jettrastoreshell:latest .
+
+# 3. Iniciar sesión en Docker Hub
+docker login -u avbravo
+
+# 4. Etiquetar para Docker Hub
+docker tag jettrastoreshell:1.0-SNAPSHOT avbravo/jettrastoreshell:1.0-SNAPSHOT
+docker tag jettrastoreshell:1.0-SNAPSHOT avbravo/jettrastoreshell:1.0
+docker tag jettrastoreshell:1.0-SNAPSHOT avbravo/jettrastoreshell:latest
+
+# 5. Subir a Docker Hub
+docker push avbravo/jettrastoreshell:1.0-SNAPSHOT
+docker push avbravo/jettrastoreshell:1.0
+docker push avbravo/jettrastoreshell:latest
+```
+
+### 3. Ejecución con Docker Compose (Imagen Local vs. Docker Hub)
+
+* **Imagen local (`docker/local/docker-compose-local.yml`):**
+  ```bash
+  # Local contra 127.0.0.1:50001
+  docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
+
+  # Contra un clúster remoto en red LAN
+  CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+  docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
+  ```
+```yaml
+# ==============================================================================
+# JettraStoreShell - Docker Compose con Imagen Local (Bajo Consumo RAM/CPU)
+# Archivo: docker/local/docker-compose-local.yml
+#
+# Prerrequisito: compilar el Uber JAR con `mvn clean package` en JettraStoreShell/
+# Ejecución interactiva:
+#   docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
+# Conexión a un clúster remoto:
+#   CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+#   docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
+# ==============================================================================
+services:
+  jettra-shell:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    pull_policy: build
+    image: ${JETTRA_SHELL_LOCAL_IMAGE:-jettrastoreshell:1.0-SNAPSHOT}
+    container_name: ${JETTRA_SHELL_CONTAINER_NAME:-jettra-shell-local}
+    network_mode: host
+    stdin_open: true
+    tty: true
+    restart: "no"
+    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
+    mem_reservation: 48m
+    cpus: ${JETTRA_SHELL_CPUS:-0.5}
+    environment:
+      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
+      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
+      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
+      - JETTRA_HOST=${JETTRA_HOST:-127.0.0.1}
+      - JETTRA_PORT=${JETTRA_PORT:-50001}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
+    volumes:
+      - jettra_shell_local_data:/home/jettra/.jettra
+      - jettra_shell_local_config:/app/config
+      - jettra_shell_local_state:/app/cluster-state
+
+volumes:
+  jettra_shell_local_data:
+    name: jettra_shell_local_data
+    driver: local
+  jettra_shell_local_config:
+    name: jettra_shell_local_config
+    driver: local
+  jettra_shell_local_state:
+    name: jettra_shell_local_state
+    driver: local
+```
+
+* **Imagen desde Docker Hub (`docker/hub/docker-compose-hub.yml`):**
+  ```bash
+  docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
+
+  # Especificando versión y clúster remoto
+  JETTRA_SHELL_IMAGE=avbravo/jettrastoreshell:1.0-SNAPSHOT \
+  CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+  docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
+  ```
+```yaml
+# ==============================================================================
+# JettraStoreShell - Docker Compose desde Docker Hub (avbravo/jettrastoreshell)
+# Archivo: docker/hub/docker-compose-hub.yml
+#
+# Descarga y ejecuta la imagen oficial sin compilar localmente.
+# Ejecución interactiva:
+#   docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
+# Conexión a un clúster remoto:
+#   CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+#   docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
+# ==============================================================================
+services:
+  jettra-shell:
+    image: ${JETTRA_SHELL_IMAGE:-avbravo/jettrastoreshell:1.0-SNAPSHOT}
+    pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
+    container_name: ${JETTRA_SHELL_CONTAINER_NAME:-jettra-shell-hub}
+    network_mode: host
+    stdin_open: true
+    tty: true
+    restart: "no"
+    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
+    mem_reservation: 48m
+    cpus: ${JETTRA_SHELL_CPUS:-0.5}
+    environment:
+      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
+      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
+      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
+      - JETTRA_HOST=${JETTRA_HOST:-127.0.0.1}
+      - JETTRA_PORT=${JETTRA_PORT:-50001}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
+    volumes:
+      - jettra_shell_hub_data:/home/jettra/.jettra
+      - jettra_shell_hub_config:/app/config
+      - jettra_shell_hub_state:/app/cluster-state
+
+volumes:
+  jettra_shell_hub_data:
+    name: jettra_shell_hub_data
+    driver: local
+  jettra_shell_hub_config:
+    name: jettra_shell_hub_config
+    driver: local
+  jettra_shell_hub_state:
+    name: jettra_shell_hub_state
+    driver: local
+```
+
+### 4. Verificación Rápida dentro de la Consola
+```sql
+/connections
+SHOW NODES
+SHOW CLUSTER STATE
+```

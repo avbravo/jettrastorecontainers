@@ -573,8 +573,11 @@ public class App {
         if (auth.isPresent()) {
             setSession(resp, auth.get().getUsername());
             resp.header("Cache-Control", "no-store, no-cache, must-revalidate");
+            boolean clusterSynced = plugin.syncClusterStateOnLogin();
             plugin.logPoliceIncident("Security Patrol", "Inicio de sesión concedido para '" + user + "'", "OK",
-                    "Sesión WEB activa");
+                    clusterSynced
+                            ? "Sesión WEB activa (cluster-state.config sincronizado en tiempo real)"
+                            : "Sesión WEB activa");
             redirect(resp, "/cluster");
         } else {
             plugin.logPoliceIncident("Security Patrol", "Fallo de credenciales para usuario '" + user + "'", "WARN",

@@ -151,4 +151,228 @@ public class ClusterStateExplorerTest {
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g2, 2000));
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r2, 2000));
     }
+
+    @Test
+    @DisplayName("Al iniciar sesión en JettraStoreExplorer se sincroniza cluster-state.config en tiempo real desde el PRIMARY")
+    public void testSyncClusterStateOnLoginFetchesLivePrimaryState() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_login_sync_");
+        Path staticSeed = tmp.resolve("cluster.config");
+        Path state1 = tmp.resolve("state1");
+        Path explorerState = tmp.resolve("explorer-login-state");
+
+        String prevStateProp = System.getProperty("jettra.cluster_state_config_dir");
+        String prevClusterProp = System.getProperty("cluster.config.path");
+
+        int g1 = freePort(), r1 = freePort();
+        int g2 = freePort(), r2 = freePort();
+
+        String liveClusterState = "cluster.name=login-realtime-cluster\n"
+                + "cluster.node.1.id=node-01\ncluster.node.1.role=PRIMARY\ncluster.node.1.ip=127.0.0.1\ncluster.node.1.grpc.port=" + g1 + "\ncluster.node.1.rest.port=" + r1 + "\n"
+                + "cluster.node.2.id=node-02\ncluster.node.2.role=SECONDARY\ncluster.node.2.ip=127.0.0.1\ncluster.node.2.grpc.port=" + g2 + "\ncluster.node.2.rest.port=" + r2 + "\n";
+        Files.writeString(staticSeed, liveClusterState, StandardCharsets.UTF_8);
+
+        JettraStoreServer n1 = null;
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        var originalNodes = new java.util.ArrayList<>(plugin.getServerNodes());
+        try {
+            Properties seedProps = new Properties();
+            try (var in = Files.newInputStream(staticSeed)) { seedProps.load(in); }
+
+            System.setProperty("jettra.cluster_state_config_dir", explorerState.toAbsolutePath().toString());
+            System.setProperty("cluster.config.path", staticSeed.toAbsolutePath().toString());
+
+            n1 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-01", "PRIMARY", g1, r1, tmp.resolve("d1"), state1), seedProps, new Properties()));
+            n1.setClusterStateFilePath(state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n1.setClusterConfigFilePath(staticSeed);
+            n1.start();
+
+            // Simular estado inicial en Explorer con solo el nodo PRIMARY conocido y sin archivo cluster-state.config local
+            var seedOnlyPrimary = new io.jettra.store.explorer.model.ServerNodeInfo(
+                    "node-01", "node-01", "PRIMARY", "127.0.0.1", g1,
+                    10.0f, 256, 2048, 512, 1000, 0, 10000, 0.5f, 4, true);
+            seedOnlyPrimary.setRestPort(r1);
+            plugin.restoreServerNodes(java.util.List.of(seedOnlyPrimary));
+
+            Path explorerStateFile = explorerState.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
+            JettraAssert.assertFalse(Files.exists(explorerStateFile), "Antes del login no debe existir cluster-state.config local");
+
+            boolean synced = plugin.syncClusterStateOnLogin();
+            JettraAssert.assertTrue(synced, "syncClusterStateOnLogin debe sincronizar desde el PRIMARY activo");
+            JettraAssert.assertTrue(Files.exists(explorerStateFile), "El login debe persistir cluster-state.config en tiempo real");
+            String persisted = Files.readString(explorerStateFile, StandardCharsets.UTF_8);
+            JettraAssert.assertTrue(persisted.contains("node-01") && persisted.contains("node-02"),
+                    "cluster-state.config sincronizado al iniciar sesión debe contener node-01 y node-02");
+            JettraAssert.assertNotNull(plugin.getNodeById("node-02"),
+                    "Los nodos en memoria de Explorer deben incluir node-02 tras la sincronización de login");
+
+            // Verificar que App.handleLoginPost invoca syncClusterStateOnLogin()
+            String appSource = Files.readString(
+                    Path.of("src/main/java/io/jettra/store/explorer/App.java"), StandardCharsets.UTF_8);
+            JettraAssert.assertTrue(appSource.contains("plugin.syncClusterStateOnLogin()"),
+                    "App.handleLoginPost debe invocar plugin.syncClusterStateOnLogin()");
+        } finally {
+            plugin.restoreServerNodes(originalNodes);
+            if (n1 != null) try { n1.stop(); } catch (Exception ignored) {}
+            if (prevStateProp == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateProp);
+            if (prevClusterProp == null) System.clearProperty("cluster.config.path");
+            else System.setProperty("cluster.config.path", prevClusterProp);
+            JettraExplorerTestCleanup.deleteRecursively(tmp);
+        }
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 2000));
+    }
+
+    @Test
+    @DisplayName("JettraStoreExplorer detiene realmente el nodo PRIMARY y lo refleja inmediatamente como OFFLINE/INACTIVE")
+    public void testShutdownPrimaryNodeStopsServerAndMarksOffline() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_primary_shutdown_");
+        Path state1 = tmp.resolve("state1");
+        Path explorerState = tmp.resolve("explorer-state");
+
+        String prevStateProp = System.getProperty("jettra.cluster_state_config_dir");
+        int g1 = freePort(), r1 = freePort();
+
+        JettraStoreServer n1 = null;
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        var originalNodes = new java.util.ArrayList<>(plugin.getServerNodes());
+        try {
+            System.setProperty("jettra.cluster_state_config_dir", explorerState.toAbsolutePath().toString());
+            n1 = new JettraStoreServer(new JettraStoreConfig(
+                    nodeProps("node-01", "PRIMARY", g1, r1, tmp.resolve("d1"), state1), new Properties(), new Properties()));
+            n1.setClusterStateFilePath(state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n1.start();
+
+            var primaryInfo = new io.jettra.store.explorer.model.ServerNodeInfo(
+                    "node-01", "node-01", "PRIMARY", "127.0.0.1", g1,
+                    10.0f, 256, 2048, 512, 1000, 0, 10000, 0.5f, 4, false);
+            primaryInfo.setRestPort(r1);
+            plugin.restoreServerNodes(java.util.List.of(primaryInfo));
+
+            plugin.refreshAllNodeStatuses(true);
+            JettraAssert.assertTrue(plugin.getNodeById("node-01").isActive(),
+                    "Antes de detenerlo, el nodo PRIMARY debe mostrarse ACTIVE/ONLINE");
+
+            var outcome = plugin.shutdownNode("node-01");
+            JettraAssert.assertTrue(outcome.success(), "shutdownNode debe reportar éxito: " + outcome.message());
+            JettraAssert.assertTrue(outcome.offlineVerified(),
+                    "El puerto TCP del nodo PRIMARY debe cerrarse realmente tras shutdownNode: " + outcome.message());
+            JettraAssert.assertFalse(plugin.getNodeById("node-01").isActive(),
+                    "Tras shutdownNode, el nodo PRIMARY debe figurar INACTIVE/OFFLINE");
+
+            // Confirmar que tras un refresco completo sigue figurando OFFLINE/DISCONNECTED
+            plugin.refreshAllNodeStatuses(true);
+            JettraAssert.assertFalse(plugin.getNodeById("node-01").isActive(),
+                    "Tras refreshAllNodeStatuses(true), el PRIMARY detenido debe permanecer OFFLINE");
+            JettraAssert.assertEquals("DISCONNECTED", plugin.getNodeById("node-01").getRaftState());
+        } finally {
+            plugin.restoreServerNodes(originalNodes);
+            if (n1 != null) try { n1.stop(); } catch (Exception ignored) {}
+            if (prevStateProp == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateProp);
+            JettraExplorerTestCleanup.deleteRecursively(tmp);
+        }
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 2000));
+    }
+
+    @Test
+    @DisplayName("Detener PRIMARY desde JettraStoreExplorer promueve automáticamente el siguiente nodo elegible a PRIMARY (failover)")
+    public void testShutdownPrimaryPromotesSecondaryToPrimaryAndIgnoresStaleDockerFallback() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_primary_failover_");
+        Path staticSeed = tmp.resolve("cluster.config");
+        Path state1 = tmp.resolve("state1");
+        Path state2 = tmp.resolve("state2");
+        Path explorerState = tmp.resolve("explorer-state");
+
+        String prevStateProp = System.getProperty("jettra.cluster_state_config_dir");
+        String prevClusterProp = System.getProperty("cluster.config.path");
+
+        int g1 = freePort(), r1 = freePort();
+        int g2 = freePort(), r2 = freePort();
+
+        String seedContent = "cluster.name=primary-failover-cluster\n"
+                + "cluster.node.1.id=node-01\ncluster.node.1.role=PRIMARY\ncluster.node.1.ip=127.0.0.1\ncluster.node.1.grpc.port=" + g1 + "\ncluster.node.1.rest.port=" + r1 + "\n"
+                + "cluster.node.2.id=node-02\ncluster.node.2.role=SECONDARY\ncluster.node.2.ip=127.0.0.1\ncluster.node.2.grpc.port=" + g2 + "\ncluster.node.2.rest.port=" + r2 + "\n";
+        Files.writeString(staticSeed, seedContent, StandardCharsets.UTF_8);
+
+        JettraStoreServer n1 = null;
+        JettraStoreServer n2 = null;
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        var originalNodes = new java.util.ArrayList<>(plugin.getServerNodes());
+        var prevDockerController = plugin.getLifecycleManager().getDockerController();
+        try {
+            Properties seedProps = new Properties();
+            try (var in = Files.newInputStream(staticSeed)) { seedProps.load(in); }
+
+            System.setProperty("jettra.cluster_state_config_dir", explorerState.toAbsolutePath().toString());
+            System.setProperty("cluster.config.path", staticSeed.toAbsolutePath().toString());
+
+            // Simular un entorno Docker donde stopContainer devuelve true sobre un contenedor viejo/ajeno sin cerrar g1:
+            // shutdownNode debe verificar el cierre real del puerto y continuar con Raft/REST para detener el PRIMARY real.
+            plugin.getLifecycleManager().setDockerController(new io.jettra.store.explorer.plugin.NodeLifecycleManager.DockerContainerControl() {
+                @Override public boolean isDockerEnvironment() { return true; }
+                @Override public java.util.Optional<String> findContainer(io.jettra.store.explorer.model.ServerNodeInfo node) { return java.util.Optional.of("stale-exited-container"); }
+                @Override public java.util.Optional<String> findRunningContainer(io.jettra.store.explorer.model.ServerNodeInfo node) { return java.util.Optional.of("stale-container-no-port-close"); }
+                @Override public boolean stopContainer(String containerNameOrId, int timeoutSeconds) { return true; }
+                @Override public boolean startContainer(String containerNameOrId) { return false; }
+            });
+
+            n1 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-01", "PRIMARY", g1, r1, tmp.resolve("d1"), state1), seedProps, new Properties()));
+            n1.setClusterStateFilePath(state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n1.setClusterConfigFilePath(staticSeed);
+            n1.start();
+
+            n2 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-02", "SECONDARY", g2, r2, tmp.resolve("d2"), state2), seedProps, new Properties()));
+            n2.setClusterStateFilePath(state2.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n2.setClusterConfigFilePath(staticSeed);
+            n2.start();
+
+            var info1 = new io.jettra.store.explorer.model.ServerNodeInfo(
+                    "node-01", "node-01", "PRIMARY", "127.0.0.1", g1,
+                    10.0f, 256, 2048, 512, 1000, 0, 10000, 0.5f, 4, false);
+            info1.setRestPort(r1);
+            var info2 = new io.jettra.store.explorer.model.ServerNodeInfo(
+                    "node-02", "node-02", "SECONDARY", "127.0.0.1", g2,
+                    10.0f, 256, 2048, 512, 1000, 0, 10000, 0.5f, 4, false);
+            info2.setRestPort(r2);
+            plugin.restoreServerNodes(java.util.List.of(info1, info2));
+
+            plugin.refreshAllNodeStatuses(true);
+            JettraAssert.assertTrue(plugin.getNodeById("node-01").isActive(), "node-01 PRIMARY debe iniciar ACTIVE");
+            JettraAssert.assertTrue(plugin.getNodeById("node-02").isActive(), "node-02 SECONDARY debe iniciar ACTIVE");
+
+            // Detener el nodo PRIMARY desde JettraStoreExplorer
+            var outcome = plugin.shutdownNode("node-01");
+            JettraAssert.assertTrue(outcome.success(), "shutdownNode sobre PRIMARY debe tener éxito: " + outcome.message());
+            JettraAssert.assertTrue(outcome.offlineVerified(),
+                    "El puerto TCP del PRIMARY debe cerrarse realmente incluso si Docker no lo cerró: " + outcome.message());
+            JettraAssert.assertFalse(plugin.getNodeById("node-01").isActive(), "node-01 debe quedar INACTIVE");
+
+            // Verificar promoción automática de node-02 a PRIMARY/LEADER tras failover
+            plugin.refreshAllNodeStatuses(true);
+            var newPrimary = plugin.getPrimaryNode();
+            JettraAssert.assertNotNull(newPrimary, "Debe existir un nuevo nodo PRIMARY tras el failover");
+            JettraAssert.assertEquals("node-02", newPrimary.getId(),
+                    "node-02 debe ser promovido automáticamente a PRIMARY tras detener node-01");
+            JettraAssert.assertTrue(newPrimary.isActive(), "El nuevo PRIMARY (node-02) debe estar ACTIVE");
+            JettraAssert.assertEquals("LEADER", newPrimary.getRaftState());
+            JettraAssert.assertFalse(plugin.getNodeById("node-01").isActive(),
+                    "node-01 debe permanecer INACTIVE tras refreshAllNodeStatuses");
+        } finally {
+            plugin.getLifecycleManager().setDockerController(prevDockerController);
+            plugin.restoreServerNodes(originalNodes);
+            if (n2 != null) try { n2.stop(); } catch (Exception ignored) {}
+            if (n1 != null) try { n1.stop(); } catch (Exception ignored) {}
+            if (prevStateProp == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateProp);
+            if (prevClusterProp == null) System.clearProperty("cluster.config.path");
+            else System.setProperty("cluster.config.path", prevClusterProp);
+            JettraExplorerTestCleanup.deleteRecursively(tmp);
+        }
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g2, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r2, 2000));
+    }
 }

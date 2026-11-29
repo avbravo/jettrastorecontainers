@@ -554,7 +554,263 @@ Una vez en ejecución el nodo `SECONDARY`, puede ser administrado en `/cluster` 
 ### 3. Cierre Limpio de Instancias y Puertos en Pruebas (`mvn clean verify`)
 * Al ejecutar `mvn clean verify` en `jettrastorecontainers`, `App.stopAllApplications()`, `JettraStoreServer.stopAllActiveServers()`, `NodeLifecycleManager.closeAllManagedEndpoints()` y los *Shutdown Hooks* aseguran el cierre determinista de todos los servidores HTTP/REST/gRPC y procesos hijos iniciados por las pruebas (`JettraStoreExplorerTest`, `PortAvailabilityStartupTest`, `RemoteBindConfigTest`, `ConnectionConfigExplorerTest`, `ClusterStateExplorerTest`), validando la disponibilidad posterior de todos los puertos sin intervenir procesos externos del sistema.
 
+---
 
+## 20. Despliegue en Docker (Local y Docker Hub) y Publicación en `avbravo/jettrastoreexplorer` (RF-43)
 
+### 1. `Dockerfile` Oficial (Java 25+ Alpaquita/musl, ZGC Generacional y Bajo Consumo)
+`JettraStoreExplorer` incluye `.dockerignore` y un `Dockerfile` multi-etapa optimizado (96–384 MB RAM, usuario no-root `1000:1000`, `-XX:+UseZGC` con Generational ZGC y `-XX:+UseCompactObjectHeaders`) con `HEALTHCHECK` en `/health`.
 
+| Variable de Entorno | Valor por Defecto | Propósito |
+| :--- | :--- | :--- |
+| `SERVER_HOST` | `0.0.0.0` | Interfaz de escucha HTTP de la consola web (accesible local y remotamente). |
+| `SERVER_PORT` | `8085` | Puerto HTTP de `JettraStoreExplorer`. |
+| `CLUSTER_IP_NODES` | `127.0.0.1:50001` | Semilla inicial `host:port` hacia el clúster `JettraStore` (`PRIMARY` o `SECONDARY`). |
+| `JETTRA_CONNECTION_CONFIG_DIR` | `/app/config` | Volumen persistente donde se almacena `conecction.config`. |
+| `JETTRA_CLUSTER_STATE_CONFIG_DIR` | `/app/cluster-state` | Directorio persistente local de estado de clúster (`cluster-state.config`). |
+| `STORAGE_MODE` | `OFF_HEAP` | Modo de almacenamiento interno del servidor embebido. |
+| `JAVA_OPTS` | `-Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m` | Límites de memoria JVM para bajo consumo. |
 
+```dockerfile
+# ==============================================================================
+# JettraStoreExplorer Web Console (Java 25+ JettraFlux, JettraServer & Driver)
+# Multi-stage Alpaquita/musl build optimizado para bajo consumo de RAM y CPU
+# ==============================================================================
+FROM bellsoft/liberica-runtime-container:jre-25-stream-musl AS packager
+WORKDIR /staging
+COPY target/JettraStoreExplorer-*.jar /staging/
+COPY src/main/resources/META-INF/microprofile-config.properties /staging/config/microprofile-config.properties
+COPY start.sh /staging/start.sh
+RUN rm -f /staging/original-JettraStoreExplorer-*.jar && \
+    if [ -f /staging/JettraStoreExplorer-*-uber.jar ]; then \
+        mv /staging/JettraStoreExplorer-*-uber.jar /staging/JettraStoreExplorer.jar && rm -f /staging/JettraStoreExplorer-*.jar; \
+    elif [ -f /staging/JettraStoreExplorer-*.jar ]; then \
+        mv /staging/JettraStoreExplorer-*.jar /staging/JettraStoreExplorer.jar; \
+    fi && \
+    test -f /staging/JettraStoreExplorer.jar && \
+    chmod +x /staging/start.sh
+
+FROM bellsoft/liberica-runtime-container:jre-25-stream-musl
+LABEL maintainer="Jettra Ecosystem <dev@jettra.io>"
+LABEL description="JettraStoreExplorer - Consola Web Multimodelo de bajo consumo para JettraStore (Java 25+)"
+
+RUN if command -v apk > /dev/null; then \
+        apk add --no-cache curl ca-certificates tzdata && rm -rf /var/cache/apk/* /tmp/*; \
+    elif command -v apt-get > /dev/null; then \
+        apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tzdata && rm -rf /var/lib/apt/lists/* /tmp/*; \
+    fi
+
+WORKDIR /app
+
+RUN mkdir -p /app/config /app/memory /app/cluster-state && \
+    chown -R 1000:1000 /app
+
+COPY --from=packager --chown=1000:1000 /staging/JettraStoreExplorer.jar /app/JettraStoreExplorer.jar
+COPY --from=packager --chown=1000:1000 /staging/config/microprofile-config.properties /app/config/microprofile-config.properties
+COPY --from=packager --chown=1000:1000 /staging/start.sh /app/start.sh
+
+# Flags Java 25+ (Generational ZGC por defecto en -XX:+UseZGC + Compact Object Headers)
+ENV SERVER_HOST=0.0.0.0 \
+    SERVER_PORT=8085 \
+    STORAGE_MODE=OFF_HEAP \
+    JETTRA_DOCKER_COMPOSE=true \
+    MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties \
+    JETTRA_CONNECTION_CONFIG_DIR=/app/config \
+    JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state \
+    CLUSTER_IP_NODES=127.0.0.1:50001 \
+    JAVA_TOOL_OPTIONS="-XX:+UseContainerSupport -XX:+UseZGC -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders -XX:CICompilerCount=2 -XX:MaxRAMPercentage=70.0 --enable-preview --enable-native-access=ALL-UNNAMED" \
+    JAVA_OPTS="-Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m"
+
+EXPOSE 8085
+
+VOLUME ["/app/memory", "/app/config", "/app/cluster-state"]
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=8s --retries=3 \
+    CMD curl -fsS http://localhost:${SERVER_PORT:-8085}/health || exit 1
+
+USER 1000:1000
+
+ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\"; exec java $JAVA_OPTS -Dserver.host=${SERVER_HOST:-0.0.0.0} -Dserver.port=${SERVER_PORT:-8085} -Dmicroprofile.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.explorer.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.connection.config.dir=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config} -Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state} -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-127.0.0.1:50001} -jar /app/JettraStoreExplorer.jar \"$@\"", "--"]
+```
+
+### 2. Compilación, Etiquetado y Publicación en Docker Hub (`avbravo/jettrastoreexplorer`)
+```bash
+# 1. Compilar y empaquetar el Uber JAR (validado con JettraTestRunner)
+cd JettraStoreExplorer
+mvn clean package
+
+# 2. Construir la imagen local
+docker build -t jettrastoreexplorer:1.0-SNAPSHOT -t jettrastoreexplorer:latest .
+
+# 3. Iniciar sesión en Docker Hub
+docker login -u avbravo
+
+# 4. Etiquetar para Docker Hub
+docker tag jettrastoreexplorer:1.0-SNAPSHOT avbravo/jettrastoreexplorer:1.0-SNAPSHOT
+docker tag jettrastoreexplorer:1.0-SNAPSHOT avbravo/jettrastoreexplorer:1.0
+docker tag jettrastoreexplorer:1.0-SNAPSHOT avbravo/jettrastoreexplorer:latest
+
+# 5. Subir a Docker Hub
+docker push avbravo/jettrastoreexplorer:1.0-SNAPSHOT
+docker push avbravo/jettrastoreexplorer:1.0
+docker push avbravo/jettrastoreexplorer:latest
+```
+
+### 3. Ejecución con Docker Compose (Imagen Local vs. Docker Hub)
+
+* **Imagen local (`docker/local/docker-compose-local.yml`):**
+  ```bash
+  # Construir y levantar contra 127.0.0.1:50001
+  docker compose -f docker/local/docker-compose-local.yml up -d --build
+
+  # Conectar a un clúster remoto en red LAN
+  SERVER_PORT=8085 CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+  docker compose -f docker/local/docker-compose-local.yml up -d
+  ```
+```yaml
+# ==============================================================================
+# JettraStoreExplorer - Docker Compose con Imagen Local (Bajo Consumo RAM/CPU)
+# Archivo: docker/local/docker-compose-local.yml
+#
+# Prerrequisito: compilar el Uber JAR con `mvn clean package` en JettraStoreExplorer/
+# Ejecución:
+#   docker compose -f docker/local/docker-compose-local.yml up -d --build
+# Conexión a un clúster remoto y puerto personalizado:
+#   SERVER_PORT=8085 CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+#   docker compose -f docker/local/docker-compose-local.yml up -d
+# ==============================================================================
+services:
+  jettrastore-explorer:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    pull_policy: build
+    image: ${JETTRA_EXPLORER_LOCAL_IMAGE:-jettrastoreexplorer:1.0-SNAPSHOT}
+    container_name: ${JETTRA_EXPLORER_CONTAINER_NAME:-jettrastore-explorer-local}
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      - SERVER_HOST=${SERVER_HOST:-0.0.0.0}
+      - SERVER_PORT=${SERVER_PORT:-8085}
+      - STORAGE_MODE=${STORAGE_MODE:-OFF_HEAP}
+      - JETTRA_DOCKER_COMPOSE=true
+      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
+      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
+      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}
+    mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-512m}
+    mem_reservation: 128m
+    cpus: ${JETTRA_EXPLORER_CPUS:-1.0}
+    volumes:
+      - jettra_explorer_local_config:/app/config
+      - jettra_explorer_local_memory:/app/memory
+      - jettra_explorer_local_state:/app/cluster-state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${SERVER_PORT:-8085}/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+
+volumes:
+  jettra_explorer_local_config:
+    name: jettra_explorer_local_config
+    driver: local
+  jettra_explorer_local_memory:
+    name: jettra_explorer_local_memory
+    driver: local
+  jettra_explorer_local_state:
+    name: jettra_explorer_local_state
+    driver: local
+```
+
+* **Imagen desde Docker Hub (`docker/hub/docker-compose-hub.yml`):**
+  ```bash
+  docker compose -f docker/hub/docker-compose-hub.yml up -d
+
+  # Especificando versión y clúster remoto
+  JETTRA_EXPLORER_IMAGE=avbravo/jettrastoreexplorer:1.0-SNAPSHOT \
+  SERVER_PORT=8085 CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+  docker compose -f docker/hub/docker-compose-hub.yml up -d
+  ```
+```yaml
+# ==============================================================================
+# JettraStoreExplorer - Docker Compose desde Docker Hub (avbravo/jettrastoreexplorer)
+# Archivo: docker/hub/docker-compose-hub.yml
+#
+# Descarga y ejecuta la consola web sin compilar localmente.
+# Ejecución:
+#   docker compose -f docker/hub/docker-compose-hub.yml up -d
+# Conexión a un clúster remoto:
+#   SERVER_PORT=8085 CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+#   docker compose -f docker/hub/docker-compose-hub.yml up -d
+# ==============================================================================
+services:
+  jettrastore-explorer:
+    image: ${JETTRA_EXPLORER_IMAGE:-avbravo/jettrastoreexplorer:1.0-SNAPSHOT}
+    pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
+    container_name: ${JETTRA_EXPLORER_CONTAINER_NAME:-jettrastore-explorer-hub}
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      - SERVER_HOST=${SERVER_HOST:-0.0.0.0}
+      - SERVER_PORT=${SERVER_PORT:-8085}
+      - STORAGE_MODE=${STORAGE_MODE:-OFF_HEAP}
+      - JETTRA_DOCKER_COMPOSE=true
+      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
+      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
+      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}
+    mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-512m}
+    mem_reservation: 128m
+    cpus: ${JETTRA_EXPLORER_CPUS:-1.0}
+    volumes:
+      - jettra_explorer_hub_config:/app/config
+      - jettra_explorer_hub_memory:/app/memory
+      - jettra_explorer_hub_state:/app/cluster-state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${SERVER_PORT:-8085}/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+
+volumes:
+  jettra_explorer_hub_config:
+    name: jettra_explorer_hub_config
+    driver: local
+  jettra_explorer_hub_memory:
+    name: jettra_explorer_hub_memory
+    driver: local
+  jettra_explorer_hub_state:
+    name: jettra_explorer_hub_state
+    driver: local
+```
+
+### 4. Verificación del Servicio Web
+```bash
+curl -s http://127.0.0.1:8085/health && echo
+# Abrir en el navegador: http://localhost:8085/login (admin / admin123)
+```
+
+---
+
+## Detención del Nodo `PRIMARY` y Failover Automático (Paridad con `JettraStoreDriver` y `JettraStoreShell`)
+
+Desde la vista `/cluster` (`Apagar Nodo` -> `POST /api/cluster/nodes/shutdown` o `/cluster?action=shutdown_node&nodeId=<id>`), `JettraStoreExplorer` permite detener **cualquier nodo activo**, incluido el nodo `PRIMARY` vigente, en plena paridad con `JettraClient.stopClusterNode(...)` (`JettraStoreDriver`) y `STOP NODE <nodeId>` (`JettraStoreShell`):
+
+1. **Detección segura de contenedor Docker en ejecución (`findRunningContainer`):**
+   - Solo considera contenedores en estado `running` (nunca contenedores `Exited`/antiguos) y valida el puerto/entorno (`CLUSTER_NODE_ID`, `CLUSTER_NODE_GRPC_PORT`) en modo `network_mode: host`.
+   - Cuando el nodo objetivo corresponde a un contenedor en ejecución, ejecuta `docker stop` para enviar `SIGTERM` limpio (disparando el *shutdown hook* de `JettraStoreServer` y respetando `restart: unless-stopped` sin reinicio automático) y verifica el cierre real del puerto TCP.
+2. **Respaldo garantizado Raft + REST autenticado (`Paridad Driver/Shell`):**
+   - Si el nodo es bare-metal, loopback local, remoto o si su puerto TCP sigue respondiendo tras el paso anterior, `NodeLifecycleManager` despacha automáticamente la trama Raft `TYPE_NODE_STOPPING` (`LIFECYCLE_SHUTDOWN:<nodeId>`) y el respaldo REST autenticado `POST /api/v1/cluster/shutdown` (con token `JettraJWT` obtenido mediante las credenciales de administrador), seguido de terminación controlada por `ProcessHandle` en host local si fuera necesario.
+3. **Promoción automática de nuevo `PRIMARY` (Failover Raft) y sincronización de estado:**
+   - Al detenerse el `PRIMARY`, `JettraStoreServer.stop()` difunde `TYPE_NODE_STOPPING` a los pares activos, provocando que el siguiente nodo elegible (`SECONDARY`) asuma automáticamente el rol `PRIMARY` (`LEADER`).
+   - `JettraStorePlugin.shutdownNode(...)` sondea brevemente los nodos sobrevivientes para capturar el nuevo `PRIMARY` real promovido por Raft, actualiza `cluster-state.config` marcando el nodo detenido como `STOPPED`, replica el estado a los nodos activos y notifica por SSE (`/api/cluster/events`) y `/api/cluster/status` para que la UI refleje inmediatamente al ex-`PRIMARY` como `INACTIVE / OFFLINE` y al nuevo líder como `PRIMARY / LEADER`.
+4. **Cobertura de pruebas (`JettraTestRunner`):**
+   - `ClusterStateExplorerTest.testShutdownPrimaryNodeStopsServerAndMarksOffline`: valida apagado real del `PRIMARY` y persistencia del estado `OFFLINE / DISCONNECTED` tras `refreshAllNodeStatuses(true)`.
+   - `ClusterStateExplorerTest.testShutdownPrimaryPromotesSecondaryToPrimaryAndIgnoresStaleDockerFallback`: valida el failover completo (`node-01` `PRIMARY` -> detenido -> `node-02` promovido a `PRIMARY / LEADER`) incluso en presencia de un contenedor Docker obsoleto que no cierra el puerto objetivo.

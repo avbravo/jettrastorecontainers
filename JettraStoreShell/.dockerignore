@@ -1,0 +1,13 @@
+.git
+.gitignore
+guide/
+data/
+memory/
+logs/
+*.log
+target/classes/
+target/test-classes/
+target/generated-sources/
+target/maven-archiver/
+target/maven-status/
+target/original-*.jar

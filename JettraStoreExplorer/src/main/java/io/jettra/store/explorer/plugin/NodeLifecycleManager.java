@@ -68,6 +68,9 @@ public final class NodeLifecycleManager {
     public interface DockerContainerControl {
         boolean isDockerEnvironment();
         Optional<String> findContainer(ServerNodeInfo node);
+        default Optional<String> findRunningContainer(ServerNodeInfo node) {
+            return findContainer(node);
+        }
         boolean stopContainer(String containerNameOrId, int timeoutSeconds);
         boolean startContainer(String containerNameOrId);
     }
@@ -174,7 +177,7 @@ public final class NodeLifecycleManager {
         try {
             dockerEnv = dockerController.isDockerEnvironment();
             envLabel = dockerEnv ? "DOCKER" : "NATIVE";
-            Optional<String> containerOpt = dockerEnv ? dockerController.findContainer(node) : Optional.empty();
+            Optional<String> containerOpt = dockerEnv ? dockerController.findRunningContainer(node) : Optional.empty();
             containerName = containerOpt.orElse("");
         } catch (Throwable ignored) {
             dockerEnv = false;
@@ -191,34 +194,45 @@ public final class NodeLifecycleManager {
             } catch (Exception ignored) {}
         }
 
-        // 2. Volcado limpio previo vía REST /api/v1/cluster/shutdown si responde un servicio HTTP JettraStore
-        if (tryRestShutdown(node, host, port)) {
-            mechanisms.add("REST_SHUTDOWN");
-        }
-
-        // 3. Enviar trama Raft TYPE_NODE_STOPPING al puerto TCP/Cluster del nodo (salvo si vamos a parar el contenedor directo sin bloquear)
-        if (port > 0 && tryRaftShutdown(nodeId, host, port)) {
-            mechanisms.add("RAFT_NODE_STOPPING");
-        }
-
-        // 4. Estrategia dual Docker Compose vs Proceso nativo JVM
+        // 2. Estrategia dual Docker Compose vs Proceso nativo JVM / Remoto:
+        // Si existe un contenedor EN EJECUCIÓN que corresponde exactamente a este nodo,
+        // `docker stop` envía SIGTERM limpio (disparando el shutdown hook + broadcastNodeStopping/failover)
+        // y evita que `restart: unless-stopped` lo reinicie.
         boolean dockerStopped = false;
+        boolean portClosedAfterDocker = false;
         if (!containerName.isEmpty()) {
             try {
                 if (dockerController.stopContainer(containerName, 8)) {
                     dockerStopped = true;
                     mechanisms.add("DOCKER_STOP[" + containerName + "]");
+                    portClosedAfterDocker = waitForPortClosed(host, port, 1200);
                 }
             } catch (Throwable ignored) {}
         }
-        if (!dockerStopped) {
-            if (tryProcessHandleTerminate(nodeId, host, port)) {
-                mechanisms.add("PROCESS_HANDLE_TERMINATE");
+
+        // 3. Paridad con JettraStoreDriver / JettraStoreShell:
+        // Si no se detuvo vía Docker O el puerto TCP del nodo sigue abierto, enviar trama Raft
+        // TYPE_NODE_STOPPING (LIFECYCLE_SHUTDOWN:<nodeId>) y respaldo REST autenticado /api/v1/cluster/shutdown.
+        if (!dockerStopped || !portClosedAfterDocker) {
+            boolean raftSent = port > 0 && tryRaftShutdown(nodeId, host, port);
+            if (raftSent) {
+                mechanisms.add("RAFT_NODE_STOPPING");
+            }
+            if (!raftSent || !waitForPortClosed(host, port, 450)) {
+                if (tryRestShutdown(node, host, port)) {
+                    mechanisms.add("REST_SHUTDOWN");
+                }
+            }
+            // Esperar a que el shutdown ordenado (Raft/REST) cierre el puerto antes de recurrir a ProcessHandle
+            if (!waitForPortClosed(host, port, 800)) {
+                if (tryProcessHandleTerminate(nodeId, host, port)) {
+                    mechanisms.add("PROCESS_HANDLE_TERMINATE");
+                }
             }
         }
 
-        // 5. Esperar brevemente confirmación de cierre del puerto TCP
-        boolean portClosed = waitForPortClosed(host, port, dockerStopped ? 1200 : 700);
+        // 4. Confirmar cierre real del puerto TCP
+        boolean portClosed = portClosedAfterDocker || waitForPortClosed(host, port, dockerStopped ? 1200 : 900);
         markStopped(nodeId);
 
         node.setOnline(false);
@@ -341,12 +355,21 @@ public final class NodeLifecycleManager {
     }
 
     private String acquireJwtToken(String baseUrl) {
+        String user = firstNonBlank(
+                System.getProperty("jettra.admin.username"),
+                System.getenv("JETTRA_ADMIN_USERNAME"),
+                "admin");
+        String pass = firstNonBlank(
+                System.getProperty("jettra.admin.password"),
+                System.getenv("JETTRA_ADMIN_PASSWORD"),
+                "admin-jettra");
+        String body = "{\"username\":\"" + escapeJson(user) + "\",\"password\":\"" + escapeJson(pass) + "\"}";
         try {
             HttpRequest authReq = HttpRequest.newBuilder()
                 .uri(URI.create(baseUrl + "/api/v1/auth/login"))
-                .timeout(Duration.ofMillis(500))
+                .timeout(Duration.ofMillis(600))
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
             HttpResponse<String> authResp = httpClient.send(authReq, HttpResponse.BodyHandlers.ofString());
             if (authResp.statusCode() == 200 && authResp.body() != null) {
@@ -357,6 +380,18 @@ public final class NodeLifecycleManager {
             }
         } catch (Exception ignored) {}
         return null;
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) return v.trim();
+        }
+        return "";
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private boolean tryProcessHandleTerminate(String nodeId, String host, int port) {
@@ -385,12 +420,16 @@ public final class NodeLifecycleManager {
     private boolean matchesTargetJettraStoreProcess(ProcessHandle ph, String nodeId, int port) {
         String cmdLine = ph.info().commandLine().orElse("");
         if (cmdLine.isBlank()) return false;
-        String lower = cmdLine.toLowerCase();
+        String lower = cmdLine.toLowerCase(Locale.ROOT);
         // Nunca terminar JettraStoreExplorer ni procesos no pertenecientes a JettraStore
-        if (lower.contains("jettrastoreexplorer") || lower.contains("surefire")) return false;
-        boolean isJettraStore = lower.contains("jettrastoreserver") || lower.contains("jettrastore-");
+        if (lower.contains("jettrastoreexplorer") || lower.contains("jettrastoreshell") || lower.contains("surefire")) {
+            return false;
+        }
+        boolean isJettraStore = lower.contains("jettrastoreserver")
+                || lower.contains("jettrastore-")
+                || lower.contains("jettrastore.jar");
         if (!isJettraStore) return false;
-        return lower.contains(nodeId.toLowerCase()) || (port > 0 && lower.contains(String.valueOf(port)));
+        return lower.contains(nodeId.toLowerCase(Locale.ROOT)) || (port > 0 && lower.contains(String.valueOf(port)));
     }
 
     private boolean terminateHandle(ProcessHandle ph) {
@@ -439,8 +478,22 @@ public final class NodeLifecycleManager {
 
     private boolean isLocalHost(String host) {
         if (host == null) return false;
-        String h = host.trim().toLowerCase();
-        return "127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "0.0.0.0".equals(h);
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        if ("127.0.0.1".equals(h) || "localhost".equals(h) || "::1".equals(h) || "0.0.0.0".equals(h)) {
+            return true;
+        }
+        try {
+            var ifaces = java.net.NetworkInterface.getNetworkInterfaces();
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                var addrs = ifaces.nextElement().getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    if (h.equalsIgnoreCase(addrs.nextElement().getHostAddress())) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     /**
@@ -480,9 +533,17 @@ public final class NodeLifecycleManager {
         @Override
         public Optional<String> findContainer(ServerNodeInfo node) {
             if (node == null) return Optional.empty();
-            Optional<String> viaSock = findContainerViaSocket(node);
+            Optional<String> viaSock = findContainerViaSocket(node, true);
             if (viaSock.isPresent()) return viaSock;
-            return findContainerViaCli(node);
+            return findContainerViaCli(node, true);
+        }
+
+        @Override
+        public Optional<String> findRunningContainer(ServerNodeInfo node) {
+            if (node == null) return Optional.empty();
+            Optional<String> viaSock = findContainerViaSocket(node, false);
+            if (viaSock.isPresent()) return viaSock;
+            return findContainerViaCli(node, false);
         }
 
         @Override
@@ -514,8 +575,9 @@ public final class NodeLifecycleManager {
             return runDockerCli("start", containerNameOrId.trim());
         }
 
-        private Optional<String> findContainerViaSocket(ServerNodeInfo node) {
-            Map.Entry<Integer, String> res = callDockerUnixSocket("GET", "/containers/json?all=true");
+        private Optional<String> findContainerViaSocket(ServerNodeInfo node, boolean includeStopped) {
+            String query = includeStopped ? "/containers/json?all=true" : "/containers/json?all=false";
+            Map.Entry<Integer, String> res = callDockerUnixSocket("GET", query);
             if (res == null || res.getKey() != 200 || res.getValue() == null || res.getValue().isBlank()) {
                 return Optional.empty();
             }
@@ -529,6 +591,9 @@ public final class NodeLifecycleManager {
                 int nodeRestPort = node.getRestPort() > 0 ? node.getRestPort() : (nodePort >= 50001 && nodePort <= 50009 ? 60000 + (nodePort - 50000) : (nodePort >= 9091 && nodePort <= 9099 ? nodePort - 1010 : -1));
 
                 for (JsonNode c : array) {
+                    if (!includeStopped && !"running".equalsIgnoreCase(c.path("State").asText(""))) {
+                        continue;
+                    }
                     String id = c.path("Id").asText("");
                     if (!selfHost.isEmpty() && id.toLowerCase(Locale.ROOT).startsWith(selfHost)) {
                         continue;
@@ -548,10 +613,15 @@ public final class NodeLifecycleManager {
                     }
 
                     if (matchesCandidateName(nameLower, serviceLabel, nodeIdLower, nodeHostLower)) {
+                        // Si el nodo apunta a un puerto específico distinto del estándar, verificar Env/Ports
+                        // para no confundir un nodo bare-metal en puerto efímero con un contenedor distinto.
+                        if (nodePort > 0 && (nodePort < 50001 || nodePort > 50099) && !matchesContainerEnvViaSocket(id, nodeIdLower, nodePort, nodeRestPort)) {
+                            continue;
+                        }
                         return Optional.of(!primaryName.isEmpty() ? primaryName : id);
                     }
 
-                    // Coincidencia por puerto publicado únicamente en contenedores jettra
+                    // Coincidencia por puerto publicado o variables de entorno (network_mode: host) en contenedores jettra
                     String imageLower = c.path("Image").asText("").toLowerCase(Locale.ROOT);
                     if (nameLower.contains("jettra") || imageLower.contains("jettra") || serviceLabel.contains("jettra")) {
                         JsonNode ports = c.path("Ports");
@@ -563,17 +633,72 @@ public final class NodeLifecycleManager {
                                 }
                             }
                         }
+                        if (matchesContainerEnvViaSocket(id, nodeIdLower, nodePort, nodeRestPort)) {
+                            return Optional.of(!primaryName.isEmpty() ? primaryName : id);
+                        }
                     }
                 }
             } catch (Exception ignored) {}
             return Optional.empty();
         }
 
-        private Optional<String> findContainerViaCli(ServerNodeInfo node) {
+        private boolean matchesContainerEnvViaSocket(String containerId, String nodeIdLower, int nodePort, int nodeRestPort) {
+            if (containerId == null || containerId.isBlank()) return false;
             try {
-                ProcessBuilder pb = new ProcessBuilder(
-                    "docker", "ps", "-a", "--format", "{{.Names}}|{{.Ports}}|{{.Label \"com.docker.compose.service\"}}"
-                );
+                Map.Entry<Integer, String> res = callDockerUnixSocket("GET", "/containers/" + URLEncoder.encode(containerId, StandardCharsets.UTF_8) + "/json");
+                if (res == null || res.getKey() != 200 || res.getValue() == null) return false;
+                JsonNode root = mapper.readTree(res.getValue());
+                JsonNode envArr = root.path("Config").path("Env");
+                if (!envArr.isArray()) return false;
+                String envNodeId = "";
+                int envGrpc = -1;
+                int envRest = -1;
+                for (JsonNode e : envArr) {
+                    String kv = e.asText("");
+                    int eq = kv.indexOf('=');
+                    if (eq <= 0) continue;
+                    String k = kv.substring(0, eq).trim();
+                    String v = kv.substring(eq + 1).trim();
+                    if ("CLUSTER_NODE_ID".equals(k) || "JETTRA_NODE_ID".equals(k)) {
+                        if (!v.isEmpty()) envNodeId = v.toLowerCase(Locale.ROOT);
+                    } else if ("CLUSTER_NODE_GRPC_PORT".equals(k) || "JETTRA_GRPC_PORT".equals(k)) {
+                        try { envGrpc = Integer.parseInt(v); } catch (NumberFormatException ignored) {}
+                    } else if ("CLUSTER_NODE_REST_PORT".equals(k) || "JETTRA_REST_PORT".equals(k)) {
+                        try { envRest = Integer.parseInt(v); } catch (NumberFormatException ignored) {}
+                    }
+                }
+                if (!nodeIdLower.isEmpty() && nodeIdLower.equals(envNodeId)) {
+                    return true;
+                }
+                if (nodePort > 0 && envGrpc == nodePort) {
+                    return true;
+                }
+                if (nodeRestPort > 0 && envRest == nodeRestPort) {
+                    return true;
+                }
+            } catch (Exception ignored) {}
+            return false;
+        }
+
+        private Optional<String> findContainerViaCli(ServerNodeInfo node, boolean includeStopped) {
+            for (String dockerBin : resolveDockerBinaries()) {
+                Optional<String> found = findContainerViaCliWithBin(dockerBin, node, includeStopped);
+                if (found.isPresent()) return found;
+            }
+            return Optional.empty();
+        }
+
+        private Optional<String> findContainerViaCliWithBin(String dockerBin, ServerNodeInfo node, boolean includeStopped) {
+            try {
+                List<String> cmd = new ArrayList<>();
+                cmd.add(dockerBin);
+                cmd.add("ps");
+                if (includeStopped) {
+                    cmd.add("-a");
+                }
+                cmd.add("--format");
+                cmd.add("{{.Names}}|{{.Ports}}|{{.Label \"com.docker.compose.service\"}}");
+                ProcessBuilder pb = new ProcessBuilder(cmd);
                 pb.redirectErrorStream(true);
                 Process proc = pb.start();
                 boolean finished = proc.waitFor(1500, TimeUnit.MILLISECONDS);
@@ -609,11 +734,29 @@ public final class NodeLifecycleManager {
             return Optional.empty();
         }
 
+        private List<String> resolveDockerBinaries() {
+            List<String> bins = new ArrayList<>();
+            bins.add("docker");
+            Path snapDocker = Path.of("/snap/bin/docker");
+            if (Files.isExecutable(snapDocker)) {
+                bins.add(snapDocker.toString());
+            }
+            return bins;
+        }
+
         private boolean matchesCandidateName(String nameLower, String serviceLabel, String nodeIdLower, String nodeHostLower) {
             if (nodeIdLower.isEmpty()) return false;
             String prefixed = "jettra-" + nodeIdLower;
-            if (nameLower.equals(prefixed) || nameLower.equals(nodeIdLower)
-                    || serviceLabel.equals(prefixed) || serviceLabel.equals(nodeIdLower)) {
+            String hubPrefixed = "jettra-hub-" + nodeIdLower;
+            if (nameLower.equals(prefixed) || nameLower.equals(hubPrefixed) || nameLower.equals(nodeIdLower)
+                    || serviceLabel.equals(prefixed) || serviceLabel.equals(hubPrefixed) || serviceLabel.equals(nodeIdLower)) {
+                return true;
+            }
+            if ((nameLower.contains("jettra") && nameLower.endsWith("-" + nodeIdLower))
+                    || (serviceLabel.contains("jettra") && serviceLabel.endsWith("-" + nodeIdLower))) {
+                return true;
+            }
+            if ("node-01".equals(nodeIdLower) && ("jettrastore".equals(nameLower) || "jettrastore".equals(serviceLabel))) {
                 return true;
             }
             if (!nodeHostLower.isEmpty() && !nodeHostLower.equals("127.0.0.1") && !nodeHostLower.equals("localhost")) {
@@ -623,22 +766,25 @@ public final class NodeLifecycleManager {
         }
 
         private boolean runDockerCli(String... args) {
-            try {
-                List<String> cmd = new ArrayList<>();
-                cmd.add("docker");
-                for (String a : args) cmd.add(a);
-                ProcessBuilder pb = new ProcessBuilder(cmd);
-                pb.redirectErrorStream(true);
-                Process p = pb.start();
-                boolean ok = p.waitFor(10, TimeUnit.SECONDS);
-                if (!ok) {
-                    p.destroyForcibly();
-                    return false;
-                }
-                return p.exitValue() == 0;
-            } catch (Exception ignored) {
-                return false;
+            for (String dockerBin : resolveDockerBinaries()) {
+                try {
+                    List<String> cmd = new ArrayList<>();
+                    cmd.add(dockerBin);
+                    for (String a : args) cmd.add(a);
+                    ProcessBuilder pb = new ProcessBuilder(cmd);
+                    pb.redirectErrorStream(true);
+                    Process p = pb.start();
+                    boolean ok = p.waitFor(10, TimeUnit.SECONDS);
+                    if (!ok) {
+                        p.destroyForcibly();
+                        continue;
+                    }
+                    if (p.exitValue() == 0) {
+                        return true;
+                    }
+                } catch (Exception ignored) {}
             }
+            return false;
         }
 
         private Map.Entry<Integer, String> callDockerUnixSocket(String method, String path) {

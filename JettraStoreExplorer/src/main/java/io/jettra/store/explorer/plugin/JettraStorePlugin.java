@@ -122,17 +122,18 @@ public class JettraStorePlugin {
             String primaryEndpoint,
             int nodeCount,
             long stateVersion,
-            String message
-    ) {}
+            String message) {
+    }
 
     public synchronized void initClusterConnectionConfig() {
         loadMicroprofileConfig();
-        this.activeClusterConnectionState =
-                io.jettra.driver.config.JettraConnectionConfigManager.loadInitialConnection(this.loadedConfigProps);
+        this.activeClusterConnectionState = io.jettra.driver.config.JettraConnectionConfigManager
+                .loadInitialConnection(this.loadedConfigProps);
     }
 
     /**
-     * Recarga la configuración MicroProfile, el estado de conexión del clúster y la topología
+     * Recarga la configuración MicroProfile, el estado de conexión del clúster y la
+     * topología
      * inicial de nodos a partir de las propiedades vigentes del entorno/JVM.
      */
     public void reloadRuntimeConfiguration() {
@@ -182,9 +183,12 @@ public class JettraStorePlugin {
     }
 
     /**
-     * Valida, prueba y opcionalmente persiste en {@code conecction.config} la dirección {@code host:port}
-     * del clúster, obteniendo {@code cluster-state.config} desde el nodo {@code PRIMARY} vigente
-     * y propagando el cambio a toda la UI y operaciones de {@code JettraStoreExplorer}.
+     * Valida, prueba y opcionalmente persiste en {@code conecction.config} la
+     * dirección {@code host:port}
+     * del clúster, obteniendo {@code cluster-state.config} desde el nodo
+     * {@code PRIMARY} vigente
+     * y propagando el cambio a toda la UI y operaciones de
+     * {@code JettraStoreExplorer}.
      */
     public synchronized ConnectionApplyResult applyAndSaveClusterConnection(
             String rawEndpoints,
@@ -194,7 +198,8 @@ public class JettraStorePlugin {
         String normalized;
         List<io.jettra.driver.config.JettraConnectionConfigManager.Endpoint> endpoints;
         try {
-            normalized = io.jettra.driver.config.JettraConnectionConfigManager.normalizeAndValidateClusterIpNodes(rawEndpoints);
+            normalized = io.jettra.driver.config.JettraConnectionConfigManager
+                    .normalizeAndValidateClusterIpNodes(rawEndpoints);
             endpoints = io.jettra.driver.config.JettraConnectionConfigManager.parseEndpointsStrict(normalized);
         } catch (IllegalArgumentException ex) {
             this.lastConnectionSyncError = ex.getMessage();
@@ -210,7 +215,8 @@ public class JettraStorePlugin {
         boolean persisted = false;
         if (persistToFile) {
             try {
-                newState = io.jettra.driver.config.JettraConnectionConfigManager.saveConnectionAtomically(normalized, effectiveUser);
+                newState = io.jettra.driver.config.JettraConnectionConfigManager.saveConnectionAtomically(normalized,
+                        effectiveUser);
                 persisted = true;
             } catch (IOException ex) {
                 this.lastConnectionSyncError = "No se pudo guardar conecction.config: " + ex.getMessage();
@@ -228,7 +234,8 @@ public class JettraStorePlugin {
         this.activeClusterConnectionState = newState;
         this.connectionExplicitlyApplied = true;
 
-        // Reiniciar JettraClient cacheado para reconectar inmediatamente al nuevo clúster/PRIMARY
+        // Reiniciar JettraClient cacheado para reconectar inmediatamente al nuevo
+        // clúster/PRIMARY
         if (this.driverClient != null) {
             try {
                 this.driverClient.close();
@@ -282,11 +289,13 @@ public class JettraStorePlugin {
             reconcilePrimaryLeadership();
         }
 
-        // Sincronizar perfil activo mostrado en /connections y catálogo de bases de datos
+        // Sincronizar perfil activo mostrado en /connections y catálogo de bases de
+        // datos
         ConnectionProfile primaryProfile = new ConnectionProfile(
                 "conn_local", "Clúster Activo (" + normalized + ")",
                 "tcp://" + normalized, effectiveUser,
-                activeConnection != null && activeConnection.getPassword() != null ? activeConnection.getPassword() : "admin-jettra",
+                activeConnection != null && activeConnection.getPassword() != null ? activeConnection.getPassword()
+                        : "admin-jettra",
                 true);
         saveOrUpdateProfile(primaryProfile);
         this.activeConnection = primaryProfile;
@@ -299,14 +308,17 @@ public class JettraStorePlugin {
         notifyClusterChanged();
 
         boolean primaryResolved = snap != null;
-        String primaryNodeId = snap != null ? snap.primaryNodeId() : (getPrimaryNode() != null ? getPrimaryNode().getId() : "");
+        String primaryNodeId = snap != null ? snap.primaryNodeId()
+                : (getPrimaryNode() != null ? getPrimaryNode().getId() : "");
         String primaryEp = snap != null ? (snap.primaryHost() + ":" + snap.primaryGrpcPort()) : normalized;
         long ver = snap != null ? snap.stateVersion() : 0L;
         String msg = primaryResolved
-                ? String.format("Conexión %s a %s -> PRIMARY activo '%s' (%s), %d nodo(s) sincronizados desde cluster-state.config.",
+                ? String.format(
+                        "Conexión %s a %s -> PRIMARY activo '%s' (%s), %d nodo(s) sincronizados desde cluster-state.config.",
                         persisted ? "guardada en conecction.config y aplicada" : "aplicada",
                         normalized, primaryNodeId, primaryEp, serverNodes.size())
-                : String.format("Conexión %s (%s). Nodo PRIMARY aún no alcanzable; sincronización automática en espera.",
+                : String.format(
+                        "Conexión %s (%s). Nodo PRIMARY aún no alcanzable; sincronización automática en espera.",
                         persisted ? "guardada en conecction.config" : "configurada", normalized);
 
         logPoliceIncident("Cluster Connection", msg, primaryResolved ? "OK" : "WARN",
@@ -763,9 +775,11 @@ public class JettraStorePlugin {
             loadMicroprofileConfig();
         }
 
-        // 1. Conexión inicial al clúster tomada desde conecction.config o cluster.ip.nodes
+        // 1. Conexión inicial al clúster tomada desde conecction.config o
+        // cluster.ip.nodes
         var connState = getClusterConnectionState();
-        boolean hasSeedEndpoints = connState != null && connState.endpoints() != null && !connState.endpoints().isEmpty();
+        boolean hasSeedEndpoints = connState != null && connState.endpoints() != null
+                && !connState.endpoints().isEmpty();
 
         if (hasSeedEndpoints) {
             int idx = 1;
@@ -1144,7 +1158,8 @@ public class JettraStorePlugin {
             }
         }
 
-        // 3. Revisar topología persistida en cluster-state.config o cluster.config opcional en disco
+        // 3. Revisar topología persistida en cluster-state.config o cluster.config
+        // opcional en disco
         try {
             Path clusterFile = io.jettra.store.core.JettraConfigValidator.locateActiveClusterStateOrSeedFile();
             if (clusterFile != null && Files.exists(clusterFile)) {
@@ -1316,14 +1331,17 @@ public class JettraStorePlugin {
     private volatile String driverClientEndpoint = "";
 
     /**
-     * Devuelve el cliente estandarizado {@link io.jettra.driver.JettraClient} ({@code JettraStoreDriver})
-     * conectado al nodo PRIMARY vigente del clúster. Todas las operaciones de clúster y base de datos
+     * Devuelve el cliente estandarizado {@link io.jettra.driver.JettraClient}
+     * ({@code JettraStoreDriver})
+     * conectado al nodo PRIMARY vigente del clúster. Todas las operaciones de
+     * clúster y base de datos
      * de {@code JettraStoreExplorer} se enrutan a través de este driver.
      */
     public synchronized io.jettra.driver.JettraClient getDriverClient() {
         ServerNodeInfo primary = getPrimaryNode();
         String host = (primary != null && primary.getHost() != null && !primary.getHost().isBlank())
-                ? primary.getHost().trim() : "127.0.0.1";
+                ? primary.getHost().trim()
+                : "127.0.0.1";
         int port = (primary != null && primary.getPort() > 0) ? primary.getPort() : 50001;
         String endpointKey = host + ":" + port;
         if (driverClient == null || !endpointKey.equals(driverClientEndpoint)) {
@@ -1341,10 +1359,13 @@ public class JettraStorePlugin {
     }
 
     /**
-     * Sincroniza la lista en memoria de {@code serverNodes} con el {@code cluster.config}
+     * Sincroniza la lista en memoria de {@code serverNodes} con el
+     * {@code cluster.config}
      * autoritativo del nodo PRIMARY cuando éste responde de forma remota.
-     * De este modo, cualquier nodo agregado o removido desde JettraStoreShell o JettraStoreDriver
-     * se refleja automáticamente en {@code /cluster}, {@code /map} y {@code /api/cluster/status}.
+     * De este modo, cualquier nodo agregado o removido desde JettraStoreShell o
+     * JettraStoreDriver
+     * se refleja automáticamente en {@code /cluster}, {@code /map} y
+     * {@code /api/cluster/status}.
      */
     public boolean syncTopologyFromPrimaryIfChanged(boolean force) {
         long now = System.currentTimeMillis();
@@ -1358,9 +1379,7 @@ public class JettraStorePlugin {
             if (primary != null && primary.getHost() != null && !primary.getHost().isBlank() && primary.getPort() > 0) {
                 seeds.add(primary.getHost().trim() + ":" + primary.getPort());
             }
-            boolean includeConnSeeds = serverNodes.isEmpty()
-                    || connectionExplicitlyApplied
-                    || (this.activeClusterConnectionState != null);
+            boolean includeConnSeeds = serverNodes.isEmpty() || connectionExplicitlyApplied;
             if (includeConnSeeds && this.activeClusterConnectionState != null
                     && this.activeClusterConnectionState.endpoints() != null) {
                 for (var ep : this.activeClusterConnectionState.endpoints()) {
@@ -1388,7 +1407,8 @@ public class JettraStorePlugin {
                 if (snap.statuses() != null) {
                     for (var n : snap.nodes()) {
                         ServerNodeInfo info = getNodeById(n.id());
-                        if (info != null && "STOPPED".equalsIgnoreCase(snap.statuses().get(n.id().toLowerCase(Locale.ROOT)))) {
+                        if (info != null
+                                && "STOPPED".equalsIgnoreCase(snap.statuses().get(n.id().toLowerCase(Locale.ROOT)))) {
                             if (info.isOnline() || !"DISCONNECTED".equalsIgnoreCase(info.getRaftState())) {
                                 info.setOnline(false);
                                 info.setRaftState("DISCONNECTED");
@@ -1414,8 +1434,10 @@ public class JettraStorePlugin {
     }
 
     /**
-     * Aplica una lista autoritativa de nodos (por ejemplo obtenida del PRIMARY) sobre {@code serverNodes},
-     * agregando nodos nuevos, actualizando endpoints y removiendo nodos eliminados externamente.
+     * Aplica una lista autoritativa de nodos (por ejemplo obtenida del PRIMARY)
+     * sobre {@code serverNodes},
+     * agregando nodos nuevos, actualizando endpoints y removiendo nodos eliminados
+     * externamente.
      */
     public synchronized boolean applyAuthoritativeClusterNodes(
             List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> authoritative,
@@ -1467,6 +1489,7 @@ public class JettraStorePlugin {
         }
 
         if (!changed) {
+            persistClusterStateSnapshotIfPresent(rawClusterConfigContent);
             return false;
         }
 
@@ -1480,18 +1503,49 @@ public class JettraStorePlugin {
         serverNodes.clear();
         serverNodes.addAll(updatedNodes);
         saveClusterNodes();
-        if (rawClusterConfigContent != null && !rawClusterConfigContent.isBlank()) {
-            try {
-                Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
-                if (stateFile != null) {
-                    io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(
-                            stateFile, rawClusterConfigContent.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                }
-            } catch (Exception ignored) {
-            }
-        }
+        persistClusterStateSnapshotIfPresent(rawClusterConfigContent);
         notifyClusterChanged();
         return true;
+    }
+
+    private void persistClusterStateSnapshotIfPresent(String rawClusterConfigContent) {
+        if (rawClusterConfigContent == null || rawClusterConfigContent.isBlank()) {
+            return;
+        }
+        try {
+            Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
+            if (stateFile != null) {
+                io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(
+                        stateFile, rawClusterConfigContent.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Sincroniza en tiempo real el archivo {@code cluster-state.config} y los
+     * estados
+     * de todos los nodos desde el nodo PRIMARY activo al iniciar sesión en
+     * JettraStoreExplorer.
+     * Nunca lanza excepciones para no bloquear el acceso si el clúster está
+     * temporalmente offline.
+     */
+    public boolean syncClusterStateOnLogin() {
+        try {
+            boolean synced = syncTopologyFromPrimaryIfChanged(true);
+            ClusterConfigSnapshot liveSnap = fetchPrimaryClusterConfig();
+            if (liveSnap != null && liveSnap.fromRemotePrimary()
+                    && liveSnap.content() != null && !liveSnap.content().isBlank()) {
+                persistClusterStateSnapshotIfPresent(liveSnap.content());
+                if (liveSnap.valid() && liveSnap.parsedNodes() != null && !liveSnap.parsedNodes().isEmpty()) {
+                    synced = applyAuthoritativeClusterNodes(liveSnap.parsedNodes(), liveSnap.content()) || synced;
+                }
+            }
+            refreshAllNodeStatuses(true);
+            return synced || (liveSnap != null && liveSnap.fromRemotePrimary());
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     public void refreshAllNodeStatuses(boolean force) {
@@ -1693,7 +1747,8 @@ public class JettraStorePlugin {
     }
 
     /**
-     * Genera el contenido actualizado del archivo persistente cluster-state.config a partir de la
+     * Genera el contenido actualizado del archivo persistente cluster-state.config
+     * a partir de la
      * topología y estado actuales de los nodos, preservando versión y estados.
      */
     public synchronized byte[] buildClusterConfigBytesFromNodes() {
@@ -1720,7 +1775,8 @@ public class JettraStorePlugin {
         Properties baseProps = (stateOrSeed != null && Files.exists(stateOrSeed))
                 ? io.jettra.store.core.JettraConfigValidator.loadProperties(stateOrSeed)
                 : new Properties();
-        long nextVer = Math.max(1L, io.jettra.store.core.JettraConfigValidator.parseClusterStateVersion(baseProps) + 1L);
+        long nextVer = Math.max(1L,
+                io.jettra.store.core.JettraConfigValidator.parseClusterStateVersion(baseProps) + 1L);
         return io.jettra.store.core.JettraConfigValidator.buildCanonicalClusterStateBytes(
                 canonical, statuses, baseProps, nextVer, "jettra-explorer");
     }
@@ -1812,8 +1868,9 @@ public class JettraStorePlugin {
                     results.add("✅ [" + roleTag + "] " + target.getId() + " (" + target.getHost() + ":"
                             + target.getPort() + "): cluster.config sincronizado (vía JettraStoreDriver)");
                 } else {
-                    results.add("⚠️ [" + roleTag + "] " + target.getId() + " (" + target.getHost() + ":" + target.getPort()
-                            + "): no alcanzable o rechazado");
+                    results.add(
+                            "⚠️ [" + roleTag + "] " + target.getId() + " (" + target.getHost() + ":" + target.getPort()
+                                    + "): no alcanzable o rechazado");
                 }
             } catch (Exception ex) {
                 results.add("⚠️ [" + roleTag + "] " + target.getId() + " (" + target.getHost() + ":" + target.getPort()
@@ -1842,7 +1899,8 @@ public class JettraStorePlugin {
             try {
                 int rpcConnectMs = Math.min(1200, Math.max(50, this.healthCheckTimeoutMs));
                 int rpcReadMs = Math.min(1500, Math.max(80, this.healthCheckTimeoutMs));
-                var remoteCfg = getDriverClient().readPrimaryClusterConfigFrom(primary.getHost(), primary.getPort(), rpcConnectMs, rpcReadMs);
+                var remoteCfg = getDriverClient().readPrimaryClusterConfigFrom(primary.getHost(), primary.getPort(),
+                        rpcConnectMs, rpcReadMs);
                 if (remoteCfg != null && remoteCfg.content() != null && !remoteCfg.content().isBlank()) {
                     content = remoteCfg.content();
                     fromRemote = true;
@@ -1951,13 +2009,15 @@ public class JettraStorePlugin {
         }
         logPoliceIncident("Cluster State Edit", "cluster-state.config guardado y validado (" + bytes.length + " bytes)",
                 "OK", "Editado por Administrador");
-        return new ClusterSyncReport(true, "Archivo cluster-state.config guardado y validado correctamente (sin duplicados).",
+        return new ClusterSyncReport(true,
+                "Archivo cluster-state.config guardado y validado correctamente (sin duplicados).",
                 List.of());
     }
 
     /**
      * Sincroniza todos los archivos cluster-state.config del clúster tomando como
-     * fuente el cluster-state.config validado del nodo PRIMARY (o el contenido editado si se proporciona).
+     * fuente el cluster-state.config validado del nodo PRIMARY (o el contenido
+     * editado si se proporciona).
      */
     public synchronized ClusterSyncReport synchronizeAllClusterConfigFiles(String optionalContent) {
         if (optionalContent != null && !optionalContent.isBlank()) {
@@ -2066,7 +2126,8 @@ public class JettraStorePlugin {
             saveClusterNodes();
             replicateClusterConfigToNodes();
             logPoliceIncident("Raft Quorum K9",
-                    "Nodo detenido expulsado del clúster y limpiado de cluster-state.config (zero-downtime): " + cleanId,
+                    "Nodo detenido expulsado del clúster y limpiado de cluster-state.config (zero-downtime): "
+                            + cleanId,
                     "WARN", "cluster-state.config replicado sin detener nodos activos");
             try {
                 io.jettra.store.cluster.JettraClusterEventBus.getInstance().publish(
@@ -2083,10 +2144,23 @@ public class JettraStorePlugin {
         if (n == null) {
             return new NodeLifecycleManager.ShutdownOutcome(false, false, "NONE", "Nodo no encontrado: " + id, 0);
         }
+        boolean wasPrimary = isPrimaryRole(n.getRole());
         NodeLifecycleManager.ShutdownOutcome outcome = lifecycleManager.shutdownNode(n);
         if (outcome.offlineVerified() || !n.isOnline()) {
+            n.setOnline(false);
             n.setRaftState("DISCONNECTED");
+            if (wasPrimary && serverNodes.size() > 1) {
+                awaitFailoverPromotionOnRemainingNodes(n.getId());
+            }
             reconcilePrimaryLeadership();
+            try {
+                Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
+                if (stateFile != null && Files.exists(stateFile)) {
+                    io.jettra.store.core.JettraConfigValidator.updateNodeStatusInStateFile(
+                            stateFile, n.getId(), "STOPPED", "jettra-explorer");
+                }
+            } catch (Exception ignored) {
+            }
             replicateClusterConfigToNodes();
             notifyClusterChanged();
         }
@@ -2096,6 +2170,47 @@ public class JettraStorePlugin {
                 outcome.offlineVerified() ? "WARN" : "INFO",
                 outcome.message());
         return outcome;
+    }
+
+    /**
+     * Tras detener un nodo PRIMARY en un clúster multinodo, consulta brevemente los nodos
+     * restantes para capturar el failover real promovido por Raft (nuevo PRIMARY / LEADER)
+     * en paridad con JettraStoreDriver y JettraStoreShell.
+     */
+    private void awaitFailoverPromotionOnRemainingNodes(String stoppedPrimaryId) {
+        List<ServerNodeInfo> peers = new ArrayList<>();
+        for (ServerNodeInfo candidate : serverNodes) {
+            if (candidate != null && !candidate.getId().equalsIgnoreCase(stoppedPrimaryId)) {
+                peers.add(candidate);
+            }
+        }
+        if (peers.isEmpty()) {
+            return;
+        }
+        long deadline = System.currentTimeMillis() + 1200L;
+        int probeTimeout = Math.min(350, Math.max(120, this.healthCheckTimeoutMs));
+        while (System.currentTimeMillis() < deadline) {
+            boolean promotedDetected = false;
+            boolean anyAlive = false;
+            for (ServerNodeInfo peer : peers) {
+                boolean alive = checkNodeRealReachability(peer, probeTimeout);
+                if (alive) {
+                    anyAlive = true;
+                    if (isPrimaryRole(peer.getRole())) {
+                        promotedDetected = true;
+                    }
+                }
+            }
+            if (promotedDetected || !anyAlive) {
+                return;
+            }
+            try {
+                Thread.sleep(100L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     public synchronized NodeLifecycleManager.StartOutcome startNode(String id) {
@@ -2631,9 +2746,12 @@ public class JettraStorePlugin {
     }
 
     /**
-     * Sincroniza los Buckets reales, esquemas (DEFINED/NONE), índices y registros (con JettraId)
-     * de la base de datos indicada directamente desde {@code JettraStoreDriver} / nodo {@code PRIMARY},
-     * garantizando consistencia exacta entre {@code JettraStoreShell} y {@code JettraStoreExplorer (/explorer)}.
+     * Sincroniza los Buckets reales, esquemas (DEFINED/NONE), índices y registros
+     * (con JettraId)
+     * de la base de datos indicada directamente desde {@code JettraStoreDriver} /
+     * nodo {@code PRIMARY},
+     * garantizando consistencia exacta entre {@code JettraStoreShell} y
+     * {@code JettraStoreExplorer (/explorer)}.
      */
     public synchronized boolean syncDatabaseContentsFromDriver(String dbName) {
         this.lastExplorerSyncError = null;
@@ -2654,7 +2772,8 @@ public class JettraStorePlugin {
             Set<String> docBucketNames = client.getDocumentEngineNames(cleanDb);
             List<io.jettra.store.engine.index.JettraIndexManager.IndexInfo> allIndexes = client.listIndexes(cleanDb);
 
-            // Mapear todos los buckets reales descubiertos (desde BucketMetadata + motores reales)
+            // Mapear todos los buckets reales descubiertos (desde BucketMetadata + motores
+            // reales)
             Map<String, io.jettra.store.core.JettraBucketSchema.BucketMetadata> discoveredMeta = new LinkedHashMap<>();
             if (bucketMetas != null) {
                 for (var bm : bucketMetas) {
@@ -2665,7 +2784,8 @@ public class JettraStorePlugin {
             }
             if (docBucketNames != null) {
                 for (String bName : docBucketNames) {
-                    if (bName == null || bName.isBlank()) continue;
+                    if (bName == null || bName.isBlank())
+                        continue;
                     String key = bName.trim().toLowerCase(Locale.ROOT);
                     discoveredMeta.putIfAbsent(key, new io.jettra.store.core.JettraBucketSchema.BucketMetadata(
                             cleanDb, "DOCUMENT", bName.trim(),
@@ -2684,7 +2804,8 @@ public class JettraStorePlugin {
             }
 
             List<EngineBucketInfo> syncedBuckets = new ArrayList<>();
-            java.time.format.DateTimeFormatter fmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+            java.time.format.DateTimeFormatter fmt = java.time.format.DateTimeFormatter
+                    .ofPattern("yyyy-MM-dd HH:mm:ss");
             String nowTs = java.time.LocalDateTime.now().format(fmt);
 
             for (var bm : discoveredMeta.values()) {
@@ -2709,11 +2830,13 @@ public class JettraStorePlugin {
                 long totalBytes = 0L;
                 List<EngineRecordInfo> recordInfos = new ArrayList<>();
                 for (Map<String, Object> doc : rawRecords) {
-                    if (doc == null) continue;
+                    if (doc == null)
+                        continue;
                     String recId = doc.get("jettraId") != null && !String.valueOf(doc.get("jettraId")).isBlank()
                             ? String.valueOf(doc.get("jettraId")).trim()
                             : (doc.get("_id") != null ? String.valueOf(doc.get("_id")).trim() : "");
-                    if (recId.isBlank()) continue;
+                    if (recId.isBlank())
+                        continue;
 
                     EngineRecordInfo existingRec = prevRecordsById.get(recId.toLowerCase(Locale.ROOT));
                     String detailsJson;
@@ -2724,9 +2847,10 @@ public class JettraStorePlugin {
                     }
                     totalBytes += detailsJson.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
 
-                    String summary = (existingRec != null && existingRec.getSummary() != null && !existingRec.getSummary().isBlank())
-                            ? existingRec.getSummary()
-                            : buildRecordSummary(doc, recId);
+                    String summary = (existingRec != null && existingRec.getSummary() != null
+                            && !existingRec.getSummary().isBlank())
+                                    ? existingRec.getSummary()
+                                    : buildRecordSummary(doc, recId);
                     long version = doc.get("_version") instanceof Number vn ? Math.max(1L, vn.longValue()) : 1L;
                     if (existingRec != null && existingRec.getVersion() > version) {
                         version = existingRec.getVersion();
@@ -2756,19 +2880,22 @@ public class JettraStorePlugin {
 
                 EngineBucketInfo bucketInfo = new EngineBucketInfo(
                         cleanDb, bName, engType,
-                        Math.max(recordInfos.size(), prev != null && rawRecords.isEmpty() ? prev.getTotalObjects() : recordInfos.size()),
+                        Math.max(recordInfos.size(),
+                                prev != null && rawRecords.isEmpty() ? prev.getTotalObjects() : recordInfos.size()),
                         totalBytes,
                         "Bucket persistido en " + cleanDb + " [" + engType + " • " + structType + "]");
                 bucketInfo.setStructureType(structType);
                 if (bm.attributes() != null && !bm.attributes().isEmpty()) {
                     bucketInfo.setAttributes(bm.attributes());
-                } else if (prev != null && !prev.getAttributes().isEmpty() && "DEFINED".equalsIgnoreCase(prev.getStructureType())) {
+                } else if (prev != null && !prev.getAttributes().isEmpty()
+                        && "DEFINED".equalsIgnoreCase(prev.getStructureType())) {
                     bucketInfo.setStructureType("DEFINED");
                     bucketInfo.setAttributes(prev.getAttributes());
                 }
                 bucketInfo.getSampleRecords().addAll(recordInfos);
 
-                // Sincronizar índices reales asociados a este Bucket (fusionando índices existentes sin duplicar)
+                // Sincronizar índices reales asociados a este Bucket (fusionando índices
+                // existentes sin duplicar)
                 Set<String> seenIdx = new HashSet<>();
                 if (allIndexes != null) {
                     for (var idx : allIndexes) {
@@ -2791,7 +2918,8 @@ public class JettraStorePlugin {
                 syncedBuckets.add(bucketInfo);
             }
 
-            // Conservar cualquier bucket ya registrado en el catálogo UI que no haya sido devuelto por el driver
+            // Conservar cualquier bucket ya registrado en el catálogo UI que no haya sido
+            // devuelto por el driver
             for (EngineBucketInfo existing : existingList) {
                 String k = existing.getBucketName().trim().toLowerCase(Locale.ROOT);
                 if (!discoveredMeta.containsKey(k)) {
@@ -2823,7 +2951,8 @@ public class JettraStorePlugin {
                     valStr = valStr.substring(0, 37) + "...";
                 }
                 parts.add(k + "=" + valStr);
-                if (parts.size() >= 4) break;
+                if (parts.size() >= 4)
+                    break;
             }
         }
         return parts.isEmpty() ? ("JettraId: " + fallbackId) : String.join(" • ", parts);
@@ -2845,13 +2974,15 @@ public class JettraStorePlugin {
 
     public EngineBucketInfo getBucket(String dbName, String bucketName) {
         EngineBucketInfo exact = findBucketExact(dbName, bucketName);
-        if (exact != null) return exact;
+        if (exact != null)
+            return exact;
         List<EngineBucketInfo> list = getBuckets(dbName);
         return list.isEmpty() ? null : list.get(0);
     }
 
     public EngineBucketInfo findBucketExact(String dbName, String bucketName) {
-        if (dbName == null || bucketName == null || bucketName.isBlank()) return null;
+        if (dbName == null || bucketName == null || bucketName.isBlank())
+            return null;
         for (EngineBucketInfo b : getBuckets(dbName)) {
             if (b.getBucketName().equalsIgnoreCase(bucketName.trim())) {
                 return b;
@@ -2882,8 +3013,7 @@ public class JettraStorePlugin {
         return List.of(
                 io.jettra.store.core.StorageMode.JVM_RAM,
                 io.jettra.store.core.StorageMode.DISK_MEMORY,
-                io.jettra.store.core.StorageMode.OFF_HEAP
-        );
+                io.jettra.store.core.StorageMode.OFF_HEAP);
     }
 
     public synchronized boolean createDatabase(String dbName, String description) {
@@ -2897,7 +3027,8 @@ public class JettraStorePlugin {
 
     public synchronized boolean createDatabase(String dbName, String defaultBucket, String engineType,
             String description) {
-        return createDatabase(dbName, defaultBucket, engineType, description, io.jettra.store.core.StorageMode.OFF_HEAP);
+        return createDatabase(dbName, defaultBucket, engineType, description,
+                io.jettra.store.core.StorageMode.OFF_HEAP);
     }
 
     public synchronized boolean createDatabase(String dbName, String defaultBucket, String engineType,
@@ -2995,7 +3126,8 @@ public class JettraStorePlugin {
         byte[] metaPayload = String.format("{\"databaseName\":\"%s\",\"storageMode\":\"%s\"}",
                 cleanName, storageMode.getCode()).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         sendFrameToPrimaryNode(
-                io.jettra.store.cluster.JettraRaftFrame.createDatabase(1L, 0L, "jettra-explorer", cleanName, metaPayload));
+                io.jettra.store.cluster.JettraRaftFrame.createDatabase(1L, 0L, "jettra-explorer", cleanName,
+                        metaPayload));
         lastCatalogSyncMs = 0L;
         logPoliceIncident("Catalog Patrol",
                 "Storage Mode de '" + cleanName + "' actualizado a '" + storageMode.getCode() + "'",
@@ -3060,7 +3192,8 @@ public class JettraStorePlugin {
             for (var attr : parsedAttrs) {
                 if (!isValidAttributeTypeSyntax(attr.type_atribute())) {
                     this.lastBucketOperationError = "Tipo de dato inválido para el campo '" + attr.atribute_name()
-                            + "': '" + attr.type_atribute() + "'. Use un identificador válido o tipo genérico (ej: String, MiRecord, List<MiRecord>).";
+                            + "': '" + attr.type_atribute()
+                            + "'. Use un identificador válido o tipo genérico (ej: String, MiRecord, List<MiRecord>).";
                     return false;
                 }
             }
@@ -3098,12 +3231,14 @@ public class JettraStorePlugin {
             this.lastBucketOperationError = "Bucket '" + originalBucketName + "' no encontrado en '" + dbName + "'.";
             return false;
         }
-        String targetName = (newBucketName != null && !newBucketName.isBlank()) ? newBucketName.trim() : bucket.getBucketName();
+        String targetName = (newBucketName != null && !newBucketName.isBlank()) ? newBucketName.trim()
+                : bucket.getBucketName();
         if (!targetName.equalsIgnoreCase(bucket.getBucketName())) {
             for (EngineBucketInfo other : getBuckets(dbName)) {
                 if (other != bucket && other.getBucketName().equalsIgnoreCase(targetName)
                         && other.getEngineType().equalsIgnoreCase(bucket.getEngineType())) {
-                    this.lastBucketOperationError = "Ya existe otro bucket llamado '" + targetName + "' en el engine '" + bucket.getEngineType() + "'.";
+                    this.lastBucketOperationError = "Ya existe otro bucket llamado '" + targetName + "' en el engine '"
+                            + bucket.getEngineType() + "'.";
                     return false;
                 }
             }
@@ -3119,7 +3254,8 @@ public class JettraStorePlugin {
             for (var attr : parsedAttrs) {
                 if (!isValidAttributeTypeSyntax(attr.type_atribute())) {
                     this.lastBucketOperationError = "Tipo de dato inválido para el campo '" + attr.atribute_name()
-                            + "': '" + attr.type_atribute() + "'. Use un identificador válido o tipo genérico (ej: String, MiRecord, List<MiRecord>).";
+                            + "': '" + attr.type_atribute()
+                            + "'. Use un identificador válido o tipo genérico (ej: String, MiRecord, List<MiRecord>).";
                     return false;
                 }
             }
@@ -3135,19 +3271,24 @@ public class JettraStorePlugin {
         } catch (Exception ignored) {
         }
         logPoliceIncident("Catalog Patrol",
-                "Bucket '" + targetName + "' [" + bucket.getEngineType() + " | " + st.name() + "] actualizado en " + dbName,
+                "Bucket '" + targetName + "' [" + bucket.getEngineType() + " | " + st.name() + "] actualizado en "
+                        + dbName,
                 "OK", parsedAttrs.size() + " atributo(s)");
         return true;
     }
 
     /**
-     * Valida sintácticamente un tipo de dato Java simple, cualificado, arreglo o genérico parametrizado
-     * (por ejemplo: String, MiRecord, io.jettra.Cliente, List<MiRecord>, ArrayList<Producto>, Map<String, List<Integer>>).
+     * Valida sintácticamente un tipo de dato Java simple, cualificado, arreglo o
+     * genérico parametrizado
+     * (por ejemplo: String, MiRecord, io.jettra.Cliente, List<MiRecord>,
+     * ArrayList<Producto>, Map<String, List<Integer>>).
      */
     public static boolean isValidAttributeTypeSyntax(String rawType) {
-        if (rawType == null) return false;
+        if (rawType == null)
+            return false;
         String s = rawType.trim();
-        if (s.isEmpty()) return false;
+        if (s.isEmpty())
+            return false;
         return parseTypeExpr(s, 0) == s.length();
     }
 
@@ -3172,7 +3313,8 @@ public class JettraStorePlugin {
                 pos++;
             }
         }
-        if (pos == start) return -1;
+        if (pos == start)
+            return -1;
         pos = skipSpaces(s, pos);
         // Argumentos genéricos opcionales <T, U>
         if (pos < s.length() && s.charAt(pos) == '<') {
@@ -3183,7 +3325,8 @@ public class JettraStorePlugin {
             }
             while (true) {
                 pos = parseTypeExpr(s, pos);
-                if (pos < 0) return -1;
+                if (pos < 0)
+                    return -1;
                 pos = skipSpaces(s, pos);
                 if (pos < s.length() && s.charAt(pos) == ',') {
                     pos++;
@@ -3213,23 +3356,28 @@ public class JettraStorePlugin {
     }
 
     /**
-     * Valida que todas las filas activas de la tabla de estructura tengan un tipo no vacío y sintácticamente válido.
-     * Retorna {@code null} si es válido, o el mensaje de error descriptivo en caso contrario.
+     * Valida que todas las filas activas de la tabla de estructura tengan un tipo
+     * no vacío y sintácticamente válido.
+     * Retorna {@code null} si es válido, o el mensaje de error descriptivo en caso
+     * contrario.
      */
     public static String validateTableFormAttributeTypes(Map<String, String> form) {
-        if (form == null || form.isEmpty()) return null;
+        if (form == null || form.isEmpty())
+            return null;
         List<Integer> indices = new ArrayList<>();
         for (String key : form.keySet()) {
             if (key.startsWith("attr_name_")) {
                 try {
                     indices.add(Integer.parseInt(key.substring("attr_name_".length())));
-                } catch (NumberFormatException ignored) {}
+                } catch (NumberFormatException ignored) {
+                }
             }
         }
         indices.sort(Integer::compareTo);
         for (int i : indices) {
             String name = form.get("attr_name_" + i);
-            if (name == null || name.isBlank()) continue;
+            if (name == null || name.isBlank())
+                continue;
             String customType = form.get("attr_type_custom_" + i);
             String type = (customType != null && !customType.isBlank())
                     ? customType.trim()
@@ -3247,13 +3395,15 @@ public class JettraStorePlugin {
     }
 
     public static String buildAttributesJsonFromTableForm(Map<String, String> form) {
-        if (form == null || form.isEmpty()) return "[]";
+        if (form == null || form.isEmpty())
+            return "[]";
         List<Integer> indices = new ArrayList<>();
         for (String key : form.keySet()) {
             if (key.startsWith("attr_name_")) {
                 try {
                     indices.add(Integer.parseInt(key.substring("attr_name_".length())));
-                } catch (NumberFormatException ignored) {}
+                } catch (NumberFormatException ignored) {
+                }
             }
         }
         if (indices.isEmpty()) {
@@ -3263,9 +3413,11 @@ public class JettraStorePlugin {
         List<io.jettra.store.core.JettraBucketSchema.AttributeRule> attrs = new ArrayList<>();
         for (int i : indices) {
             String name = form.get("attr_name_" + i);
-            if (name == null || name.isBlank()) continue;
+            if (name == null || name.isBlank())
+                continue;
             String type = form.getOrDefault("attr_type_" + i, "String");
-            if (type == null || type.isBlank()) type = "String";
+            if (type == null || type.isBlank())
+                type = "String";
             String customType = form.get("attr_type_custom_" + i);
             if (customType != null && !customType.isBlank()) {
                 type = customType.trim();
@@ -3280,7 +3432,8 @@ public class JettraStorePlugin {
                 }
             }
             String desc = form.getOrDefault("attr_desc_" + i, "");
-            attrs.add(new io.jettra.store.core.JettraBucketSchema.AttributeRule(name.trim(), type.trim(), rules.trim(), desc.trim()));
+            attrs.add(new io.jettra.store.core.JettraBucketSchema.AttributeRule(name.trim(), type.trim(), rules.trim(),
+                    desc.trim()));
         }
         return io.jettra.store.core.JettraBucketSchema.toAttributesJson(attrs);
     }
@@ -3292,8 +3445,8 @@ public class JettraStorePlugin {
             this.lastBucketOperationError = "Bucket '" + bucketName + "' no encontrado en '" + dbName + "'.";
             return false;
         }
-        List<io.jettra.store.core.JettraBucketSchema.AttributeRule> parsed =
-                io.jettra.store.core.JettraBucketSchema.parseAttributesJson(attributesJson);
+        List<io.jettra.store.core.JettraBucketSchema.AttributeRule> parsed = io.jettra.store.core.JettraBucketSchema
+                .parseAttributesJson(attributesJson);
         if (parsed.isEmpty()) {
             this.lastBucketOperationError = "La estructura DEFINED debe definir al menos un atributo JSON válido.";
             return false;
@@ -3331,16 +3484,20 @@ public class JettraStorePlugin {
         return true;
     }
 
-    public record IndexableFieldInfo(String fieldName, String dataType, boolean numeric, boolean autoIncrement, String source) {
+    public record IndexableFieldInfo(String fieldName, String dataType, boolean numeric, boolean autoIncrement,
+            String source) {
         public String displayLabel() {
-            if (autoIncrement) return fieldName + " (" + dataType + " • AUTO_INCREMENT)";
-            if (numeric) return fieldName + " (" + dataType + " • NUMERIC)";
+            if (autoIncrement)
+                return fieldName + " (" + dataType + " • AUTO_INCREMENT)";
+            if (numeric)
+                return fieldName + " (" + dataType + " • NUMERIC)";
             return fieldName + " (" + dataType + ")";
         }
     }
 
     public static boolean isNumericTypeName(String typeName) {
-        if (typeName == null || typeName.isBlank()) return false;
+        if (typeName == null || typeName.isBlank())
+            return false;
         String t = typeName.trim().toLowerCase(Locale.ROOT);
         return t.equals("int") || t.equals("integer") || t.equals("long")
                 || t.equals("double") || t.equals("float") || t.equals("decimal")
@@ -3348,44 +3505,56 @@ public class JettraStorePlugin {
     }
 
     public static boolean isAutoIncrementRule(String rules) {
-        if (rules == null || rules.isBlank()) return false;
+        if (rules == null || rules.isBlank())
+            return false;
         String up = rules.toUpperCase(Locale.ROOT);
         return up.contains("AUTO_INCREMENT") || up.contains("AUTOINCREMENT")
                 || up.contains("SEQUENTIAL") || up.contains("SEQUENCE");
     }
 
     /**
-     * Detecta todos los campos indexables del bucket (esquema DEFINED, índices existentes y muestra de registros),
-     * clasificando explícitamente campos numéricos (NUMERIC) y autoincrementables (AUTO_INCREMENT).
+     * Detecta todos los campos indexables del bucket (esquema DEFINED, índices
+     * existentes y muestra de registros),
+     * clasificando explícitamente campos numéricos (NUMERIC) y autoincrementables
+     * (AUTO_INCREMENT).
      */
     public List<IndexableFieldInfo> detectIndexableFields(EngineBucketInfo bucket) {
-        if (bucket == null) return List.of();
+        if (bucket == null)
+            return List.of();
         Map<String, IndexableFieldInfo> discovered = new LinkedHashMap<>();
 
         // 1. Campos definidos en la estructura del bucket
         for (var attr : bucket.getAttributes()) {
             String name = attr.atribute_name();
-            if (name == null || name.isBlank()) continue;
-            String type = (attr.type_atribute() != null && !attr.type_atribute().isBlank()) ? attr.type_atribute().trim() : "String";
+            if (name == null || name.isBlank())
+                continue;
+            String type = (attr.type_atribute() != null && !attr.type_atribute().isBlank())
+                    ? attr.type_atribute().trim()
+                    : "String";
             boolean autoInc = isAutoIncrementRule(attr.jettra_rules());
             boolean numeric = autoInc || isNumericTypeName(type);
             discovered.put(name, new IndexableFieldInfo(name, type, numeric, autoInc, "SCHEMA"));
         }
 
-        // 2. Campos presentes en índices existentes (respetando AUTO_INCREMENT / NUMERIC)
+        // 2. Campos presentes en índices existentes (respetando AUTO_INCREMENT /
+        // NUMERIC)
         for (EngineIndexInfo idx : bucket.getIndexes()) {
-            if (idx.getFields() == null || idx.getFields().isBlank()) continue;
+            if (idx.getFields() == null || idx.getFields().isBlank())
+                continue;
             String idxType = idx.getType() != null ? idx.getType().toUpperCase(Locale.ROOT) : "";
             boolean isAuto = "AUTO_INCREMENT".equals(idxType) || "SEQUENTIAL".equals(idxType);
             boolean isNum = isAuto || "NUMERIC".equals(idxType) || "NUMBER".equals(idxType);
             for (String rawF : idx.getFields().split(",")) {
                 String f = rawF.trim();
-                if (f.isEmpty()) continue;
+                if (f.isEmpty())
+                    continue;
                 IndexableFieldInfo prev = discovered.get(f);
                 if (prev == null) {
-                    discovered.put(f, new IndexableFieldInfo(f, isAuto ? "Long" : (isNum ? "Number" : "String"), isNum, isAuto, "INDEX"));
+                    discovered.put(f, new IndexableFieldInfo(f, isAuto ? "Long" : (isNum ? "Number" : "String"), isNum,
+                            isAuto, "INDEX"));
                 } else if ((isAuto && !prev.autoIncrement()) || (isNum && !prev.numeric())) {
-                    discovered.put(f, new IndexableFieldInfo(f, prev.dataType(), prev.numeric() || isNum, prev.autoIncrement() || isAuto, prev.source()));
+                    discovered.put(f, new IndexableFieldInfo(f, prev.dataType(), prev.numeric() || isNum,
+                            prev.autoIncrement() || isAuto, prev.source()));
                 }
             }
         }
@@ -3394,8 +3563,10 @@ public class JettraStorePlugin {
         io.jettra.json.JettraJson parser = new io.jettra.json.JettraJson();
         int inspected = 0;
         for (EngineRecordInfo rec : bucket.getSampleRecords()) {
-            if (++inspected > 50) break;
-            if (rec.getDetails() == null || rec.getDetails().isBlank()) continue;
+            if (++inspected > 50)
+                break;
+            if (rec.getDetails() == null || rec.getDetails().isBlank())
+                continue;
             try {
                 Object parsed = parser.parse(rec.getDetails().trim());
                 Map<?, ?> rawMap = null;
@@ -3405,30 +3576,34 @@ public class JettraStorePlugin {
                     rawMap = m;
                 }
                 if (rawMap != null) {
-                    // Si es JAVA_RECORD con "components" o OBJECT con "properties", inspeccionar también sus campos internos
+                    // Si es JAVA_RECORD con "components" o OBJECT con "properties", inspeccionar
+                    // también sus campos internos
                     Object inner = rawMap.containsKey("components") ? rawMap.get("components")
                             : (rawMap.containsKey("properties") ? rawMap.get("properties") : rawMap);
                     Map<?, ?> targetMap = (inner instanceof io.jettra.json.JsonObject ijo) ? ijo.getMap()
                             : (inner instanceof Map<?, ?> im ? im : rawMap);
                     for (Map.Entry<?, ?> entry : targetMap.entrySet()) {
                         String field = String.valueOf(entry.getKey()).trim();
-                        if (field.isEmpty() || discovered.containsKey(field)) continue;
+                        if (field.isEmpty() || discovered.containsKey(field))
+                            continue;
                         Object val = entry.getValue();
                         boolean isNum = val instanceof Number;
                         String inferredType = val instanceof Integer || val instanceof Long ? "Long"
                                 : (val instanceof Number ? "Double"
-                                : (val instanceof Boolean ? "Boolean" : "String"));
+                                        : (val instanceof Boolean ? "Boolean" : "String"));
                         discovered.put(field, new IndexableFieldInfo(field, inferredType, isNum, false, "DATA"));
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         }
 
         List<IndexableFieldInfo> sorted = new ArrayList<>(discovered.values());
         sorted.sort((a, b) -> {
             int scoreA = a.autoIncrement() ? 0 : (a.numeric() ? 1 : 2);
             int scoreB = b.autoIncrement() ? 0 : (b.numeric() ? 1 : 2);
-            if (scoreA != scoreB) return Integer.compare(scoreA, scoreB);
+            if (scoreA != scoreB)
+                return Integer.compare(scoreA, scoreB);
             return a.fieldName().compareToIgnoreCase(b.fieldName());
         });
         return sorted;
@@ -3457,7 +3632,8 @@ public class JettraStorePlugin {
         var baseResult = io.jettra.store.core.JettraBucketSchema.validateRecord(meta, recordMap);
         List<String> allErrors = new ArrayList<>(baseResult.errors());
 
-        // Validar unicidad (UNIQUE / AUTO_INCREMENT / índices únicos) contra registros existentes del bucket
+        // Validar unicidad (UNIQUE / AUTO_INCREMENT / índices únicos) contra registros
+        // existentes del bucket
         Set<String> uniqueFields = new LinkedHashSet<>();
         for (var attr : bucket.getAttributes()) {
             String rulesUp = attr.jettra_rules() != null ? attr.jettra_rules().toUpperCase(Locale.ROOT) : "";
@@ -3473,10 +3649,12 @@ public class JettraStorePlugin {
         if (!uniqueFields.isEmpty()) {
             for (String uField : uniqueFields) {
                 Object candidateVal = recordMap.get(uField);
-                if (candidateVal == null || String.valueOf(candidateVal).isBlank()) continue;
+                if (candidateVal == null || String.valueOf(candidateVal).isBlank())
+                    continue;
                 String candidateNorm = String.valueOf(candidateVal).trim();
                 for (EngineRecordInfo existing : bucket.getSampleRecords()) {
-                    if (excludeRecordId != null && existing.getId().equalsIgnoreCase(excludeRecordId)) continue;
+                    if (excludeRecordId != null && existing.getId().equalsIgnoreCase(excludeRecordId))
+                        continue;
                     Map<String, Object> exMap = parseJsonRecordMap(existing.getDetails());
                     if (exMap != null && exMap.get(uField) != null
                             && candidateNorm.equalsIgnoreCase(String.valueOf(exMap.get(uField)).trim())) {
@@ -3541,8 +3719,7 @@ public class JettraStorePlugin {
 
     private static final Set<String> ENGINE_NAMES_SET = Set.of(
             "DOCUMENT", "RELATIONAL", "KEY_VALUE", "GRAPH", "VECTOR",
-            "TIMESERIES", "COLUMNAR", "GEOSPATIAL", "JAVA_RECORD", "OBJECT"
-    );
+            "TIMESERIES", "COLUMNAR", "GEOSPATIAL", "JAVA_RECORD", "OBJECT");
 
     public synchronized boolean addIndex(String dbName, String bucketName, String indexName, String fields, String type,
             boolean unique) {
@@ -3554,7 +3731,8 @@ public class JettraStorePlugin {
         EngineBucketInfo bucket = findBucketExact(dbName, bucketName);
         if (bucket == null) {
             if (ENGINE_NAMES_SET.contains(bucketName.trim().toUpperCase(Locale.ROOT))) {
-                this.lastIndexOperationError = "Regla estricta: '" + bucketName.trim() + "' es un Engine, no un Bucket. Todo índice debe asignarse exclusivamente a un Bucket concreto.";
+                this.lastIndexOperationError = "Regla estricta: '" + bucketName.trim()
+                        + "' es un Engine, no un Bucket. Todo índice debe asignarse exclusivamente a un Bucket concreto.";
             } else {
                 this.lastIndexOperationError = "Bucket '" + bucketName + "' no encontrado en '" + dbName + "'.";
             }
@@ -3572,12 +3750,14 @@ public class JettraStorePlugin {
         String cleanName = indexName.trim();
         for (EngineIndexInfo idx : bucket.getIndexes()) {
             if (idx.getName().equalsIgnoreCase(cleanName)) {
-                this.lastIndexOperationError = "Ya existe un índice llamado '" + cleanName + "' en el bucket '" + bucket.getBucketName() + "'.";
+                this.lastIndexOperationError = "Ya existe un índice llamado '" + cleanName + "' en el bucket '"
+                        + bucket.getBucketName() + "'.";
                 return false;
             }
         }
         String idxType = (type != null && !type.isBlank()) ? type.trim().toUpperCase(Locale.ROOT) : "BTREE";
-        boolean effectiveUnique = unique || "AUTO_INCREMENT".equalsIgnoreCase(idxType) || "SEQUENTIAL".equalsIgnoreCase(idxType);
+        boolean effectiveUnique = unique || "AUTO_INCREMENT".equalsIgnoreCase(idxType)
+                || "SEQUENTIAL".equalsIgnoreCase(idxType);
         bucket.getIndexes().add(new EngineIndexInfo(cleanName, fields.trim(), idxType, effectiveUnique, "READY"));
         try {
             getDriverClient().createBucketIndex(dbName, bucketName, cleanName, fields.trim(), idxType, effectiveUnique);
@@ -3612,7 +3792,8 @@ public class JettraStorePlugin {
             this.lastIndexOperationError = fieldErr;
             return false;
         }
-        String targetName = (newIndexName != null && !newIndexName.isBlank()) ? newIndexName.trim() : originalIndexName.trim();
+        String targetName = (newIndexName != null && !newIndexName.isBlank()) ? newIndexName.trim()
+                : originalIndexName.trim();
         List<EngineIndexInfo> list = bucket.getIndexes();
         int targetPos = -1;
         for (int i = 0; i < list.size(); i++) {
@@ -3620,22 +3801,26 @@ public class JettraStorePlugin {
             if (idx.getName().equalsIgnoreCase(originalIndexName.trim())) {
                 targetPos = i;
             } else if (idx.getName().equalsIgnoreCase(targetName)) {
-                this.lastIndexOperationError = "Ya existe otro índice llamado '" + targetName + "' en el bucket '" + bucket.getBucketName() + "'.";
+                this.lastIndexOperationError = "Ya existe otro índice llamado '" + targetName + "' en el bucket '"
+                        + bucket.getBucketName() + "'.";
                 return false;
             }
         }
         if (targetPos < 0) {
-            this.lastIndexOperationError = "Índice '" + originalIndexName + "' no encontrado en '" + bucket.getBucketName() + "'.";
+            this.lastIndexOperationError = "Índice '" + originalIndexName + "' no encontrado en '"
+                    + bucket.getBucketName() + "'.";
             return false;
         }
         String idxType = (type != null && !type.isBlank()) ? type.trim().toUpperCase(Locale.ROOT) : "BTREE";
-        boolean effectiveUnique = unique || "AUTO_INCREMENT".equalsIgnoreCase(idxType) || "SEQUENTIAL".equalsIgnoreCase(idxType);
+        boolean effectiveUnique = unique || "AUTO_INCREMENT".equalsIgnoreCase(idxType)
+                || "SEQUENTIAL".equalsIgnoreCase(idxType);
         list.set(targetPos, new EngineIndexInfo(targetName, fields.trim(), idxType, effectiveUnique, "READY"));
         try {
             if (!originalIndexName.trim().equalsIgnoreCase(targetName)) {
                 getDriverClient().dropBucketIndex(dbName, originalIndexName.trim());
             }
-            getDriverClient().createBucketIndex(dbName, bucketName, targetName, fields.trim(), idxType, effectiveUnique);
+            getDriverClient().createBucketIndex(dbName, bucketName, targetName, fields.trim(), idxType,
+                    effectiveUnique);
         } catch (Exception ignored) {
         }
         sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.createIndex(
@@ -3647,7 +3832,8 @@ public class JettraStorePlugin {
     }
 
     private String validateIndexFieldsAgainstBucketStructure(EngineBucketInfo bucket, String fields) {
-        if (bucket == null || !"DEFINED".equalsIgnoreCase(bucket.getStructureType()) || bucket.getAttributes().isEmpty()) {
+        if (bucket == null || !"DEFINED".equalsIgnoreCase(bucket.getStructureType())
+                || bucket.getAttributes().isEmpty()) {
             return null;
         }
         Set<String> allowed = new HashSet<>();
@@ -3659,9 +3845,11 @@ public class JettraStorePlugin {
         }
         for (String rawF : fields.split(",")) {
             String f = rawF.trim();
-            if (f.isEmpty()) continue;
+            if (f.isEmpty())
+                continue;
             if (!allowed.contains(f.toLowerCase(Locale.ROOT))) {
-                return "Campo '" + f + "' no existe en la estructura DEFINED del bucket '" + bucket.getBucketName() + "'.";
+                return "Campo '" + f + "' no existe en la estructura DEFINED del bucket '" + bucket.getBucketName()
+                        + "'.";
             }
         }
         return null;
@@ -4020,21 +4208,25 @@ public class JettraStorePlugin {
             String effectiveDetails = populateAutoIncrementFields(bucket, details);
             String effectiveSummary = (summary != null) ? summary : "";
             String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-            EngineRecordInfo r = new EngineRecordInfo(effectiveId, bucket.getEngineType(), bucketName, effectiveSummary, effectiveDetails, now, 1);
+            EngineRecordInfo r = new EngineRecordInfo(effectiveId, bucket.getEngineType(), bucketName, effectiveSummary,
+                    effectiveDetails, now, 1);
             bucket.getSampleRecords().add(0, r);
             bucket.setTotalObjects(bucket.getTotalObjects() + 1);
-            byte[] docBytes = (effectiveDetails != null && !effectiveDetails.isBlank() ? effectiveDetails : "{\"id\":\"" + effectiveId + "\"}")
+            byte[] docBytes = (effectiveDetails != null && !effectiveDetails.isBlank() ? effectiveDetails
+                    : "{\"id\":\"" + effectiveId + "\"}")
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8);
             sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putDocument(1L, 0L, "jettra-explorer",
                     dbName, bucketName, effectiveId, docBytes));
-            logPoliceIncident("MemTable Purge Dog", "Nuevo registro '" + effectiveId + "' insertado en " + bucketName, "OK",
+            logPoliceIncident("MemTable Purge Dog", "Nuevo registro '" + effectiveId + "' insertado en " + bucketName,
+                    "OK",
                     "Escritura en WAL y MemTable");
         }
         return effectiveId;
     }
 
     private String populateAutoIncrementFields(EngineBucketInfo bucket, String details) {
-        if (bucket == null) return details;
+        if (bucket == null)
+            return details;
         Set<String> autoFields = new LinkedHashSet<>();
         for (var attr : bucket.getAttributes()) {
             if (isAutoIncrementRule(attr.jettra_rules()) && !attr.atribute_name().isBlank()) {
@@ -4047,10 +4239,12 @@ public class JettraStorePlugin {
                 autoFields.add(idx.getFields().trim());
             }
         }
-        if (autoFields.isEmpty()) return details;
+        if (autoFields.isEmpty())
+            return details;
 
         Map<String, Object> recMap = parseJsonRecordMap(details);
-        if (recMap == null) return details;
+        if (recMap == null)
+            return details;
 
         boolean modified = false;
         for (String field : autoFields) {
@@ -4061,7 +4255,8 @@ public class JettraStorePlugin {
                 modified = true;
             }
         }
-        if (!modified) return details;
+        if (!modified)
+            return details;
         try {
             return mapper.writeValueAsString(recMap);
         } catch (Exception e) {
@@ -4077,8 +4272,10 @@ public class JettraStorePlugin {
                 Object v = m.get(fieldName);
                 try {
                     long num = (v instanceof Number n) ? n.longValue() : Long.parseLong(String.valueOf(v).trim());
-                    if (num > max) max = num;
-                } catch (Exception ignored) {}
+                    if (num > max)
+                        max = num;
+                } catch (Exception ignored) {
+                }
             }
         }
         return max + 1L;

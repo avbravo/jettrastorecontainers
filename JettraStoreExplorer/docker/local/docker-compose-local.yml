@@ -1,0 +1,56 @@
+# ==============================================================================
+# JettraStoreExplorer - Docker Compose con Imagen Local (Bajo Consumo RAM/CPU)
+# Archivo: docker/local/docker-compose-local.yml
+#
+# Prerrequisito: compilar el Uber JAR con `mvn clean package` en JettraStoreExplorer/
+# Ejecución:
+#   docker compose -f docker/local/docker-compose-local.yml up -d --build
+# Conexión a un clúster remoto y puerto personalizado:
+#   SERVER_PORT=8085 CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+#   docker compose -f docker/local/docker-compose-local.yml up -d
+# ==============================================================================
+services:
+  jettrastore-explorer:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    pull_policy: build
+    image: ${JETTRA_EXPLORER_LOCAL_IMAGE:-jettrastoreexplorer:1.0-SNAPSHOT}
+    container_name: ${JETTRA_EXPLORER_CONTAINER_NAME:-jettrastore-explorer-local}
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      - SERVER_HOST=${SERVER_HOST:-0.0.0.0}
+      - SERVER_PORT=${SERVER_PORT:-8085}
+      - STORAGE_MODE=${STORAGE_MODE:-OFF_HEAP}
+      - JETTRA_DOCKER_COMPOSE=true
+      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
+      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
+      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}
+    mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-512m}
+    mem_reservation: 128m
+    cpus: ${JETTRA_EXPLORER_CPUS:-1.0}
+    volumes:
+      - jettra_explorer_local_config:/app/config
+      - jettra_explorer_local_memory:/app/memory
+      - jettra_explorer_local_state:/app/cluster-state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${SERVER_PORT:-8085}/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+
+volumes:
+  jettra_explorer_local_config:
+    name: jettra_explorer_local_config
+    driver: local
+  jettra_explorer_local_memory:
+    name: jettra_explorer_local_memory
+    driver: local
+  jettra_explorer_local_state:
+    name: jettra_explorer_local_state
+    driver: local

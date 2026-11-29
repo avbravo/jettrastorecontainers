@@ -74,6 +74,13 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
         NODE_ID_VAL=\"${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}\"; \
         ROLE_UPPER=$(printf '%s' \"${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}\" | tr '[:lower:]' '[:upper:]'); \
         NODE_IP_VAL=\"${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-0.0.0.0}}\"; \
+        if [ \"$NODE_IP_VAL\" = \"AUTO\" ] || [ \"$NODE_IP_VAL\" = \"auto\" ]; then \
+            NODE_IP_VAL=$(hostname -I 2>/dev/null | awk '{print $1}'); \
+            if [ -z \"$NODE_IP_VAL\" ]; then \
+                NODE_IP_VAL=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"src\") {print $(i+1); exit}}'); \
+            fi; \
+            if [ -z \"$NODE_IP_VAL\" ]; then NODE_IP_VAL=127.0.0.1; fi; \
+        fi; \
         GRPC_PORT_VAL=\"${CLUSTER_NODE_GRPC_PORT:-${JETTRA_GRPC_PORT:-50001}}\"; \
         REST_PORT_VAL=\"${CLUSTER_NODE_REST_PORT:-${JETTRA_REST_PORT:-60001}}\"; \
         CLUSTER_ARG=\"\"; \
