@@ -1,6 +1,6 @@
 # ==============================================================================
-# JettraStore - Clúster de 3 Nodos Raft desde Docker Hub (avbravo/jettrastore:1.0-SNAPSHOT)
-# Archivo: docker/docker-compose-cluster-nodes.yml
+# JettraStore - Clúster de 3 Nodos Raft de Pruebas desde Docker Hub (avbravo/jettrastore:1.0-SNAPSHOT)
+# Archivo: docker-compose-test-cluster-nodes.yml (ubicado al mismo nivel que Dockerfile)
 #
 # Utiliza network_mode: host con IP 127.0.0.1 (configurable vía NODE1_IP..NODE3_IP)
 # para que los 3 nodos se comuniquen entre sí y sean 100% resolubles y accesibles
@@ -17,7 +17,7 @@
 #     desde el PRIMARY y lo persiste en jettra_hub_state_node03:/jettra/cluster-state
 #
 # Uso:
-#   docker compose -f docker/docker-compose-cluster-nodes.yml up -d
+#   docker compose -f docker-compose-test-cluster-nodes.yml up -d
 # ==============================================================================
 
 services:

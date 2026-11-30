@@ -1,6 +1,6 @@
 # ==============================================================================
 # JettraStore - Docker Compose Single-Node desde Docker Hub (Auto-detección de IP LAN)
-# Archivo: docker/docker-compose-one-node.yml
+# Archivo: docker-compose.yml (ubicado al mismo nivel que Dockerfile)
 #
 # Utiliza network_mode: host y resuelve automáticamente la IP real de la máquina
 # mediante $(hostname -I | awk '{print $1}') (con fallback ip -4 route en Alpaquita/BusyBox)
@@ -14,7 +14,7 @@
 #   CLUSTER_NODE_ID=node-01 CLUSTER_NODE_ROLE=PRIMARY \
 #   JETTRA_MULTINODE_ACTIVE=on \
 #   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env en Máquina 1):
 #     JETTRA_CONTAINER_NAME=jettra-node-01
@@ -23,7 +23,7 @@
 #     CLUSTER_NODE_IP=AUTO
 #     JETTRA_MULTINODE_ACTIVE=on
 #     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 #
 # ------------------------------------------------------------------------------
 # EJEMPLO 2: Nodo SECONDARY en Máquina 2 (ej. IP 192.168.60.246 — sin cluster.config)
@@ -31,7 +31,7 @@
 #   JETTRA_CONTAINER_NAME=jettra-node-02 \
 #   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
 #   JETTRA_MULTINODE_ACTIVE=on \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env en Máquina 2):
 #     JETTRA_CONTAINER_NAME=jettra-node-02
@@ -39,7 +39,7 @@
 #     CLUSTER_NODE_ROLE=SECONDARY
 #     CLUSTER_NODE_IP=AUTO
 #     JETTRA_MULTINODE_ACTIVE=on
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 #
 # ------------------------------------------------------------------------------
 # EJEMPLO 3: Nodo PRIMARY en Máquina 1 pasando la dirección IP directamente
@@ -49,7 +49,7 @@
 #   CLUSTER_NODE_IP=192.168.60.243 \
 #   JETTRA_MULTINODE_ACTIVE=on \
 #   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env indicando la IP fija):
 #     JETTRA_CONTAINER_NAME=jettra-node-01
@@ -58,7 +58,7 @@
 #     CLUSTER_NODE_IP=192.168.60.243
 #     JETTRA_MULTINODE_ACTIVE=on
 #     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 #
 # ------------------------------------------------------------------------------
 # EJEMPLO 4: Nodo SECONDARY en Máquina 2 pasando la dirección IP directamente
@@ -67,7 +67,7 @@
 #   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
 #   CLUSTER_NODE_IP=192.168.60.246 \
 #   JETTRA_MULTINODE_ACTIVE=on \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env indicando la IP fija):
 #     JETTRA_CONTAINER_NAME=jettra-node-02
@@ -75,7 +75,7 @@
 #     CLUSTER_NODE_ROLE=SECONDARY
 #     CLUSTER_NODE_IP=192.168.60.246
 #     JETTRA_MULTINODE_ACTIVE=on
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 # ==============================================================================
 services:
   jettrastore:

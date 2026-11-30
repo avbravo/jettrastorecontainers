@@ -40,8 +40,8 @@
 6. [Despliegue en Docker, Docker Hub y Clúster en Producción](#6-despliegue-en-docker-docker-hub-y-clúster-en-producción)
    - [6.1 Arquitectura de Contenedores y `Dockerfile` Oficial (Java 25+ Alpaquita/musl)](#61-arquitectura-de-contenedores-y-dockerfile-oficial-java-25-alpaquitamusl)
    - [6.2 Gestión Permanente del Estado (`cluster-state.config`) y Regla `PRIMARY` vs `SECONDARY`](#62-gestión-permanente-del-estado-cluster-stateconfig-y-regla-primary-vs-secondary)
-   - [6.3 Despliegue con Docker Compose (`docker/docker-compose-one-node.yml` y `docker/docker-compose-cluster-nodes.yml`)](#63-despliegue-con-docker-compose-dockerdocker-compose-one-nodeyml-y-dockerdocker-compose-cluster-nodesyml)
-   - [6.4 Clúster en Máquinas con IPs Distintas (`192.168.60.243` `PRIMARY` y `192.168.60.246` `SECONDARY`) con `docker-compose-one-node.yml`](#64-clúster-en-máquinas-con-ips-distintas-19216860243-primary-y-19216860246-secondary-con-docker-compose-one-nodeyml)
+   - [6.3 Despliegue con Docker Compose (`docker-compose.yml` y `docker-compose-test-cluster-nodes.yml`)](#63-despliegue-con-docker-compose-docker-composeyml-y-docker-compose-test-cluster-nodesyml)
+   - [6.4 Clúster en Máquinas con IPs Distintas (`192.168.60.243` `PRIMARY` y `192.168.60.246` `SECONDARY`) con `docker-compose.yml`](#64-clúster-en-máquinas-con-ips-distintas-19216860243-primary-y-19216860246-secondary-con-docker-composeyml)
    - [6.5 Script `script/generate-docker-image-to-dockerhub.sh` y Guía Visual de Publicación en Docker Hub (`avbravo/jettrastore`)](#65-script-scriptgenerate-docker-image-to-dockerhubsh-y-guía-visual-de-publicación-en-docker-hub-avbravojettrastore)
    - [6.6 Despliegue Bare-Metal (`java -jar`), Scripts Operativos y Resolución de Conflictos de Puerto](#66-despliegue-bare-metal-java--jar-scripts-operativos-y-resolución-de-conflictos-de-puerto)
 7. [Integración con Clientes, Herramientas, Migrador y Pruebas (`JettraTest`)](#7-integración-con-clientes-herramientas-migrador-y-pruebas-jettratest)
@@ -2350,7 +2350,7 @@ docker build --no-cache -t jettrastore:1.0 -t jettrastore:1.0-SNAPSHOT .
 docker images | grep jettrastore
 ```
 
-> **Nota sobre conflictos de puerto (`address already in use`):** Si al ejecutar `docker compose -f docker/docker-compose-cluster-nodes.yml up -d` o `docker compose -f docker/docker-compose-one-node.yml up -d` aparece un conflicto en los puertos `50001`/`60001`, significa que otro proceso local de Java (`JettraStore`) o un contenedor previo ya está escuchando en esos puertos. Puede identificarlo y liberarlo con:
+> **Nota sobre conflictos de puerto (`address already in use`):** Si al ejecutar `docker compose -f docker-compose-test-cluster-nodes.yml up -d` o `docker compose -f docker-compose.yml up -d` aparece un conflicto en los puertos `50001`/`60001`, significa que otro proceso local de Java (`JettraStore`) o un contenedor previo ya está escuchando en esos puertos. Puede identificarlo y liberarlo con:
 > ```bash
 > # Ver qué proceso o contenedor ocupa los puertos 50001 / 60001
 > ss -tlnp | grep -E "50001|60001"
@@ -2359,11 +2359,11 @@ docker images | grep jettrastore
 > # Si es un proceso Java local (reemplazar <PID> por el valor mostrado por ss):
 > kill <PID>
 >
-> # O bien lanzar docker-compose-cluster-nodes.yml en puertos alternativos del host sin detener el otro proceso:
+> # O bien lanzar docker-compose-test-cluster-nodes.yml en puertos alternativos del host sin detener el otro proceso:
 > JETTRA_NODE1_GRPC_PORT=50011 JETTRA_NODE1_REST_PORT=60011 \
 > JETTRA_NODE2_GRPC_PORT=50012 JETTRA_NODE2_REST_PORT=60012 \
 > JETTRA_NODE3_GRPC_PORT=50013 JETTRA_NODE3_REST_PORT=60013 \
-> docker compose -f docker/docker-compose-cluster-nodes.yml up -d
+> docker compose -f docker-compose-test-cluster-nodes.yml up -d
 > ```
 
 ---
@@ -2379,40 +2379,40 @@ Para permitir un escalado **sin límite de nodos** y evitar inconsistencias de a
 
 ---
 
-### 6.3 Despliegue con Docker Compose (`docker/docker-compose-one-node.yml` y `docker/docker-compose-cluster-nodes.yml`)
+### 6.3 Despliegue con Docker Compose (`docker-compose.yml` y `docker-compose-test-cluster-nodes.yml`)
 
-Los manifiestos Docker Compose de **JettraStore** se consolidaron en dos archivos oficiales dentro de `JettraStore/docker/` (se eliminaron las variantes locales separadas; ambos utilizan la imagen publicada en Docker Hub `avbravo/jettrastore:1.0-SNAPSHOT` — o cualquier etiqueta configurada vía `JETTRA_DOCKER_IMAGE` — generada y publicada mediante `script/generate-docker-image-to-dockerhub.sh`):
+Los manifiestos Docker Compose de **JettraStore** se consolidaron en dos archivos oficiales ubicados en la raíz de `JettraStore/` (al mismo nivel que `Dockerfile`) (se eliminaron las variantes locales separadas; ambos utilizan la imagen publicada en Docker Hub `avbravo/jettrastore:1.0-SNAPSHOT` — o cualquier etiqueta configurada vía `JETTRA_DOCKER_IMAGE` — generada y publicada mediante `script/generate-docker-image-to-dockerhub.sh`):
 
 | Archivo | Propósito | Topología |
 | :--- | :--- | :--- |
-| `docker/docker-compose-one-node.yml` | Despliegue de **un nodo por servidor** (`PRIMARY` o `SECONDARY`) con auto-detección de IP LAN (`CLUSTER_NODE_IP=AUTO`) o IP explícita. | 1 nodo por máquina (`network_mode: host`) |
-| `docker/docker-compose-cluster-nodes.yml` | Despliegue de un **clúster completo de 3 nodos Raft** (`1 PRIMARY + 2 SECONDARY`) en una misma máquina con arranque ordenado (`node-01 -> node-02 -> node-03`). | 3 nodos en host (`50001-50003` / `60001-60003`) |
+| `docker-compose.yml` | Despliegue de **un nodo por servidor** (`PRIMARY` o `SECONDARY`) con auto-detección de IP LAN (`CLUSTER_NODE_IP=AUTO`) o IP explícita. | 1 nodo por máquina (`network_mode: host`) |
+| `docker-compose-test-cluster-nodes.yml` | Despliegue de un **clúster completo de 3 nodos Raft** (`1 PRIMARY + 2 SECONDARY`) en una misma máquina con arranque ordenado (`node-01 -> node-02 -> node-03`). | 3 nodos en host (`50001-50003` / `60001-60003`) |
 
-#### 6.3.1 Un Solo Nodo (`docker/docker-compose-one-node.yml`)
+#### 6.3.1 Un Solo Nodo (`docker-compose.yml`)
 
 Ideal para desarrollo, pruebas rápidas o para desplegar **un nodo por servidor físico/VM** parametrizando IP y rol mediante variables de entorno o archivo `.env` (ver Sección **6.4**).
 
 **Comandos de ejecución:**
 ```bash
-# Desde el directorio JettraStore/docker/
+# Desde la raíz del proyecto JettraStore/ (al mismo nivel que Dockerfile)
 cd JettraStore/docker
-docker compose -f docker-compose-one-node.yml up -d
+docker compose up -d
 
 # O desde la raíz del proyecto JettraStore/
-docker compose -f docker/docker-compose-one-node.yml up -d
+docker compose -f docker-compose.yml up -d
 
 # Verificar salud del nodo
 curl -s http://127.0.0.1:60001/api/v1/health && echo
 
 # Detener el contenedor conservando volúmenes persistentes
-docker compose -f docker/docker-compose-one-node.yml down
+docker compose -f docker-compose.yml down
 ```
 
-**Contenido actual de `docker/docker-compose-one-node.yml`:**
+**Contenido actual de `docker-compose.yml`:**
 ```yaml
 # ==============================================================================
 # JettraStore - Docker Compose Single-Node desde Docker Hub (Auto-detección de IP LAN)
-# Archivo: docker/docker-compose-one-node.yml
+# Archivo: docker-compose.yml
 #
 # Utiliza network_mode: host y resuelve automáticamente la IP real de la máquina
 # mediante $(hostname -I | awk '{print $1}') (con fallback ip -4 route en Alpaquita/BusyBox)
@@ -2426,7 +2426,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #   CLUSTER_NODE_ID=node-01 CLUSTER_NODE_ROLE=PRIMARY \
 #   JETTRA_MULTINODE_ACTIVE=on \
 #   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env en Máquina 1):
 #     JETTRA_CONTAINER_NAME=jettra-node-01
@@ -2435,7 +2435,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #     CLUSTER_NODE_IP=AUTO
 #     JETTRA_MULTINODE_ACTIVE=on
 #     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 #
 # ------------------------------------------------------------------------------
 # EJEMPLO 2: Nodo SECONDARY en Máquina 2 (ej. IP 192.168.60.246 — sin cluster.config)
@@ -2443,7 +2443,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #   JETTRA_CONTAINER_NAME=jettra-node-02 \
 #   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
 #   JETTRA_MULTINODE_ACTIVE=on \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env en Máquina 2):
 #     JETTRA_CONTAINER_NAME=jettra-node-02
@@ -2451,7 +2451,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #     CLUSTER_NODE_ROLE=SECONDARY
 #     CLUSTER_NODE_IP=AUTO
 #     JETTRA_MULTINODE_ACTIVE=on
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 #
 # ------------------------------------------------------------------------------
 # EJEMPLO 3: Nodo PRIMARY en Máquina 1 pasando la dirección IP directamente
@@ -2461,7 +2461,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #   CLUSTER_NODE_IP=192.168.60.243 \
 #   JETTRA_MULTINODE_ACTIVE=on \
 #   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env indicando la IP fija):
 #     JETTRA_CONTAINER_NAME=jettra-node-01
@@ -2470,7 +2470,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #     CLUSTER_NODE_IP=192.168.60.243
 #     JETTRA_MULTINODE_ACTIVE=on
 #     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 #
 # ------------------------------------------------------------------------------
 # EJEMPLO 4: Nodo SECONDARY en Máquina 2 pasando la dirección IP directamente
@@ -2479,7 +2479,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
 #   CLUSTER_NODE_IP=192.168.60.246 \
 #   JETTRA_MULTINODE_ACTIVE=on \
-#   docker compose -f docker-compose-one-node.yml up -d
+#   docker compose up -d
 #
 #   (O con archivo .env indicando la IP fija):
 #     JETTRA_CONTAINER_NAME=jettra-node-02
@@ -2487,7 +2487,7 @@ docker compose -f docker/docker-compose-one-node.yml down
 #     CLUSTER_NODE_ROLE=SECONDARY
 #     CLUSTER_NODE_IP=192.168.60.246
 #     JETTRA_MULTINODE_ACTIVE=on
-#   -> docker compose --env-file .env -f docker-compose-one-node.yml up -d
+#   -> docker compose --env-file .env up -d
 # ==============================================================================
 services:
   jettrastore:
@@ -2597,34 +2597,34 @@ volumes:
     driver: local
 ```
 
-#### 6.3.2 Clúster Completo de 3 Nodos (`docker/docker-compose-cluster-nodes.yml`)
+#### 6.3.2 Clúster Completo de 3 Nodos (`docker-compose-test-cluster-nodes.yml`)
 
 Levanta un clúster Raft completo de 3 nodos (`node-01` `PRIMARY` + `node-02` `SECONDARY` + `node-03` `SECONDARY`) usando `network_mode: host` con `127.0.0.1` (configurable vía `NODE1_IP..NODE3_IP`) y arranque secuencial (`jettra-node-01` -> `jettra-node-02` -> `jettra-node-03`), garantizando que los 3 nodos sean 100% resolubles y visibles como `ONLINE` desde `JettraStoreExplorer`, `JettraStoreShell` y `JettraStoreDriver` en el host.
 
 **Comandos de ejecución:**
 ```bash
-# Desde el directorio JettraStore/docker/
-cd JettraStore/docker
-docker compose -f docker-compose-cluster-nodes.yml up -d
+# Desde la raíz del proyecto JettraStore/ (al mismo nivel que Dockerfile)
+cd JettraStore
+docker compose -f docker-compose-test-cluster-nodes.yml up -d
 
 # O desde la raíz del proyecto JettraStore/
-docker compose -f docker/docker-compose-cluster-nodes.yml up -d
+docker compose -f docker-compose-test-cluster-nodes.yml up -d
 
 # Verificar el estado saludable de los 3 nodos
-docker compose -f docker/docker-compose-cluster-nodes.yml ps
+docker compose -f docker-compose-test-cluster-nodes.yml ps
 curl -s http://127.0.0.1:60001/api/v1/health && echo
 curl -s http://127.0.0.1:60002/api/v1/health && echo
 curl -s http://127.0.0.1:60003/api/v1/health && echo
 
 # Detener el clúster conservando los volúmenes persistentes
-docker compose -f docker/docker-compose-cluster-nodes.yml down
+docker compose -f docker-compose-test-cluster-nodes.yml down
 ```
 
-**Contenido actual de `docker/docker-compose-cluster-nodes.yml`:**
+**Contenido actual de `docker-compose-test-cluster-nodes.yml`:**
 ```yaml
 # ==============================================================================
 # JettraStore - Clúster de 3 Nodos Raft desde Docker Hub (avbravo/jettrastore:1.0-SNAPSHOT)
-# Archivo: docker/docker-compose-cluster-nodes.yml
+# Archivo: docker-compose-test-cluster-nodes.yml
 #
 # Utiliza network_mode: host con IP 127.0.0.1 (configurable vía NODE1_IP..NODE3_IP)
 # para que los 3 nodos se comuniquen entre sí y sean 100% resolubles y accesibles
@@ -2641,7 +2641,7 @@ docker compose -f docker/docker-compose-cluster-nodes.yml down
 #     desde el PRIMARY y lo persiste en jettra_hub_state_node03:/jettra/cluster-state
 #
 # Uso:
-#   docker compose -f docker/docker-compose-cluster-nodes.yml up -d
+#   docker compose -f docker-compose-test-cluster-nodes.yml up -d
 # ==============================================================================
 
 services:
@@ -2822,12 +2822,12 @@ volumes:
 
 ---
 
-### 6.4 Clúster en Máquinas con IPs Distintas (`192.168.60.243` `PRIMARY` y `192.168.60.246` `SECONDARY`) con `docker-compose-one-node.yml`
+### 6.4 Clúster en Máquinas con IPs Distintas (`192.168.60.243` `PRIMARY` y `192.168.60.246` `SECONDARY`) con `docker-compose.yml`
 
 #### ¿El contenedor detecta automáticamente la IP de la máquina o debo configurarla?
 
 > **¡Sí! Ya la detecta automáticamente.**  
-> `docker/docker-compose-one-node.yml` está configurado con **`network_mode: host`** y `CLUSTER_NODE_IP=${CLUSTER_NODE_IP:-AUTO}`. Al arrancar el contenedor, el `entrypoint` ejecuta `$(hostname -I | awk '{print $1}')` (con fallback automático a `ip -4 route get 1.1.1.1` para BusyBox/Alpaquita) sobre las interfaces reales del servidor y obtiene directamente la IP LAN física (`192.168.60.243` en la Máquina 1 y `192.168.60.246` en la Máquina 2) sin necesidad de editar el archivo YAML ni escribir manualmente la IP local.  
+> `docker-compose.yml` está configurado con **`network_mode: host`** y `CLUSTER_NODE_IP=${CLUSTER_NODE_IP:-AUTO}`. Al arrancar el contenedor, el `entrypoint` ejecuta `$(hostname -I | awk '{print $1}')` (con fallback automático a `ip -4 route get 1.1.1.1` para BusyBox/Alpaquita) sobre las interfaces reales del servidor y obtiene directamente la IP LAN física (`192.168.60.243` en la Máquina 1 y `192.168.60.246` en la Máquina 2) sin necesidad de editar el archivo YAML ni escribir manualmente la IP local.  
 > Si alguna máquina tiene múltiples tarjetas de red y desea forzar una IP específica, basta con definir `CLUSTER_NODE_IP=<ip>` por línea de comandos o en `.env`.
 
 #### Requisitos de Red / Firewall en Ambas Máquinas
@@ -2846,7 +2846,7 @@ sudo ufw reload
    CLUSTER_NODE_ID=node-01 CLUSTER_NODE_ROLE=PRIMARY \
    JETTRA_MULTINODE_ACTIVE=on \
    JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-   docker compose -f docker-compose-one-node.yml up -d
+   docker compose up -d
    ```
 
 2. **Opción B — Con archivo `.env` en Máquina 1:**
@@ -2861,19 +2861,19 @@ sudo ufw reload
    JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
    ```
    ```bash
-   docker compose --env-file .env -f docker-compose-one-node.yml up -d
+   docker compose --env-file .env up -d
    ```
 
 #### Configuración en Máquina 2 — Nodo `SECONDARY` (`192.168.60.246`)
 
-Copie el **mismo** archivo `docker-compose-one-node.yml` sin editarlo y **sin copiar `cluster.config`** a la Máquina 2 (`192.168.60.246`). Con `CLUSTER_NODE_IP=AUTO`, el contenedor detecta automáticamente `192.168.60.246`:
+Copie el **mismo** archivo `docker-compose.yml` sin editarlo y **sin copiar `cluster.config`** a la Máquina 2 (`192.168.60.246`). Con `CLUSTER_NODE_IP=AUTO`, el contenedor detecta automáticamente `192.168.60.246`:
 
 1. **Opción A — Comando directo (auto-detección de IP `192.168.60.246`):**
    ```bash
    JETTRA_CONTAINER_NAME=jettra-node-02 \
    CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
    JETTRA_MULTINODE_ACTIVE=on \
-   docker compose -f docker-compose-one-node.yml up -d
+   docker compose up -d
    ```
 
 2. **Opción B — Con archivo `.env` en Máquina 2:**
@@ -2887,7 +2887,7 @@ Copie el **mismo** archivo `docker-compose-one-node.yml` sin editarlo y **sin co
    JETTRA_MULTINODE_ACTIVE=on
    ```
    ```bash
-   docker compose --env-file .env -f docker-compose-one-node.yml up -d
+   docker compose --env-file .env up -d
    ```
 
 #### Ejecución Pasando la Dirección IP Directamente (`CLUSTER_NODE_IP`)
@@ -2901,7 +2901,7 @@ Si el servidor tiene múltiples interfaces de red o prefiere indicar explícitam
   CLUSTER_NODE_IP=192.168.60.243 \
   JETTRA_MULTINODE_ACTIVE=on \
   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-  docker compose -f docker-compose-one-node.yml up -d
+  docker compose up -d
   ```
 
 * **Máquina 2 — `SECONDARY` (`192.168.60.246`, sin `cluster.config`):**
@@ -2910,7 +2910,7 @@ Si el servidor tiene múltiples interfaces de red o prefiere indicar explícitam
   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
   CLUSTER_NODE_IP=192.168.60.246 \
   JETTRA_MULTINODE_ACTIVE=on \
-  docker compose -f docker-compose-one-node.yml up -d
+  docker compose up -d
   ```
 
 #### Sincronización Automática o Incorporación Dinámica
