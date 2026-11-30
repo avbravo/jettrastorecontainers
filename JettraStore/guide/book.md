@@ -3266,3 +3266,395 @@ jettra.cluster_state_config_dir=~/jettra-cluster-state/
 
 
 
+## Ejemplo de Ejecucion dos nodos
+
+En el siguiente ejemplo conectamos dos maquinas mediante Docker. 
+La computadora PRIMARY tiene como IP: 192.168.62.243 y se llamara nodo-01.
+
+La segunda computadora con IP: 192.168.60.246 sera usada como nodo secundario este nodo sera conocido nodo-05.
+
+La siguiente figura muestra un diagrama de los dos nodos.
+![](images/07-mapa.png)
+
+
+Pasos:
+
+1. Copie el archivo docker-compose.yml en la maquin PRIMARY
+con el siguiente contenido
+
+```yaml
+services:
+  jettrastore:
+    image: ${JETTRA_DOCKER_IMAGE:-avbravo/jettrastore:1.0-SNAPSHOT}
+    pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
+    container_name: ${JETTRA_CONTAINER_NAME:-jettrastore}
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 30s
+    expose:
+      - "${JETTRA_CONTAINER_GRPC_PORT:-50001}"
+      - "${JETTRA_CONTAINER_REST_PORT:-60001}"
+    environment:
+      - CLUSTER_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}
+      - CLUSTER_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}
+      # AUTO detecta automáticamente la IP LAN del host mediante hostname -I / ip route
+      - CLUSTER_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
+      - CLUSTER_NODE_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
+      - CLUSTER_NODE_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
+      - JETTRA_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}
+      - JETTRA_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}
+      - JETTRA_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
+      - JETTRA_STORAGE_PATH=/jettra/data
+      - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
+      - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
+      - JETTRA_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
+      - JETTRA_CLUSTER_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
+      - JETTRA_CLUSTER_PEERS=${JETTRA_CLUSTER_PEERS:-}
+      # Opcional y efectivo únicamente cuando CLUSTER_NODE_ROLE=PRIMARY (los SECONDARY ignoran cluster.conf)
+      - JETTRA_CLUSTER_CONFIG_PATH=${JETTRA_CLUSTER_CONFIG_PATH:-}
+      - JETTRA_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
+      - JETTRA_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
+      - JETTRA_ADMIN_USERNAME=${JETTRA_ADMIN_USERNAME:-admin}
+      - JETTRA_ADMIN_PASSWORD=${JETTRA_ADMIN_PASSWORD:-admin-jettra}
+      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        STATE_DIR="$${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}"
+        mkdir -p "$$STATE_DIR" "$${JETTRA_STORAGE_PATH:-/jettra/data}"
+        NODE_ID_VAL="$${CLUSTER_NODE_ID:-$${JETTRA_NODE_ID:-node-01}}"
+        ROLE_UPPER=$$(printf '%s' "$${CLUSTER_NODE_ROLE:-$${JETTRA_NODE_ROLE:-PRIMARY}}" | tr '[:lower:]' '[:upper:]')
+        NODE_IP_VAL="$${CLUSTER_NODE_IP:-$${JETTRA_NODE_IP:-AUTO}}"
+        if [ "$$NODE_IP_VAL" = "AUTO" ] || [ "$$NODE_IP_VAL" = "auto" ] || [ -z "$$NODE_IP_VAL" ]; then
+          NODE_IP_VAL=$$(hostname -I 2>/dev/null | awk '{print $$1}')
+          if [ -z "$$NODE_IP_VAL" ]; then
+            NODE_IP_VAL=$$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($$i=="src") {print $$(i+1); exit}}')
+          fi
+          if [ -z "$$NODE_IP_VAL" ]; then NODE_IP_VAL=127.0.0.1; fi
+        fi
+        export CLUSTER_NODE_IP="$$NODE_IP_VAL"
+        export JETTRA_NODE_IP="$$NODE_IP_VAL"
+        GRPC_PORT_VAL="$${CLUSTER_NODE_GRPC_PORT:-$${JETTRA_GRPC_PORT:-50001}}"
+        REST_PORT_VAL="$${CLUSTER_NODE_REST_PORT:-$${JETTRA_REST_PORT:-60001}}"
+        echo "[JettraStore] Nodo $$NODE_ID_VAL ($$ROLE_UPPER) anunciando IP local detectada: $$NODE_IP_VAL (gRPC: $$GRPC_PORT_VAL, REST: $$REST_PORT_VAL)"
+        CLUSTER_ARG=""
+        if [ "$$ROLE_UPPER" = "PRIMARY" ]; then
+          if [ -n "$${JETTRA_CLUSTER_CONFIG_PATH:-}" ]; then
+            CLUSTER_ARG="-Dcluster.config.path=$${JETTRA_CLUSTER_CONFIG_PATH}"
+          elif [ -f "/jettra/config/cluster.conf" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
+            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.conf"
+          elif [ -f "/jettra/config/cluster.config" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
+            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.config"
+          fi
+        fi
+        exec java $$JAVA_OPTS \
+          -Dcluster.node.id=$$NODE_ID_VAL \
+          -Dcluster.node.role=$$ROLE_UPPER \
+          -Dcluster.node.ip=$$NODE_IP_VAL \
+          -Dcluster.node.grpc.port=$$GRPC_PORT_VAL \
+          -Dcluster.node.rest.port=$$REST_PORT_VAL \
+          -Djettra.storage.path=$${JETTRA_STORAGE_PATH:-/jettra/data} \
+          -Djettra.cluster_state_config_dir=$$STATE_DIR \
+          -Djettra.storage.mode=$${JETTRA_STORAGE_MODE:-OFF_HEAP} \
+          -Dcluster.multinode.active=$${JETTRA_MULTINODE_ACTIVE:-on} \
+          -Djettra.samples.autoload=$${JETTRA_SAMPLES_AUTOLOAD:-false} \
+          -Dmicroprofile.config.file=/app/config/microprofile-config.properties \
+          $$CLUSTER_ARG \
+          -jar /app/JettraStore.jar
+    mem_limit: 640m
+    mem_reservation: 128m
+    cpus: 1.0
+    volumes:
+      # Persistencia permanente en disco (sobrevive a `docker compose down` y `docker rmi`):
+      - ${JETTRA_DATA_VOLUME:-jettrastore_hub_data}:/jettra/data
+      - ${JETTRA_CHECKPOINT_VOLUME:-jettrastore_hub_checkpoint}:/jettra/checkpoint
+      - ${JETTRA_STATE_VOLUME:-jettrastore_hub_state}:/jettra/cluster-state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${CLUSTER_NODE_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}/api/v1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+
+volumes:
+  jettrastore_hub_data:
+    name: ${JETTRA_DATA_VOLUME_NAME:-jettrastore_hub_data}
+    driver: local
+  jettrastore_hub_checkpoint:
+    name: ${JETTRA_CHECKPOINT_VOLUME_NAME:-jettrastore_hub_checkpoint}
+    driver: local
+  jettrastore_hub_state:
+    name: ${JETTRA_STATE_VOLUME_NAME:-jettrastore_hub_state}
+    driver: local
+
+```
+
+Ejecute 
+```bash
+docker compose up -d
+
+```
+
+2. Paso 
+En la maquina SECONDARY copie y modifique el archivo docker compose indicando que sera el segundo nodo y 
+que es un nodo SECONDARY
+```
+# ==============================================================================
+# JettraStore - Docker Compose Single-Node desde Docker Hub (Auto-detección de IP LAN)
+# Archivo: docker-compose.yml (ubicado al mismo nivel que Dockerfile)
+#
+# Utiliza network_mode: host y resuelve automáticamente la IP real de la máquina
+# mediante $(hostname -I | awk '{print $1}') (con fallback ip -4 route en Alpaquita/BusyBox)
+# cuando CLUSTER_NODE_IP=AUTO (valor por defecto).
+# Persiste cluster-state.config en jettra.cluster_state_config_dir (/jettra/cluster-state).
+# Solo el nodo SECONDARY puede recibir opcionalmente cluster.config vía JETTRA_CLUSTER_CONFIG_PATH.
+#
+# ------------------------------------------------------------------------------
+# EJEMPLO 1: Nodo SECONDARY en Máquina 1 (ej. IP 192.168.60.243 — detecta IP automática)
+# ------------------------------------------------------------------------------
+#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
+#   JETTRA_MULTINODE_ACTIVE=on \
+#   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
+#   docker compose up -d
+#
+#   (O con archivo .env en Máquina 1):
+#     JETTRA_CONTAINER_NAME=jettra-node-02
+#     CLUSTER_NODE_ID=node-02
+#     CLUSTER_NODE_ROLE=SECONDARY
+#     CLUSTER_NODE_IP=AUTO
+#     JETTRA_MULTINODE_ACTIVE=on
+#     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
+#   -> docker compose --env-file .env up -d
+#
+# ------------------------------------------------------------------------------
+# EJEMPLO 2: Nodo SECONDARY en Máquina 2 (ej. IP 192.168.60.246 — sin cluster.config)
+# ------------------------------------------------------------------------------
+#   JETTRA_CONTAINER_NAME=jettra-node-02 \
+#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
+#   JETTRA_MULTINODE_ACTIVE=on \
+#   docker compose up -d
+#
+#   (O con archivo .env en Máquina 2):
+#     JETTRA_CONTAINER_NAME=jettra-node-02
+#     CLUSTER_NODE_ID=node-02
+#     CLUSTER_NODE_ROLE=SECONDARY
+#     CLUSTER_NODE_IP=AUTO
+#     JETTRA_MULTINODE_ACTIVE=on
+#   -> docker compose --env-file .env up -d
+#
+# ------------------------------------------------------------------------------
+# EJEMPLO 3: Nodo SECONDARY en Máquina 1 pasando la dirección IP directamente
+# ------------------------------------------------------------------------------
+#   JETTRA_CONTAINER_NAME=jettra-node-02 \
+#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
+#   CLUSTER_NODE_IP=192.168.60.243 \
+#   JETTRA_MULTINODE_ACTIVE=on \
+#   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
+#   docker compose up -d
+#
+#   (O con archivo .env indicando la IP fija):
+#     JETTRA_CONTAINER_NAME=jettra-node-02
+#     CLUSTER_NODE_ID=node-02
+#     CLUSTER_NODE_ROLE=SECONDARY
+#     CLUSTER_NODE_IP=192.168.60.243
+#     JETTRA_MULTINODE_ACTIVE=on
+#     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
+#   -> docker compose --env-file .env up -d
+#
+# ------------------------------------------------------------------------------
+# EJEMPLO 4: Nodo SECONDARY en Máquina 2 pasando la dirección IP directamente
+# ------------------------------------------------------------------------------
+#   JETTRA_CONTAINER_NAME=jettra-node-02 \
+#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
+#   CLUSTER_NODE_IP=192.168.60.246 \
+#   JETTRA_MULTINODE_ACTIVE=on \
+#   docker compose up -d
+#
+#   (O con archivo .env indicando la IP fija):
+#     JETTRA_CONTAINER_NAME=jettra-node-02
+#     CLUSTER_NODE_ID=node-02
+#     CLUSTER_NODE_ROLE=SECONDARY
+#     CLUSTER_NODE_IP=192.168.60.246
+#     JETTRA_MULTINODE_ACTIVE=on
+#   -> docker compose --env-file .env up -d
+# ==============================================================================
+services:
+  jettrastore:
+    image: ${JETTRA_DOCKER_IMAGE:-avbravo/jettrastore:1.0-SNAPSHOT}
+    pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
+    container_name: ${JETTRA_CONTAINER_NAME:-jettrastore}
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 30s
+    expose:
+      - "${JETTRA_CONTAINER_GRPC_PORT:-50001}"
+      - "${JETTRA_CONTAINER_REST_PORT:-60001}"
+    environment:
+      - CLUSTER_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-05}}
+      - CLUSTER_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-SECONDARY}}
+      # AUTO detecta automáticamente la IP LAN del host mediante hostname -I / ip route
+      - CLUSTER_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
+      - CLUSTER_NODE_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
+      - CLUSTER_NODE_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
+      - JETTRA_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-02}}
+      - JETTRA_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-SECONDARY}}
+      - JETTRA_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
+      - JETTRA_STORAGE_PATH=/jettra/data
+      - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
+      - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
+      - JETTRA_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
+      - JETTRA_CLUSTER_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
+      - JETTRA_CLUSTER_PEERS=${JETTRA_CLUSTER_PEERS:-}
+      # Opcional y efectivo únicamente cuando CLUSTER_NODE_ROLE=SECONDARY (los SECONDARY ignoran cluster.conf)
+      - JETTRA_CLUSTER_CONFIG_PATH=${JETTRA_CLUSTER_CONFIG_PATH:-}
+      - JETTRA_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
+      - JETTRA_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
+      - JETTRA_ADMIN_USERNAME=${JETTRA_ADMIN_USERNAME:-admin}
+      - JETTRA_ADMIN_PASSWORD=${JETTRA_ADMIN_PASSWORD:-admin-jettra}
+      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        STATE_DIR="$${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}"
+        mkdir -p "$$STATE_DIR" "$${JETTRA_STORAGE_PATH:-/jettra/data}"
+        NODE_ID_VAL="$${CLUSTER_NODE_ID:-$${JETTRA_NODE_ID:-node-02}}"
+        ROLE_UPPER=$$(printf '%s' "$${CLUSTER_NODE_ROLE:-$${JETTRA_NODE_ROLE:-SECONDARY}}" | tr '[:lower:]' '[:upper:]')
+        NODE_IP_VAL="$${CLUSTER_NODE_IP:-$${JETTRA_NODE_IP:-AUTO}}"
+        if [ "$$NODE_IP_VAL" = "AUTO" ] || [ "$$NODE_IP_VAL" = "auto" ] || [ -z "$$NODE_IP_VAL" ]; then
+          NODE_IP_VAL=$$(hostname -I 2>/dev/null | awk '{print $$1}')
+          if [ -z "$$NODE_IP_VAL" ]; then
+            NODE_IP_VAL=$$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($$i=="src") {print $$(i+1); exit}}')
+          fi
+          if [ -z "$$NODE_IP_VAL" ]; then NODE_IP_VAL=127.0.0.1; fi
+        fi
+        export CLUSTER_NODE_IP="$$NODE_IP_VAL"
+        export JETTRA_NODE_IP="$$NODE_IP_VAL"
+        GRPC_PORT_VAL="$${CLUSTER_NODE_GRPC_PORT:-$${JETTRA_GRPC_PORT:-50001}}"
+        REST_PORT_VAL="$${CLUSTER_NODE_REST_PORT:-$${JETTRA_REST_PORT:-60001}}"
+        echo "[JettraStore] Nodo $$NODE_ID_VAL ($$ROLE_UPPER) anunciando IP local detectada: $$NODE_IP_VAL (gRPC: $$GRPC_PORT_VAL, REST: $$REST_PORT_VAL)"
+        CLUSTER_ARG=""
+        if [ "$$ROLE_UPPER" = "SECONDARY" ]; then
+          if [ -n "$${JETTRA_CLUSTER_CONFIG_PATH:-}" ]; then
+            CLUSTER_ARG="-Dcluster.config.path=$${JETTRA_CLUSTER_CONFIG_PATH}"
+          elif [ -f "/jettra/config/cluster.conf" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
+            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.conf"
+          elif [ -f "/jettra/config/cluster.config" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
+            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.config"
+          fi
+        fi
+        exec java $$JAVA_OPTS \
+          -Dcluster.node.id=$$NODE_ID_VAL \
+          -Dcluster.node.role=$$ROLE_UPPER \
+          -Dcluster.node.ip=$$NODE_IP_VAL \
+          -Dcluster.node.grpc.port=$$GRPC_PORT_VAL \
+          -Dcluster.node.rest.port=$$REST_PORT_VAL \
+          -Djettra.storage.path=$${JETTRA_STORAGE_PATH:-/jettra/data} \
+          -Djettra.cluster_state_config_dir=$$STATE_DIR \
+          -Djettra.storage.mode=$${JETTRA_STORAGE_MODE:-OFF_HEAP} \
+          -Dcluster.multinode.active=$${JETTRA_MULTINODE_ACTIVE:-on} \
+          -Djettra.samples.autoload=$${JETTRA_SAMPLES_AUTOLOAD:-false} \
+          -Dmicroprofile.config.file=/app/config/microprofile-config.properties \
+          $$CLUSTER_ARG \
+          -jar /app/JettraStore.jar
+    mem_limit: 640m
+    mem_reservation: 128m
+    cpus: 1.0
+    volumes:
+      # Persistencia permanente en disco (sobrevive a `docker compose down` y `docker rmi`):
+      - ${JETTRA_DATA_VOLUME:-jettrastore_hub_data}:/jettra/data
+      - ${JETTRA_CHECKPOINT_VOLUME:-jettrastore_hub_checkpoint}:/jettra/checkpoint
+      - ${JETTRA_STATE_VOLUME:-jettrastore_hub_state}:/jettra/cluster-state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${CLUSTER_NODE_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}/api/v1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+
+volumes:
+  jettrastore_hub_data:
+    name: ${JETTRA_DATA_VOLUME_NAME:-jettrastore_hub_data}
+    driver: local
+  jettrastore_hub_checkpoint:
+    name: ${JETTRA_CHECKPOINT_VOLUME_NAME:-jettrastore_hub_checkpoint}
+    driver: local
+  jettrastore_hub_state:
+    name: ${JETTRA_STATE_VOLUME_NAME:-jettrastore_hub_state}
+    driver: local
+
+```
+
+Ejecute 
+```bash
+docker compose up -d
+
+```
+
+
+Paso 3.
+Ejecute JettraExplorer desde docker compose o ejecute mediante el jar
+
+Mediante docker compose de JettraExplorer
+
+```bash
+docker compose up -d
+
+```
+
+Ingrese a http://localhost:8085/
+con sus credenciales y luego 
+
+luego seleccion cluter
+
+![](images/08-cluster.png)
+
+y en el nodo PRIMARY indique el IP publico del servidor
+
+```
+# ==============================================================================
+# NODO 1: node-01 (PRIMARY)
+# ==============================================================================
+cluster.node.1.id = node-01
+cluster.node.1.role = PRIMARY
+cluster.node.1.ip = 192.168.60.243
+cluster.node.1.grpc.port = 50001
+cluster.node.1.rest.port = 60001
+cluster.node.1.status = RUNNING
+```
+
+Luego seleccione ➕ Registrar Nuevo Nodo en el Clúster
+y añade el nodo
+![](images/09-nodos.png)
+
+se muestra los nodos funcionando
+
+![](images/10-nodes.png)
+
+
+Añadir un tercer nodo
+
+Ejecuto /script/create-nodes.sh
+
+y luego ingreso a la carpeta jettra-node-03
+verificar en el directorio /config
+el archivo microprofile-config.properties
+
+Revise el ip y grpc.port y rest.port
+```
+# Identificador y Rol del Nodo Local en el ClÃºster (enlaza con cluster.config)
+cluster.node.id=node-03
+cluster.node.role=SECONDARY
+cluster.node.ip = 127.0.0.1
+cluster.node.grpc.port = 50003
+cluster.node.rest.port = 60003
+```
+Ejecute el archivo ./start-node.sh
+
+Luego procedalo a agregarlo al cluster como hizo anteriormente.
+
