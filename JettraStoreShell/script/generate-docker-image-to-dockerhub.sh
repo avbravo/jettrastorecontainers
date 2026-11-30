@@ -9,7 +9,7 @@ POM_FILE="${PROJECT_ROOT}/pom.xml"
 echo ":::::::::::::::::::::::::::::::::::::::::::::::::::::::"
 echo ""
 echo ""
-echo " Generar la imagen y la sube a docker-hub"
+echo " Generar la imagen de JettraStoreShell y subirla a Docker Hub (avbravo/jettrastoreshell)"
 echo ""
 echo ""
 echo ":::::::::::::::::::::::::::::::::::::::::::::::::::::::"
@@ -72,12 +72,12 @@ case "$OPCION_TESTS" in
   1)
     MVN_ARGS=(clean -Dmaven.test.skip=true package)
     RUN_TESTS=false
-    echo "Validacion: se omitiran los tests de JettraStore (-Dmaven.test.skip=true)."
+    echo "Validacion: se omitiran los tests de JettraStoreShell (-Dmaven.test.skip=true)."
     ;;
   2)
     MVN_ARGS=(clean package)
     RUN_TESTS=true
-    echo "Validacion: se ejecutaran los tests de JettraStore."
+    echo "Validacion: se ejecutaran los tests de JettraStoreShell (JettraTestRunner)."
     ;;
   *)
     echo "Error: Opcion invalida ('$OPCION_TESTS'). Debe elegir 1 o 2." >&2
@@ -115,7 +115,7 @@ mvn "${MVN_ARGS[@]}"
 docker build "${BUILD_ARGS[@]}" .
 
 # 3. Verificar las imágenes locales
-docker images "jettrastore"
+docker images "jettrastoreshell"
 
 # 4. Autenticarse en Docker Hub
 docker login -u avbravo

@@ -2731,10 +2731,6 @@ INSERT BUCKET Productos ID PROD-001 {"nombre":"Mouse","precio":25.00}
 
 ### 2. Operación contra 1 Nodo y 3 Nodos Raft
 ```bash
-# Despliegue 1 nodo (JettraStore + Shell + Explorer)
-docker compose -f docker-compose-single-node.yml up -d
-docker attach jettra-single-shell
-
 # Despliegue 3 nodos Raft (JettraStore x3 + Shell + Explorer)
 docker compose up -d
 docker exec -it jettra-shell java -jar /app/JettraStoreShell.jar
@@ -2757,6 +2753,8 @@ docker login
 docker push <usuario>/jettrastoreshell:1.0
 docker push <usuario>/jettrastoreshell:latest
 ```
+o ejectue
+/script/generate-docker-image-docerkhub.sh
 
 ---
 
@@ -3032,33 +3030,101 @@ VOLUME ["/home/jettra/.jettra", "/app/config", "/app/cluster-state"]
 
 USER 1000:1000
 
-ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\"; exec java $JAVA_OPTS -Dmicroprofile.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.shell.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.connection.config.dir=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config} -Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state} -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-127.0.0.1:50001} -jar /app/JettraStoreShell.jar \"$@\"", "--"]
+ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\"; exec java $JAVA_OPTS -Dmicroprofile.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.shell.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.connection.config.dir=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config} -Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state} -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-127.0.0.1:50001} -Djettra.host=${JETTRA_HOST:-127.0.0.1} -Djettra.port=${JETTRA_PORT:-50001} -jar /app/JettraStoreShell.jar \"$@\"", "--"]
+
 ```
 
-### 2. Compilación, Etiquetado y Publicación en Docker Hub (`avbravo/jettrastoreshell`)
+### 2. Compilación y Publicación Automatizada en Docker Hub (`script/generate-docker-image-to-dockerhub.sh` — RF-46)
+
+El script **`JettraStoreShell/script/generate-docker-image-to-dockerhub.sh`** automatiza la lectura de la versión desde `pom.xml` (`1.0-SNAPSHOT`), la compilación con Maven (permitiendo elegir con o sin pruebas `JettraTestRunner`), la construcción de la imagen local (`jettrastoreshell:<VERSION>` / `latest`), la autenticación en Docker Hub y la publicación en **`avbravo/jettrastoreshell`**:
+
 ```bash
-# 1. Compilar y empaquetar el Uber JAR (validado con JettraTestRunner)
+cd JettraStoreShell
+chmod +x script/generate-docker-image-to-dockerhub.sh
+./script/generate-docker-image-to-dockerhub.sh
+```
+
+También puede ejecutarse manualmente paso a paso:
+```bash
 cd JettraStoreShell
 mvn clean package
-
-# 2. Construir la imagen local
 docker build -t jettrastoreshell:1.0-SNAPSHOT -t jettrastoreshell:latest .
-
-# 3. Iniciar sesión en Docker Hub
 docker login -u avbravo
-
-# 4. Etiquetar para Docker Hub
 docker tag jettrastoreshell:1.0-SNAPSHOT avbravo/jettrastoreshell:1.0-SNAPSHOT
-docker tag jettrastoreshell:1.0-SNAPSHOT avbravo/jettrastoreshell:1.0
 docker tag jettrastoreshell:1.0-SNAPSHOT avbravo/jettrastoreshell:latest
-
-# 5. Subir a Docker Hub
 docker push avbravo/jettrastoreshell:1.0-SNAPSHOT
-docker push avbravo/jettrastoreshell:1.0
 docker push avbravo/jettrastoreshell:latest
 ```
 
-### 3. Ejecución con Docker Compose (Imagen Local vs. Docker Hub)
+### 3. Descargar la Imagen desde Docker Hub (`docker pull`) y Ejecutar el Shell (`docker run`)
+
+Si deseas ejecutar `JettraStoreShell` directamente desde Docker Hub **sin compilar el proyecto ni clonar el repositorio**:
+
+#### Paso 1: Descargar la imagen desde Docker Hub
+```bash
+# Descargar la versión específica
+docker pull avbravo/jettrastoreshell:1.0-SNAPSHOT
+
+# (Opcional) Descargar la etiqueta latest
+docker pull avbravo/jettrastoreshell:latest
+
+# Verificar la imagen descargada localmente
+docker images avbravo/jettrastoreshell
+```
+
+#### Paso 2: Ejecutar `JettraStoreShell` de forma interactiva (`-it`)
+
+* **Opción A — Conexión rápida a un clúster local (`127.0.0.1:50001`):**
+  ```bash
+  docker run --rm -it --network host \
+    avbravo/jettrastoreshell:1.0-SNAPSHOT
+  ```
+
+* **Opción B — Conexión a un clúster en red LAN (`CLUSTER_IP_NODES`):**
+  ```bash
+  docker run --rm -it --network host \
+    -e CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+    -e JETTRA_HOST=192.168.60.243 \
+    -e JETTRA_PORT=50001 \
+    avbravo/jettrastoreshell:1.0-SNAPSHOT
+  ```
+
+* **Opción C — Con volúmenes persistentes (conserva `conecction.config`, `cluster-state.config` e historial de comandos entre sesiones):**
+  ```bash
+  docker run --rm -it --network host \
+    --name jettra-shell \
+    -e CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+    -v jettra_shell_data:/home/jettra/.jettra \
+    -v jettra_shell_config:/app/config \
+    -v jettra_shell_state:/app/cluster-state \
+    avbravo/jettrastoreshell:1.0-SNAPSHOT
+  ```
+
+> **Nota:** Las banderas `-it` (`--interactive --tty`) son obligatorias para abrir el prompt interactivo de `JettraStoreShell`, y `--network host` permite alcanzar directamente los nodos `JettraStore` tanto en `127.0.0.1` como en IPs de la red local. Para salir de la consola escribe `exit` o `quit` (al usar `--rm`, Docker elimina el contenedor al salir conservando los volúmenes persistentes).
+
+### 4. Ejecución Interactiva con `docker-compose.yml` (Imagen desde Docker Hub — RF-46)
+
+El archivo raíz **`JettraStoreShell/docker-compose.yml`** consume directamente la imagen publicada en Docker Hub (`avbravo/jettrastoreshell:1.0-SNAPSHOT`, sin compilación local implícita), habilita modo interactivo (`stdin_open: true`, `tty: true`) y utiliza `network_mode: host` para conectarse tanto a nodos locales como remotos:
+
+```bash
+cd JettraStoreShell
+
+# Conexión interactiva a un clúster local (127.0.0.1:50001)
+docker compose run --rm jettra-shell
+
+# Conexión interactiva a un clúster distribuido en LAN
+CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+docker compose run --rm jettra-shell
+```
+
+* **Parámetros de conexión al clúster en `docker-compose.yml`:**
+  * `CLUSTER_IP_NODES`: lista `host:grpcPort` separada por comas hacia los nodos del clúster `JettraStore`.
+  * `JETTRA_HOST` / `JETTRA_PORT`: host y puerto por defecto del nodo inicial (`127.0.0.1` / `50001`).
+  * `JETTRA_CONNECTION_CONFIG_DIR` (`/app/config`) y `JETTRA_CLUSTER_STATE_CONFIG_DIR` (`/app/cluster-state`): volúmenes persistentes para `conecction.config`, `cluster-state.config` y el historial de comandos (`/home/jettra/.jettra`).
+
+* **Variantes adicionales en `docker/`:**
+  * Imagen local: `docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell`
+  * Imagen Docker Hub: `docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell`
 
 * **Imagen local (`docker/local/docker-compose-local.yml`):**
   ```bash
@@ -3070,83 +3136,26 @@ docker push avbravo/jettrastoreshell:latest
   docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
   ```
 ```yaml
-# ==============================================================================
-# JettraStoreShell - Docker Compose con Imagen Local (Bajo Consumo RAM/CPU)
-# Archivo: docker/local/docker-compose-local.yml
-#
-# Prerrequisito: compilar el Uber JAR con `mvn clean package` en JettraStoreShell/
-# Ejecución interactiva:
-#   docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
-# Conexión a un clúster remoto:
-#   CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
-#   docker compose -f docker/local/docker-compose-local.yml run --rm jettra-shell
-# ==============================================================================
-services:
-  jettra-shell:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
-    pull_policy: build
-    image: ${JETTRA_SHELL_LOCAL_IMAGE:-jettrastoreshell:1.0-SNAPSHOT}
-    container_name: ${JETTRA_SHELL_CONTAINER_NAME:-jettra-shell-local}
-    network_mode: host
-    stdin_open: true
-    tty: true
-    restart: "no"
-    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
-    mem_reservation: 48m
-    cpus: ${JETTRA_SHELL_CPUS:-0.5}
-    environment:
-      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
-      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
-      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
-      - JETTRA_HOST=${JETTRA_HOST:-127.0.0.1}
-      - JETTRA_PORT=${JETTRA_PORT:-50001}
-      - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
-    volumes:
-      - jettra_shell_local_data:/home/jettra/.jettra
-      - jettra_shell_local_config:/app/config
-      - jettra_shell_local_state:/app/cluster-state
-
-volumes:
-  jettra_shell_local_data:
-    name: jettra_shell_local_data
-    driver: local
-  jettra_shell_local_config:
-    name: jettra_shell_local_config
-    driver: local
-  jettra_shell_local_state:
-    name: jettra_shell_local_state
-    driver: local
-```
-
-* **Imagen desde Docker Hub (`docker/hub/docker-compose-hub.yml`):**
-  ```bash
-  docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
-
-  # Especificando versión y clúster remoto
-  JETTRA_SHELL_IMAGE=avbravo/jettrastoreshell:1.0-SNAPSHOT \
-  CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
-  docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
-  ```
-```yaml
-# ==============================================================================
+## ==============================================================================
 # JettraStoreShell - Docker Compose desde Docker Hub (avbravo/jettrastoreshell)
-# Archivo: docker/hub/docker-compose-hub.yml
+# Archivo: JettraStoreShell/docker-compose.yml (RF-46)
 #
-# Descarga y ejecuta la imagen oficial sin compilar localmente.
-# Ejecución interactiva:
-#   docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
-# Conexión a un clúster remoto:
+# Consume directamente la imagen publicada en Docker Hub (sin build local implícito),
+# habilita modo interactivo/TTY y utiliza network_mode: host para conectarse tanto
+# a un clúster local (127.0.0.1:50001) como a un clúster remoto vía CLUSTER_IP_NODES.
+#
+# Uso interactivo (clúster local en 127.0.0.1:50001):
+#   docker compose run --rm jettra-shell
+#
+# Uso interactivo contra un clúster en red LAN:
 #   CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
-#   docker compose -f docker/hub/docker-compose-hub.yml run --rm jettra-shell
+#   docker compose run --rm jettra-shell
 # ==============================================================================
 services:
   jettra-shell:
     image: ${JETTRA_SHELL_IMAGE:-avbravo/jettrastoreshell:1.0-SNAPSHOT}
     pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
-    container_name: ${JETTRA_SHELL_CONTAINER_NAME:-jettra-shell-hub}
+    container_name: ${JETTRA_SHELL_CONTAINER_NAME:-jettra-shell}
     network_mode: host
     stdin_open: true
     tty: true
@@ -3163,23 +3172,24 @@ services:
       - JETTRA_PORT=${JETTRA_PORT:-50001}
       - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
     volumes:
-      - jettra_shell_hub_data:/home/jettra/.jettra
-      - jettra_shell_hub_config:/app/config
-      - jettra_shell_hub_state:/app/cluster-state
+      - jettra_shell_data:/home/jettra/.jettra
+      - jettra_shell_config:/app/config
+      - jettra_shell_state:/app/cluster-state
 
 volumes:
-  jettra_shell_hub_data:
-    name: jettra_shell_hub_data
+  jettra_shell_data:
+    name: jettra_shell_data
     driver: local
-  jettra_shell_hub_config:
-    name: jettra_shell_hub_config
+  jettra_shell_config:
+    name: jettra_shell_config
     driver: local
-  jettra_shell_hub_state:
-    name: jettra_shell_hub_state
+  jettra_shell_state:
+    name: jettra_shell_state
     driver: local
+
 ```
 
-### 4. Verificación Rápida dentro de la Consola
+### 5. Verificación Rápida dentro de la Consola
 ```sql
 /connections
 SHOW NODES

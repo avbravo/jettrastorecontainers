@@ -633,30 +633,58 @@ USER 1000:1000
 ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\"; exec java $JAVA_OPTS -Dserver.host=${SERVER_HOST:-0.0.0.0} -Dserver.port=${SERVER_PORT:-8085} -Dmicroprofile.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.explorer.config.file=${MICROPROFILE_CONFIG_FILE} -Djettra.connection.config.dir=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config} -Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state} -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-127.0.0.1:50001} -jar /app/JettraStoreExplorer.jar \"$@\"", "--"]
 ```
 
-### 2. Compilación, Etiquetado y Publicación en Docker Hub (`avbravo/jettrastoreexplorer`)
+### 2. Compilación y Publicación Automatizada en Docker Hub (`script/generate-docker-image-to-dockerhub.sh`)
+
+El script **`JettraStoreExplorer/script/generate-docker-image-to-dockerhub.sh`** automatiza la detección de la versión desde `pom.xml` (`1.0.0-SNAPSHOT`), la compilación con Maven (permitiendo elegir con o sin pruebas `JettraTestRunner`), la construcción de la imagen Docker (`jettrastoreexplorer:<VERSION>` / `latest`), la autenticación en Docker Hub y la publicación en **`avbravo/jettrastoreexplorer`**:
+
 ```bash
-# 1. Compilar y empaquetar el Uber JAR (validado con JettraTestRunner)
+cd JettraStoreExplorer
+chmod +x script/generate-docker-image-to-dockerhub.sh
+./script/generate-docker-image-to-dockerhub.sh
+```
+
+También puede ejecutarse manualmente paso a paso:
+```bash
 cd JettraStoreExplorer
 mvn clean package
-
-# 2. Construir la imagen local
-docker build -t jettrastoreexplorer:1.0-SNAPSHOT -t jettrastoreexplorer:latest .
-
-# 3. Iniciar sesión en Docker Hub
+docker build -t jettrastoreexplorer:1.0.0-SNAPSHOT -t jettrastoreexplorer:latest .
 docker login -u avbravo
-
-# 4. Etiquetar para Docker Hub
-docker tag jettrastoreexplorer:1.0-SNAPSHOT avbravo/jettrastoreexplorer:1.0-SNAPSHOT
-docker tag jettrastoreexplorer:1.0-SNAPSHOT avbravo/jettrastoreexplorer:1.0
-docker tag jettrastoreexplorer:1.0-SNAPSHOT avbravo/jettrastoreexplorer:latest
-
-# 5. Subir a Docker Hub
-docker push avbravo/jettrastoreexplorer:1.0-SNAPSHOT
-docker push avbravo/jettrastoreexplorer:1.0
+docker tag jettrastoreexplorer:1.0.0-SNAPSHOT avbravo/jettrastoreexplorer:1.0.0-SNAPSHOT
+docker tag jettrastoreexplorer:1.0.0-SNAPSHOT avbravo/jettrastoreexplorer:latest
+docker push avbravo/jettrastoreexplorer:1.0.0-SNAPSHOT
 docker push avbravo/jettrastoreexplorer:latest
 ```
 
-### 3. Ejecución con Docker Compose (Imagen Local vs. Docker Hub)
+### 3. Ejecución con `docker-compose.yml` (Imagen desde Docker Hub — RF-46)
+
+El archivo raíz **`JettraStoreExplorer/docker-compose.yml`** consume directamente la imagen publicada en Docker Hub (`avbravo/jettrastoreexplorer:1.0.0-SNAPSHOT`, sin compilación local implícita) utilizando `network_mode: host` para conectarse tanto a nodos locales (`127.0.0.1:50001`) como a clústeres remotos vía `CLUSTER_IP_NODES`:
+
+```bash
+cd JettraStoreExplorer
+
+# Clúster local en 127.0.0.1:50001 (puerto web 8085)
+docker compose up -d
+
+# Clúster distribuido en LAN y puerto web personalizado
+SERVER_PORT=8085 \
+CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+docker compose up -d
+
+# Verificar salud y logs
+curl -s http://127.0.0.1:8085/health && echo
+docker compose logs -f
+```
+
+* **Parámetros principales de conexión al clúster en `docker-compose.yml`:**
+  * `CLUSTER_IP_NODES`: lista `host:grpcPort` separada por comas (p. ej. `127.0.0.1:50001` o `192.168.60.243:50001,192.168.60.246:50001`).
+  * `SERVER_HOST` / `SERVER_PORT`: dirección y puerto HTTP de la consola web (`0.0.0.0` / `8085`).
+  * `STORAGE_MODE`: modo de almacenamiento (`OFF_HEAP`, `DISK_MEMORY` o `JVM_RAM`).
+  * `JETTRA_CONNECTION_CONFIG_DIR` (`/app/config`) y `JETTRA_CLUSTER_STATE_CONFIG_DIR` (`/app/cluster-state`): volúmenes persistentes para `conecction.config` y `cluster-state.config`.
+  * `JETTRA_ADMIN_USERNAME` / `JETTRA_ADMIN_PASSWORD`: credenciales para autenticación `JettraJWT` contra `/api/v1/cluster/shutdown` y operaciones administrativas del clúster.
+
+* **Variantes adicionales en `docker/`:**
+  * Imagen local: `docker compose -f docker/local/docker-compose-local.yml up -d --build`
+  * Imagen Docker Hub: `docker compose -f docker/hub/docker-compose-hub.yml up -d`
 
 * **Imagen local (`docker/local/docker-compose-local.yml`):**
   ```bash

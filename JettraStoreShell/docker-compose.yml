@@ -1,34 +1,42 @@
+# ==============================================================================
+# JettraStoreShell - Docker Compose desde Docker Hub (avbravo/jettrastoreshell)
+# Archivo: JettraStoreShell/docker-compose.yml (RF-46)
+#
+# Consume directamente la imagen publicada en Docker Hub (sin build local implícito),
+# habilita modo interactivo/TTY y utiliza network_mode: host para conectarse tanto
+# a un clúster local (127.0.0.1:50001) como a un clúster remoto vía CLUSTER_IP_NODES.
+#
+# Uso interactivo (clúster local en 127.0.0.1:50001):
+#   docker compose run --rm jettra-shell
+#
+# Uso interactivo contra un clúster en red LAN:
+#   CLUSTER_IP_NODES=192.168.60.243:50001,192.168.60.246:50001 \
+#   docker compose run --rm jettra-shell
+# ==============================================================================
 services:
-  # ==============================================================================
-  # JETTRASTORE SHELL - CONSOLA INTERACTIVA CLI
-  # ==============================================================================
   jettra-shell:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    pull_policy: build
-    image: jettrastoreshell:1.0
-    container_name: jettra-shell
+    image: ${JETTRA_SHELL_IMAGE:-avbravo/jettrastoreshell:1.0-SNAPSHOT}
+    pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
+    container_name: ${JETTRA_SHELL_CONTAINER_NAME:-jettra-shell}
+    network_mode: host
     stdin_open: true
     tty: true
     restart: "no"
-    mem_limit: 320m
+    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
     mem_reservation: 48m
-    cpus: 0.5
+    cpus: ${JETTRA_SHELL_CPUS:-0.5}
     environment:
       - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
       - JETTRA_CONNECTION_CONFIG_DIR=/app/config
       - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
-      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-jettra-node-01:50001}
-      - JETTRA_HOST=jettra-node-01
-      - JETTRA_PORT=50001
-      - JAVA_OPTS=-Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m -Djettra.cluster_state_config_dir=/app/cluster-state -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-jettra-node-01:50001}
+      - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
+      - JETTRA_HOST=${JETTRA_HOST:-127.0.0.1}
+      - JETTRA_PORT=${JETTRA_PORT:-50001}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
     volumes:
       - jettra_shell_data:/home/jettra/.jettra
       - jettra_shell_config:/app/config
       - jettra_shell_state:/app/cluster-state
-    networks:
-      - jettra-cluster-net
 
 volumes:
   jettra_shell_data:
@@ -40,8 +48,3 @@ volumes:
   jettra_shell_state:
     name: jettra_shell_state
     driver: local
-
-networks:
-  jettra-cluster-net:
-    name: jettra-cluster-net
-    external: true
