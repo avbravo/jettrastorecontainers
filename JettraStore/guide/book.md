@@ -42,13 +42,16 @@
    - [6.2 Gestión Permanente del Estado (`cluster-state.config`) y Regla `PRIMARY` vs `SECONDARY`](#62-gestión-permanente-del-estado-cluster-stateconfig-y-regla-primary-vs-secondary)
    - [6.3 Despliegue con Docker Compose (`docker-compose.yml` y `docker-compose-test-cluster-nodes.yml`)](#63-despliegue-con-docker-compose-docker-composeyml-y-docker-compose-test-cluster-nodesyml)
    - [6.4 Clúster en Máquinas con IPs Distintas (`192.168.60.243` `PRIMARY` y `192.168.60.246` `SECONDARY`) con `docker-compose.yml`](#64-clúster-en-máquinas-con-ips-distintas-19216860243-primary-y-19216860246-secondary-con-docker-composeyml)
-   - [6.5 Script `script/generate-docker-image-to-dockerhub.sh` y Guía Visual de Publicación en Docker Hub (`avbravo/jettrastore`)](#65-script-scriptgenerate-docker-image-to-dockerhubsh-y-guía-visual-de-publicación-en-docker-hub-avbravojettrastore)
-   - [6.6 Despliegue Bare-Metal (`java -jar`), Scripts Operativos y Resolución de Conflictos de Puerto](#66-despliegue-bare-metal-java--jar-scripts-operativos-y-resolución-de-conflictos-de-puerto)
+   - [6.5 Tutorial Práctico Paso a Paso: Despliegue en 2 Máquinas Físicas y Administración Visual con JettraStoreExplorer](#65-tutorial-práctico-paso-a-paso-despliegue-en-2-máquinas-físicas-y-administración-visual-con-jettrastoreexplorer)
+   - [6.6 Script `script/generate-docker-image-to-dockerhub.sh` y Guía Visual de Publicación en Docker Hub (`avbravo/jettrastore`)](#66-script-scriptgenerate-docker-image-to-dockerhubsh-y-guía-visual-de-publicación-en-docker-hub-avbravojettrastore)
+   - [6.7 Despliegue Bare-Metal (`java -jar`), Scripts Operativos y Resolución de Conflictos de Puerto](#67-despliegue-bare-metal-java--jar-scripts-operativos-y-resolución-de-conflictos-de-puerto)
 7. [Integración con Clientes, Herramientas, Migrador y Pruebas (`JettraTest`)](#7-integración-con-clientes-herramientas-migrador-y-pruebas-jettratest)
    - [7.1 Cliente `JettraStoreDriver` y Proyecto de Referencia `JettraStoreExampleSE`](#71-cliente-jettrastoredriver-y-proyecto-de-referencia-jettrastoreexamplese)
    - [7.2 Consola Interactiva `JettraStoreShell` y Verificación Real de Nodos (`show nodes`)](#72-consola-interactiva-jettrastoreshell-y-verificación-real-de-nodos-show-nodes)
    - [7.3 Consola Web `JettraStoreExplorer` y Migrador PostgreSQL a JettraStore (RF-17)](#73-consola-web-jettrastoreexplorer-y-migrador-postgresql-a-jettrastore-rf-17)
    - [7.4 Pruebas Automatizadas Exclusivas con `JettraTest`](#74-pruebas-automatizadas-exclusivas-con-jettratest)
+   - [7.5 Consolidación Operativa en Contenedores, Script `start-node.sh` y Cierre Limpio en Pruebas (RF-36)](#75-consolidación-operativa-en-contenedores-script-start-nodesh-y-cierre-limpio-en-pruebas-rf-36)
+   - [7.6 Arranque por Endpoints en `microprofile-config.properties`, Eventos `PRIMARY`/`SECONDARY` y Diagnóstico Interactivo (RF-37)](#76-arranque-por-endpoints-en-microprofile-configproperties-eventos-primarysecondary-y-diagnóstico-interactivo-rf-37)
 
 ---
 
@@ -833,34 +836,119 @@ Cada bucket puede mantener múltiples índices secundarios (`BTREE`, `HASH`, `SP
 
 ### 2.3 Lenguajes de Consulta: JettraQueryLanguage (LQL) y JettraSQL
 
-#### 2.3.1 JettraQueryLanguage (LQL) - Estilo Fluent Streams
+JettraStore proporciona dos motores de consulta nativos y complementarios: **JettraQueryLanguage (LQL)** para desarrollo idiomático y fuertemente tipado en Java 25+ mediante APIs fluidas orientadas a colecciones y flujos (*Streams*), y **JettraSQL**, un dialecto ANSI SQL de alto rendimiento optimizado para consultas analíticas directas sobre las páginas y MemTables sin costo de deserialización previa.
 
-Diseñado para desarrolladores Java modernos, `LQL` replica la elegancia de la Stream API:
+#### 2.3.1 JettraQueryLanguage (LQL) - Estilo Fluent Streams y Tipado Fuerte
 
+Diseñado para desarrolladores Java modernos, `LQL` replica la elegancia compositiva de la Stream API con compilación directa a filtros nativos zero-copy:
+
+##### Ejemplo 1: Consulta Tipada con Modelo Java 25 `record`
 ```java
-// Consulta tipada en LQL sobre el motor Document y Vector
-JettraResults<User> results = db.from("users", User.class)
-    .filter(u -> u.status().equals("ACTIVE") && u.balance() > 1500.0)
-    .withSimilarity("biometrics", targetEmbedding, 0.85) // Inter-engine vector lookup
+public record Factura(String _id, String cliente, double total, String estado, Instant fecha) {}
+
+// Consulta tipada en LQL sobre el bucket "facturas" en modo LAZY
+JettraResults<Factura> resultados = db.from("facturas", Factura.class)
+    .filter(f -> f.estado().equals("TIMBRADA") && f.total() >= 1000.0)
+    .sortedBy(Factura::total, SortOrder.DESC)
+    .limit(25)
     .fetchMode(FetchMode.LAZY)
-    .limit(50)
+    .execute();
+
+for (Factura fac : resultados) {
+    System.out.printf("Factura ID: %s | Cliente: %s | Total: $%.2f%n", fac._id(), fac.cliente(), fac.total());
+}
+```
+
+##### Ejemplo 2: Paginación Reactiva y Proyección Dinámica
+```java
+// Consulta paginada con selección selectiva de atributos (sin instanciar todo el documento)
+var pagina = db.from("clientes")
+    .select("nombre", "email", "saldo")
+    .where("saldo").greaterThan(500.0)
+    .and("pais").equalsTo("Panama")
+    .page(2)        // Página 2
+    .pageSize(50)   // 50 registros por página
+    .execute();
+
+System.out.println("Total registros coincidentes: " + pagina.totalCount());
+```
+
+##### Ejemplo 3: Búsqueda Híbrida Semántica (Atributos + Similitud Vectorial)
+```java
+// Búsqueda vectorial con filtrado previo de atributos (inter-engine lookup)
+float[] queryEmbedding = aiService.generateEmbedding("consultoría tecnológica especializada");
+
+JettraResults<Document> matches = db.from("proveedores")
+    .filter(p -> p.getString("categoria").equals("SERVICIOS_TI"))
+    .withSimilarity("proveedor_embeddings", queryEmbedding, 0.82) // Similaridad coseno >= 0.82
+    .limit(10)
     .execute();
 ```
 
+---
+
 #### 2.3.2 JettraSQL - Dialecto SQL de Alto Rendimiento
 
-Para integración con ecosistemas heredados y consolas analíticas, `JettraSQL` provee sintaxis ANSI SQL ejecutada directamente sobre las estructuras `.jettra`:
+`JettraSQL` permite a analistas, consolas CLI y servicios externos ejecutar sentencias SQL estándar optimizadas sobre índices `BTREE`, `HASH` y `NUMERIC`:
 
+##### Ejemplo 1: Consultas Condicionales con Rangos y Filtros
+```sql
+SELECT _id, cliente, total, fecha, estado
+FROM facturas
+WHERE total BETWEEN 500.0 AND 5000.0
+  AND estado IN ('EMITIDA', 'PAGADA')
+  AND cliente LIKE 'CORP-%'
+ORDER BY total DESC
+LIMIT 50;
+```
+
+##### Ejemplo 2: Agrupamientos Analíticos y Agregaciones
+```sql
+SELECT 
+    categoria, 
+    COUNT(*) AS total_facturas, 
+    SUM(total) AS monto_acumulado, 
+    AVG(total) AS ticket_promedio,
+    MEDIAN(total) AS mediana_ventas
+FROM facturas 
+WHERE estado = 'PAGADA'
+GROUP BY categoria
+HAVING SUM(total) > 50000.0
+ORDER BY monto_acumulado DESC;
+```
+
+##### Ejemplo 3: Búsqueda Semántica Vectorial con Funciones Nativas
 ```sql
 SELECT 
     u._id, 
     u.name, 
     u.email, 
-    VECTOR_SIMILARITY(u._ref_vector, '[0.12, -0.45, 0.89, ...]') AS score
+    VECTOR_SIMILARITY(u._ref_vector, '[0.12, -0.45, 0.89, 0.05]') AS score
 FROM users AS u
-WHERE u.status = 'ACTIVE' AND u.balance > 1500.0
+WHERE u.status = 'ACTIVE' 
+  AND u.balance > 1500.0
+  AND VECTOR_SIMILARITY(u._ref_vector, '[0.12, -0.45, 0.89, 0.05]') >= 0.85
 ORDER BY score DESC
-LIMIT 50;
+LIMIT 20;
+```
+
+##### Ejemplo 4: Ejecución Programática desde `JettraStoreDriver`
+```java
+String sql = """
+    SELECT f.cliente, SUM(f.total) as total_ventas 
+    FROM facturas f 
+    WHERE f.total > ? 
+    GROUP BY f.cliente
+    """;
+
+try (JettraPreparedStatement ps = client.prepareStatement("facturacion_db", sql)) {
+    ps.setDouble(1, 100.0);
+    try (JettraResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+            System.out.printf("Cliente: %s -> Ventas: $%.2f%n", rs.getString("cliente"), rs.getDouble("total_ventas"));
+        }
+    }
+}
 ```
 
 
@@ -1001,7 +1089,7 @@ Diseñado para optimizar las operaciones de embeddings, modelos de lenguaje (LLM
   * `multiplyScalar(v, scalar)`: Escalamiento uniforme.
   * `multiply(v1, v2)` y `divide(v1, v2)`: Multiplicación y división elemento a elemento (Producto de Hadamard).
   * `angle(v1, v2)` y `vectorAngleDegrees(v1, v2)`: Ángulo entre vectores en radianes y grados sexagesimales.
-  * `crossProduct(v1, v2)`: Producto cruz tridimensional $ec{v}_1 	imes ec{v}_2$.
+  * `crossProduct(v1, v2)`: Producto cruz tridimensional $\vec{v}_1 \times \vec{v}_2$.
   * `projection(v, onto)` y `rejection(v, from)`: Descomposición ortogonal y proyecciones.
   * `centroid(vectors)`: Baricentro o centroide de una nube de vectores en $K$ dimensiones.
 
@@ -1315,9 +1403,9 @@ jettrapolice.max.safe.batch.size = 100
 Para evitar que una consulta masiva (e.g. `SELECT * FROM clientes` con 200,000 filas o escaneos de 1,000,000 de facturas) desborde el montículo de la JVM (`OutOfMemoryError: Java heap space`), `JettraPolice` incorpora el método predictivo **`evaluateHeapSafety(...)`**:
 
 1. **Auditoría Predictiva de Memoria:**
-   * Mide en tiempo real la memoria Heap disponible ($	ext{maxMemory} - (	ext{totalMemory} - 	ext{freeMemory})$).
+   * Mide en tiempo real la memoria Heap disponible ($\text{maxMemory} - (\text{totalMemory} - \text{freeMemory})$).
    * Calcula el porcentaje de saturación actual del Heap y proyecta los bytes necesarios según los registros solicitados:
-     $$	ext{estimatedBytes} = 	ext{recordsToLoad} 	imes \max(	ext{avgRecordSizeBytes}, 384	ext{ bytes})$$
+     $$\text{estimatedBytes} = \text{recordsToLoad} \times \max(\text{avgRecordSizeBytes}, 384\text{ bytes})$$
 2. **Acción Forzosa `AUTO_PAGINATE_LAZY`:**
    * Si la consulta no tiene límite o los bytes estimados superan el $20\%$ de la memoria disponible, o la saturación del Heap supera el $75\%$, JettraPolice interviene y **fuerza paginación automática**:
    * Calcula un tamaño de página seguro adaptativo asignando a lo sumo el $2\%$ de la memoria disponible restante.
@@ -1756,7 +1844,7 @@ Para garantizar convergencia automática sin detener nodos `SECONDARY` activos:
 2. Ejecuta `./script/create-nodes.sh` (o copia `JettraStore/target/JettraStore-1.0-SNAPSHOT-uber.jar` a cada directorio `~/jettra-node-01..04/`).
 3. Inicia los nodos e incorpora `node-04` desde `JettraStoreExplorer` o `JettraStoreShell`: `cluster.config` y las bases de datos se sincronizarán sin detener ningún `SECONDARY`.
 
-#### 22.3 Cambios de Membresía Zero-Downtime y Reconciliación sin Paradas
+#### 4.4.2 Cambios de Membresía Zero-Downtime y Reconciliación sin Paradas
 Al incorporar un nuevo nodo o remover un nodo detenido mediante `TYPE_SYNC_CLUSTER_CONFIG`:
 - **Conciliación de rol (Anti Split-Brain):** Si un nodo recién incorporado inició aislado como `PRIMARY`, al recibir el `cluster.config` canónico donde figura como `SECONDARY` se degrada automáticamente a `SECONDARY` sin detenerse.
 - **Idempotencia estricta y Anti-Eco:** Si el archivo `cluster.config` no presenta diferencias respecto al ya persistido, no se re-difunden tramas ni se relanzan sincronizaciones; el `PRIMARY` nunca rebota actualizaciones originadas en otro nodo miembro.
@@ -2935,7 +3023,227 @@ Si el servidor tiene múltiples interfaces de red o prefiere indicar explícitam
 
 ---
 
-### 6.5 Script `script/generate-docker-image-to-dockerhub.sh` y Guía Visual de Publicación en Docker Hub (`avbravo/jettrastore`)
+### 6.5 Tutorial Práctico Paso a Paso: Despliegue en 2 Máquinas Físicas y Administración Visual con JettraStoreExplorer
+
+En este escenario práctico demostramos la interconexión en red de dos servidores físicos o máquinas virtuales independientes utilizando Docker y la imagen oficial `avbravo/jettrastore:1.0-SNAPSHOT`, administrando el clúster visualmente a través de la consola web **JettraStoreExplorer**.
+
+#### 6.5.1 Topología y Arquitectura del Entorno de Red
+
+El clúster está conformado por dos nodos distribuidos en la misma subred local (`192.168.60.0/24`):
+
+![Topología de Clúster de 2 Nodos en Red](images/07-mapa.png)
+
+| Parámetro | Máquina 1 (Servidor Principal) | Máquina 2 (Servidor Secundario) |
+| :--- | :--- | :--- |
+| **Rol en el Clúster** | **`PRIMARY`** (Líder Raft) | **`SECONDARY`** (Réplica Raft) |
+| **Identificador del Nodo** | `node-01` | `node-05` *(o `node-02`)* |
+| **Nombre del Contenedor** | `jettra-node-01` | `jettra-node-05` |
+| **Dirección IP LAN** | `192.168.60.243` | `192.168.60.246` |
+| **Puerto gRPC (Raft/Driver)** | `50001` | `50001` |
+| **Puerto REST (Health/API)** | `60001` | `60001` |
+| **Modo de Red Docker** | `network_mode: host` | `network_mode: host` |
+| **Semilla `cluster.config`** | Opcional (solo en PRIMARY) | **Ninguna** (prohibido montarla en SECONDARY) |
+| **Estado Persistente** | `/jettra/cluster-state/cluster-state.config` | `/jettra/cluster-state/cluster-state.config` |
+
+> [!IMPORTANT]
+> **Ventaja de `network_mode: host` y Auto-Detección:**  
+> Ambos servidores ejecutan exactamente el mismo archivo `docker-compose.yml` sin necesidad de modificarlo. Gracias a `network_mode: host` y `CLUSTER_NODE_IP=AUTO`, el contenedor detecta de forma nativa la IP LAN física del host (`192.168.60.243` en la Máquina 1 y `192.168.60.246` en la Máquina 2). La personalización de cada máquina se efectúa exclusivamente mediante un archivo `.env` local.
+
+---
+
+#### 6.5.2 Paso 1: Configurar y Levantar el Nodo PRIMARY (Máquina 1: `192.168.60.243`)
+
+1. **Crear el directorio y copiar el archivo oficial `docker-compose.yml`:**
+   ```bash
+   mkdir -p ~/jettrastore-primary && cd ~/jettrastore-primary
+   cp /ruta/a/JettraStore/docker-compose.yml .
+   ```
+
+2. **Crear el archivo `.env` para la Máquina 1:**
+   ```dotenv
+   # Configuración de Entorno para Máquina 1 (PRIMARY)
+   JETTRA_CONTAINER_NAME=jettra-node-01
+   CLUSTER_NODE_ID=node-01
+   CLUSTER_NODE_ROLE=PRIMARY
+   CLUSTER_NODE_IP=AUTO
+   CLUSTER_NODE_GRPC_PORT=50001
+   CLUSTER_NODE_REST_PORT=60001
+   JETTRA_MULTINODE_ACTIVE=on
+   JETTRA_STORAGE_MODE=OFF_HEAP
+   JETTRA_ADMIN_USERNAME=admin
+   JETTRA_ADMIN_PASSWORD=admin-jettra
+   ```
+
+3. **Iniciar el contenedor:**
+   ```bash
+   docker compose --env-file .env up -d
+   ```
+
+4. **Verificar el estado de salud del nodo:**
+   ```bash
+   curl -s http://127.0.0.1:60001/api/v1/health | jq .
+   ```
+   *Respuesta esperada:*
+   ```json
+   {
+     "status": "UP",
+     "node_id": "node-01",
+     "role": "PRIMARY",
+     "storage_mode": "OFF_HEAP",
+     "active_databases": 0
+   }
+   ```
+
+---
+
+#### 6.5.3 Paso 2: Configurar y Levantar el Nodo SECONDARY (Máquina 2: `192.168.60.246`)
+
+1. **Crear el directorio y copiar el mismo archivo `docker-compose.yml`:**
+   ```bash
+   mkdir -p ~/jettrastore-secondary && cd ~/jettrastore-secondary
+   # Copiar el docker-compose.yml idéntico desde el repositorio o la Máquina 1
+   scp usuario@192.168.60.243:~/jettrastore-primary/docker-compose.yml .
+   ```
+
+2. **Crear el archivo `.env` para la Máquina 2:**
+   ```dotenv
+   # Configuración de Entorno para Máquina 2 (SECONDARY)
+   # Nota: NO requiere cluster.config; sincroniza el estado automáticamente desde el PRIMARY.
+   JETTRA_CONTAINER_NAME=jettra-node-05
+   CLUSTER_NODE_ID=node-05
+   CLUSTER_NODE_ROLE=SECONDARY
+   CLUSTER_NODE_IP=AUTO
+   CLUSTER_NODE_GRPC_PORT=50001
+   CLUSTER_NODE_REST_PORT=60001
+   JETTRA_MULTINODE_ACTIVE=on
+   JETTRA_STORAGE_MODE=OFF_HEAP
+   JETTRA_ADMIN_USERNAME=admin
+   JETTRA_ADMIN_PASSWORD=admin-jettra
+   ```
+
+3. **Iniciar el contenedor:**
+   ```bash
+   docker compose --env-file .env up -d
+   ```
+
+4. **Verificar que el nodo secundario responde en su puerto REST:**
+   ```bash
+   curl -s http://127.0.0.1:60001/api/v1/health | jq .
+   ```
+   *Respuesta esperada:*
+   ```json
+   {
+     "status": "UP",
+     "node_id": "node-05",
+     "role": "SECONDARY",
+     "storage_mode": "OFF_HEAP"
+   }
+   ```
+
+---
+
+#### 6.5.4 Paso 3: Gestión e Incorporación Visual con `JettraStoreExplorer`
+
+La consola gráfica **JettraStoreExplorer** permite supervisar la topología del clúster, registrar nuevos nodos en caliente con cero tiempo de inactividad (*zero-downtime*) y auditar la persistencia de datos.
+
+##### 1. Iniciar JettraStoreExplorer
+Desde la máquina del administrador (o cualquiera de los servidores):
+```bash
+# Mediante Docker Compose de JettraStoreExplorer
+cd JettraStoreExplorer
+docker compose up -d
+
+# O ejecutando el ejecutable JAR con Java 25+
+java -jar target/JettraStoreExplorer-1.0-SNAPSHOT-uber.jar
+```
+
+##### 2. Conexión y Navegación al Módulo de Clúster
+Abra el navegador en `http://localhost:8085/` (o la IP del servidor en el puerto `8085`), autentíquese con las credenciales de superusuario (`admin` / `admin-jettra`) y seleccione en el menú superior la pestaña **Clúster**:
+
+![Vista Inicial del Clúster en JettraStoreExplorer](images/08-cluster1.png)
+
+En la pantalla se observará el nodo `PRIMARY` (`node-01`) reportando su dirección física detectada `192.168.60.243` con los puertos gRPC `50001` y REST `60001` en estado `RUNNING`:
+
+```properties
+# ==============================================================================
+# NODO 1: node-01 (PRIMARY)
+# ==============================================================================
+cluster.node.1.id = node-01
+cluster.node.1.role = PRIMARY
+cluster.node.1.ip = 192.168.60.243
+cluster.node.1.grpc.port = 50001
+cluster.node.1.rest.port = 60001
+cluster.node.1.status = RUNNING
+```
+
+##### 3. Registrar el Nodo Secundario (`node-05`)
+Haga clic en el botón superior **➕ Registrar Nuevo Nodo en el Clúster**. En la ventana modal interactiva complete los parámetros del nodo secundario:
+
+![Formulario de Registro de Nuevo Nodo](images/09-nodos.png)
+
+* **ID del Nodo:** `node-05`
+* **Rol:** `SECONDARY`
+* **Dirección IP:** `192.168.60.246`
+* **Puerto gRPC:** `50001`
+* **Puerto REST:** `60001`
+
+Haga clic en **Guardar y Sincronizar**. El nodo `PRIMARY` enviará la trama Raft `TYPE_SYNC_CLUSTER_CONFIG` (`0x17`) hacia `192.168.60.246:50001`. El nodo `node-05` aceptará la configuración, la persistirá en su volumen `/jettra/cluster-state/cluster-state.config` y pasará de `STANDBY` a `ONLINE`.
+
+##### 4. Verificación de Nodos Activos y Sincronizados
+La tabla general del clúster reflejará inmediatamente a ambos nodos en estado verde operativo:
+
+![Nodos Activos y Sincronizados en JettraStoreExplorer](images/10-nodes.png)
+
+Ambos nodos participan ahora del consenso distribuido Raft. Cualquier base de datos creada en el `PRIMARY` (o vía REST / Shell) se replicará de inmediato al `SECONDARY`.
+
+---
+
+#### 6.5.5 Paso 4: Incorporación Dinámica de un Tercer Nodo (`node-03`)
+
+Para ampliar el clúster a un quórum impar de 3 nodos (garantizando tolerancia a fallos ante la caída de un nodo), puede añadirse un tercer nodo en cualquiera de los servidores o en una tercera máquina:
+
+1. **Crear y arrancar el nodo `node-03` con los scripts del sistema:**
+   ```bash
+   # Generar estructuras y scripts aislados
+   ./script/create-nodes.sh
+
+   # Navegar al directorio del nodo 3
+   cd ~/jettra-node-03
+
+   # Verificar la configuración local en config/microprofile-config.properties:
+   # cluster.node.id=node-03
+   # cluster.node.role=SECONDARY
+   # cluster.node.ip=127.0.0.1  (o la IP física de la tercera máquina)
+   # cluster.node.grpc.port=50003
+   # cluster.node.rest.port=60003
+
+   # Iniciar el nodo secundario en modo STANDBY
+   ./start-node.sh
+   ```
+
+2. **Añadir el nodo al clúster:**
+   - **Opción A (Visual):** Desde **JettraStoreExplorer** (`/cluster`), clic en **➕ Registrar Nuevo Nodo** indicando `node-03`, rol `SECONDARY`, puerto gRPC `50003` y REST `60003`.
+   - **Opción B (CLI):** Desde **JettraStoreShell** conectado al `PRIMARY`:
+     ```sql
+     ADD NODE node-03 127.0.0.1 50003 SECONDARY 60003
+     SHOW NODES
+     ```
+
+---
+
+#### 6.5.6 Diagnóstico de Problemas Comunes en Producción
+
+| Síntoma | Causa Frecuente | Solución Inmediata |
+| :--- | :--- | :--- |
+| **`Connection refused` en gRPC (`50001`)** | El firewall bloquea el puerto TCP entre máquinas. | Ejecutar `sudo ufw allow from 192.168.60.0/24 to any port 50001 proto tcp` en ambas máquinas. |
+| **`address already in use` al arrancar** | Otro proceso Java o contenedor ocupa el puerto `50001` o `60001`. | Identificar el PID con `ss -tlnp \| grep -E "50001\|60001"` y detenerlo con `kill <PID>` o `docker stop`. |
+| **El nodo SECONDARY no se conecta** | Se intentó montar `cluster.config` en el `SECONDARY`. | **Eliminar `cluster.config` del SECONDARY**. Los nodos secundarios inician en `STANDBY` y reciben el estado vía Raft. |
+| **IP errónea anunciada en `SHOW NODES`** | La máquina tiene múltiples interfaces y `AUTO` tomó la interfaz equivocada. | Configurar explícitamente en el archivo `.env`: `CLUSTER_NODE_IP=192.168.60.243`. |
+| **Pérdida de datos tras recrear el contenedor** | Se borraron los volúmenes de Docker (`docker compose down -v`). | Nunca usar la bandera `-v` al detener contenedores para preservar `jettrastore_hub_data` y `jettrastore_hub_state`. |
+
+---
+
+### 6.6 Script `script/generate-docker-image-to-dockerhub.sh` y Guía Visual de Publicación en Docker Hub (`avbravo/jettrastore`)
 
 #### Automatización Completa con `script/generate-docker-image-to-dockerhub.sh`
 
@@ -3092,7 +3400,7 @@ docker run -d \
 
 ---
 
-### 6.6 Despliegue Bare-Metal (`java -jar`), Scripts Operativos y Resolución de Conflictos de Puerto
+### 6.7 Despliegue Bare-Metal (`java -jar`), Scripts Operativos y Resolución de Conflictos de Puerto
 
 #### Arranque con Scripts del Proyecto (`script/create-nodes.sh`, `script/start-node.sh` y `script/generate-docker-image-to-dockerhub.sh`)
 ```bash
@@ -3143,12 +3451,108 @@ cat /proc/sys/net/ipv4/ip_local_port_range
 
 ### 7.1 Cliente `JettraStoreDriver` y Proyecto de Referencia `JettraStoreExampleSE`
 
-El ecosistema incluye el módulo **`JettraStoreExampleSE`** (`JettraStoreExampleSE/guide/book.md`) como guía ejecutable en Java 25+ que integra `JettraStoreDriver`, `JettraRules`, modelos inmutables Java `record`, el Patrón Repository, la base `examplesedb` (buckets `DEFINED` y `NONE`), índices `NUMERIC` y `AUTO_INCREMENT`, y pruebas automatizadas de resiliencia ante parada, reinicio y remoción de nodos con `JettraTest`.
+El cliente oficial **`JettraStoreDriver`** (`io.jettra.driver.*`) es la pasarela de conexión en Java 25+ para interactuar de forma reactiva y distribuida con instancias de `JettraStore`, soportando balanceo de carga entre nodos, *failover* transparente con re-enrutamiento al líder Raft, compresión de tramas, serialización cero-copia y Virtual Threads.
 
+El proyecto de referencia **`JettraStoreExampleSE`** (`JettraStoreExampleSE/guide/book.md`) actúa como arquitectura de ejemplo ejecutable de nivel empresarial que demuestra cómo integrar `JettraStoreDriver`, `JettraRules`, modelos inmutables Java `record`, el Patrón Repository, la base `examplesedb` (buckets `DEFINED` y `NONE`), índices `NUMERIC` y `AUTO_INCREMENT`, y pruebas automatizadas de resiliencia ante parada, reinicio y remoción de nodos con `JettraTest`.
+
+#### 7.1.1 Configuración del Cliente y Conexión al Clúster
+
+```java
+import io.jettra.driver.JettraClient;
+import io.jettra.driver.config.JettraClientConfig;
+import io.jettra.store.core.StorageMode;
+
+// Configuración con múltiples nodos Raft para alta disponibilidad y conmutación por error
+JettraClientConfig config = JettraClientConfig.builder()
+    .addClusterNode("192.168.60.243", 50001) // Nodo 1 (PRIMARY)
+    .addClusterNode("192.168.60.246", 50001) // Nodo 2 (SECONDARY)
+    .credentials("admin", "admin-jettra")
+    .defaultDatabase("ventas_db")
+    .storageMode(StorageMode.OFF_HEAP)
+    .enableVirtualThreads(true)
+    .heartbeatIntervalMs(3000)
+    .connectionTimeoutSeconds(10)
+    .build();
+
+try (JettraClient client = JettraClient.connect(config)) {
+    System.out.println("Conectado exitosamente a JettraStore en modo: " + client.getStorageMode("ventas_db"));
+}
+```
+
+#### 7.1.2 Implementación del Patrón Repository con Java 25 `record`
+
+```java
+import java.util.Map;
+import java.util.Optional;
+
+// Modelo inmutable de dominio
+public record Producto(String id, String nombre, double precio, int stock) {}
+
+// Repositorio tipado desacoplado
+public class ProductoRepository {
+    private final JettraClient client;
+    private final String database;
+    private final String bucket = "productos";
+
+    public ProductoRepository(JettraClient client, String database) {
+        this.client = client;
+        this.database = database;
+    }
+
+    public void guardar(Producto p) {
+        Map<String, Object> data = Map.of(
+            "nombre", p.nombre(),
+            "precio", p.precio(),
+            "stock", p.stock()
+        );
+        client.upsertBucketRecord(database, "JAVA_RECORD", bucket, p.id(), data);
+    }
+
+    public Optional<Producto> buscarPorId(String id) {
+        Map<String, Object> doc = client.findRecordById(database, bucket, id);
+        if (doc == null || doc.isEmpty()) return Optional.empty();
+        return Optional.of(new Producto(
+            id,
+            (String) doc.get("nombre"),
+            ((Number) doc.get("precio")).doubleValue(),
+            ((Number) doc.get("stock")).intValue()
+        ));
+    }
+}
+```
+
+---
 
 ### 7.2 Consola Interactiva `JettraStoreShell` y Verificación Real de Nodos (`show nodes`)
 
-**JettraStoreShell** proporciona una consola interactiva con soporte de historial, autocompletado, administración de conexiones y operación completa sobre bases de datos, buckets, índices, seguridad y clúster Raft.
+**JettraStoreShell** proporciona una consola interactiva basada en JLine con autocompletado, historial persistente, formateo tabular de respuestas y administración integral de bases de datos, buckets, índices y clúster Raft.
+
+#### 7.2.1 Sesión Típica de Operación Interactiva CLI
+
+```sql
+-- 1. Conexión a la instancia o clúster
+connect --host 127.0.0.1 --port 50001 --user admin --password admin-jettra
+
+-- 2. Seleccionar o crear base de datos activa
+CREATE DATABASE logistica_db
+USE logistica_db
+
+-- 3. Crear Bucket con esquema validado DEFINED
+CREATE BUCKET Envios ENGINE DOCUMENT STRUCTURE DEFINED [{"atribute_name":"guia","type_atribute":"String","jettra_rules":"NOT_NULL,UNIQUE"},{"atribute_name":"pesoKg","type_atribute":"Double","jettra_rules":"POSITIVE"}]
+
+-- 4. Crear índices sobre el bucket
+CREATE BUCKET INDEX idx_envios_guia ON Envios (guia) TYPE HASH UNIQUE
+CREATE BUCKET INDEX idx_envios_peso ON Envios (pesoKg) TYPE NUMERIC
+
+-- 5. Insertar y consultar
+INSERT BUCKET Envios {"guia":"GUIA-9901","pesoKg":12.5,"destino":"Chiriquí"}
+SELECT * FROM Envios WHERE pesoKg > 10.0
+
+-- 6. Paginación en consola interactiva
+PAGE_SIZE 25
+NEXT
+SHOW NODES
+```
 
 #### 7.2.1 Verificación Real de Salud e Identidad en `show nodes` (Sin Falsos Positivos)
 El comando `show nodes` (en coordinación con `JettraClient.probeJettraNode` en **JettraStoreDriver**) verifica en tiempo real tanto la salud como la identidad del nodo antes de marcarlo como activo:
@@ -3206,7 +3610,7 @@ cd ../JettraStoreShell && mvn test
 2. **`Dockerfile` y manifiestos `docker-compose` bajo modelo `PRIMARY` / `SECONDARY`:**
    - **Nodo `PRIMARY` (`jettra-node-01`):** Único servicio que monta o utiliza `cluster.config` (`JETTRA_CLUSTER_CONFIG_PATH=/jettra/config/cluster.config`) como semilla inicial cuando aún no existe `cluster-state.config` en `/jettra/cluster-state`.
    - **Nodos `SECONDARY` (`jettra-node-02`, `jettra-node-03`, ...):** En `docker-compose.yml`, `JettraStore/docker/docker-compose.yml`, `JettraStore/docker/hub/docker-compose-hub.yml` (`avbravo/jettrastore:1.0-SNAPSHOT`), `JettraStore/docker/ip/docker-compose-node-servers.yml` y `docker-compose-only-node-servers.yml`, arrancan **sin exigir `cluster.config`**, persisten `/jettra/cluster-state` (`JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state`) en su volumen dedicado y esperan detección por el `PRIMARY` o incorporación dinámica para recibir `cluster-state.config`.
-   - **Shell y Explorer:** `JettraStoreShell/Dockerfile`, `JettraStoreExplorer/Dockerfile` y sus `docker-compose.yml` no requieren `cluster.config`; persisten `conecction.config` en `/app/config` (`JETTRA_CONNECTION_CONFIG_DIR=/app/config`), se conectan mediante `CLUSTER_IP_NODES` (`cluster.ip.nodes`) y persisten su caché de estado en `/app/cluster-state` (`JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state`).
+   - **Shell y Explorer:** `JettraStoreShell/Dockerfile`, `JettraStoreExplorer/Dockerfile` y sus `docker-compose.yml` no requieren `cluster.config`; persisten `connection.config` en `/app/config` (`JETTRA_CONNECTION_CONFIG_DIR=/app/config`), se conectan mediante `CLUSTER_IP_NODES` (`cluster.ip.nodes`) y persisten su caché de estado en `/app/cluster-state` (`JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state`).
 
 3. **Arranque por rol en `script/start-node.sh`:**
    ```bash
@@ -3220,7 +3624,7 @@ cd ../JettraStoreShell && mvn test
 
 ---
 
-### 7.6 Arranque por Endpoints en `microprofile-config.properties`, Eventos `PRIMARY`/`SECONDARY` y Simplificación de `start-node.sh` (RF-37)
+### 7.6 Arranque por Endpoints en `microprofile-config.properties`, Eventos `PRIMARY`/`SECONDARY` y Diagnóstico Interactivo (RF-37)
 
 Cada nodo de **JettraStore** declara su identidad y endpoints locales directamente en `microprofile-config.properties`:
 
@@ -3263,398 +3667,20 @@ jettra.cluster_state_config_dir=~/jettra-cluster-state/
 * Los nodos **`SECONDARY`** no requieren `cluster.config` para validar el inicio y arrancan directamente con `microprofile-config.properties`.
 
 
+---
+### 7.7 Almacenamiento dentro de contenedor
+Las imagenes almacenan dentro del contenedor la base de datos
+Ver el Id del contenedor
+docker ps
+
+CONTAINER ID   IMAGE                              COMMAND                   CREATED       STATUS                   PORTS     NAMES
+c6c316166dd1   avbravo/jettrastore:1.0-SNAPSHOT   "sh -c 'STATE_DIR=\"$…"   7 hours ago   Up 8 minutes (healthy)             jettrastore
+
+docker 
+Ingrese a la imagen
+
+ docker exec -it c6c316166dd1  sh
 
 
-
-## Ejemplo de Ejecucion dos nodos
-
-En el siguiente ejemplo conectamos dos maquinas mediante Docker. 
-La computadora PRIMARY tiene como IP: 192.168.62.243 y se llamara nodo-01.
-
-La segunda computadora con IP: 192.168.60.246 sera usada como nodo secundario este nodo sera conocido nodo-05.
-
-La siguiente figura muestra un diagrama de los dos nodos.
-![](images/07-mapa.png)
-
-
-Pasos:
-
-1. Copie el archivo docker-compose.yml en la maquin PRIMARY
-con el siguiente contenido
-
-```yaml
-services:
-  jettrastore:
-    image: ${JETTRA_DOCKER_IMAGE:-avbravo/jettrastore:1.0-SNAPSHOT}
-    pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
-    container_name: ${JETTRA_CONTAINER_NAME:-jettrastore}
-    network_mode: host
-    restart: unless-stopped
-    stop_grace_period: 30s
-    expose:
-      - "${JETTRA_CONTAINER_GRPC_PORT:-50001}"
-      - "${JETTRA_CONTAINER_REST_PORT:-60001}"
-    environment:
-      - CLUSTER_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}
-      - CLUSTER_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}
-      # AUTO detecta automáticamente la IP LAN del host mediante hostname -I / ip route
-      - CLUSTER_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
-      - CLUSTER_NODE_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
-      - CLUSTER_NODE_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
-      - JETTRA_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}
-      - JETTRA_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}
-      - JETTRA_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
-      - JETTRA_STORAGE_PATH=/jettra/data
-      - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
-      - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
-      - JETTRA_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
-      - JETTRA_CLUSTER_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
-      - JETTRA_CLUSTER_PEERS=${JETTRA_CLUSTER_PEERS:-}
-      # Opcional y efectivo únicamente cuando CLUSTER_NODE_ROLE=PRIMARY (los SECONDARY ignoran cluster.conf)
-      - JETTRA_CLUSTER_CONFIG_PATH=${JETTRA_CLUSTER_CONFIG_PATH:-}
-      - JETTRA_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
-      - JETTRA_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
-      - JETTRA_ADMIN_USERNAME=${JETTRA_ADMIN_USERNAME:-admin}
-      - JETTRA_ADMIN_PASSWORD=${JETTRA_ADMIN_PASSWORD:-admin-jettra}
-      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}
-      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
-    entrypoint:
-      - sh
-      - -c
-      - |
-        STATE_DIR="$${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}"
-        mkdir -p "$$STATE_DIR" "$${JETTRA_STORAGE_PATH:-/jettra/data}"
-        NODE_ID_VAL="$${CLUSTER_NODE_ID:-$${JETTRA_NODE_ID:-node-01}}"
-        ROLE_UPPER=$$(printf '%s' "$${CLUSTER_NODE_ROLE:-$${JETTRA_NODE_ROLE:-PRIMARY}}" | tr '[:lower:]' '[:upper:]')
-        NODE_IP_VAL="$${CLUSTER_NODE_IP:-$${JETTRA_NODE_IP:-AUTO}}"
-        if [ "$$NODE_IP_VAL" = "AUTO" ] || [ "$$NODE_IP_VAL" = "auto" ] || [ -z "$$NODE_IP_VAL" ]; then
-          NODE_IP_VAL=$$(hostname -I 2>/dev/null | awk '{print $$1}')
-          if [ -z "$$NODE_IP_VAL" ]; then
-            NODE_IP_VAL=$$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($$i=="src") {print $$(i+1); exit}}')
-          fi
-          if [ -z "$$NODE_IP_VAL" ]; then NODE_IP_VAL=127.0.0.1; fi
-        fi
-        export CLUSTER_NODE_IP="$$NODE_IP_VAL"
-        export JETTRA_NODE_IP="$$NODE_IP_VAL"
-        GRPC_PORT_VAL="$${CLUSTER_NODE_GRPC_PORT:-$${JETTRA_GRPC_PORT:-50001}}"
-        REST_PORT_VAL="$${CLUSTER_NODE_REST_PORT:-$${JETTRA_REST_PORT:-60001}}"
-        echo "[JettraStore] Nodo $$NODE_ID_VAL ($$ROLE_UPPER) anunciando IP local detectada: $$NODE_IP_VAL (gRPC: $$GRPC_PORT_VAL, REST: $$REST_PORT_VAL)"
-        CLUSTER_ARG=""
-        if [ "$$ROLE_UPPER" = "PRIMARY" ]; then
-          if [ -n "$${JETTRA_CLUSTER_CONFIG_PATH:-}" ]; then
-            CLUSTER_ARG="-Dcluster.config.path=$${JETTRA_CLUSTER_CONFIG_PATH}"
-          elif [ -f "/jettra/config/cluster.conf" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
-            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.conf"
-          elif [ -f "/jettra/config/cluster.config" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
-            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.config"
-          fi
-        fi
-        exec java $$JAVA_OPTS \
-          -Dcluster.node.id=$$NODE_ID_VAL \
-          -Dcluster.node.role=$$ROLE_UPPER \
-          -Dcluster.node.ip=$$NODE_IP_VAL \
-          -Dcluster.node.grpc.port=$$GRPC_PORT_VAL \
-          -Dcluster.node.rest.port=$$REST_PORT_VAL \
-          -Djettra.storage.path=$${JETTRA_STORAGE_PATH:-/jettra/data} \
-          -Djettra.cluster_state_config_dir=$$STATE_DIR \
-          -Djettra.storage.mode=$${JETTRA_STORAGE_MODE:-OFF_HEAP} \
-          -Dcluster.multinode.active=$${JETTRA_MULTINODE_ACTIVE:-on} \
-          -Djettra.samples.autoload=$${JETTRA_SAMPLES_AUTOLOAD:-false} \
-          -Dmicroprofile.config.file=/app/config/microprofile-config.properties \
-          $$CLUSTER_ARG \
-          -jar /app/JettraStore.jar
-    mem_limit: 640m
-    mem_reservation: 128m
-    cpus: 1.0
-    volumes:
-      # Persistencia permanente en disco (sobrevive a `docker compose down` y `docker rmi`):
-      - ${JETTRA_DATA_VOLUME:-jettrastore_hub_data}:/jettra/data
-      - ${JETTRA_CHECKPOINT_VOLUME:-jettrastore_hub_checkpoint}:/jettra/checkpoint
-      - ${JETTRA_STATE_VOLUME:-jettrastore_hub_state}:/jettra/cluster-state
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${CLUSTER_NODE_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}/api/v1/health || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 8s
-
-volumes:
-  jettrastore_hub_data:
-    name: ${JETTRA_DATA_VOLUME_NAME:-jettrastore_hub_data}
-    driver: local
-  jettrastore_hub_checkpoint:
-    name: ${JETTRA_CHECKPOINT_VOLUME_NAME:-jettrastore_hub_checkpoint}
-    driver: local
-  jettrastore_hub_state:
-    name: ${JETTRA_STATE_VOLUME_NAME:-jettrastore_hub_state}
-    driver: local
-
-```
-
-Ejecute 
-```bash
-docker compose up -d
-
-```
-
-2. Paso 
-En la maquina SECONDARY copie y modifique el archivo docker compose indicando que sera el segundo nodo y 
-que es un nodo SECONDARY
-```
-# ==============================================================================
-# JettraStore - Docker Compose Single-Node desde Docker Hub (Auto-detección de IP LAN)
-# Archivo: docker-compose.yml (ubicado al mismo nivel que Dockerfile)
-#
-# Utiliza network_mode: host y resuelve automáticamente la IP real de la máquina
-# mediante $(hostname -I | awk '{print $1}') (con fallback ip -4 route en Alpaquita/BusyBox)
-# cuando CLUSTER_NODE_IP=AUTO (valor por defecto).
-# Persiste cluster-state.config en jettra.cluster_state_config_dir (/jettra/cluster-state).
-# Solo el nodo SECONDARY puede recibir opcionalmente cluster.config vía JETTRA_CLUSTER_CONFIG_PATH.
-#
-# ------------------------------------------------------------------------------
-# EJEMPLO 1: Nodo SECONDARY en Máquina 1 (ej. IP 192.168.60.243 — detecta IP automática)
-# ------------------------------------------------------------------------------
-#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
-#   JETTRA_MULTINODE_ACTIVE=on \
-#   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-#   docker compose up -d
-#
-#   (O con archivo .env en Máquina 1):
-#     JETTRA_CONTAINER_NAME=jettra-node-02
-#     CLUSTER_NODE_ID=node-02
-#     CLUSTER_NODE_ROLE=SECONDARY
-#     CLUSTER_NODE_IP=AUTO
-#     JETTRA_MULTINODE_ACTIVE=on
-#     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
-#   -> docker compose --env-file .env up -d
-#
-# ------------------------------------------------------------------------------
-# EJEMPLO 2: Nodo SECONDARY en Máquina 2 (ej. IP 192.168.60.246 — sin cluster.config)
-# ------------------------------------------------------------------------------
-#   JETTRA_CONTAINER_NAME=jettra-node-02 \
-#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
-#   JETTRA_MULTINODE_ACTIVE=on \
-#   docker compose up -d
-#
-#   (O con archivo .env en Máquina 2):
-#     JETTRA_CONTAINER_NAME=jettra-node-02
-#     CLUSTER_NODE_ID=node-02
-#     CLUSTER_NODE_ROLE=SECONDARY
-#     CLUSTER_NODE_IP=AUTO
-#     JETTRA_MULTINODE_ACTIVE=on
-#   -> docker compose --env-file .env up -d
-#
-# ------------------------------------------------------------------------------
-# EJEMPLO 3: Nodo SECONDARY en Máquina 1 pasando la dirección IP directamente
-# ------------------------------------------------------------------------------
-#   JETTRA_CONTAINER_NAME=jettra-node-02 \
-#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
-#   CLUSTER_NODE_IP=192.168.60.243 \
-#   JETTRA_MULTINODE_ACTIVE=on \
-#   JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY \
-#   docker compose up -d
-#
-#   (O con archivo .env indicando la IP fija):
-#     JETTRA_CONTAINER_NAME=jettra-node-02
-#     CLUSTER_NODE_ID=node-02
-#     CLUSTER_NODE_ROLE=SECONDARY
-#     CLUSTER_NODE_IP=192.168.60.243
-#     JETTRA_MULTINODE_ACTIVE=on
-#     JETTRA_CLUSTER_PEERS=node-02:192.168.60.246:50001:SECONDARY
-#   -> docker compose --env-file .env up -d
-#
-# ------------------------------------------------------------------------------
-# EJEMPLO 4: Nodo SECONDARY en Máquina 2 pasando la dirección IP directamente
-# ------------------------------------------------------------------------------
-#   JETTRA_CONTAINER_NAME=jettra-node-02 \
-#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
-#   CLUSTER_NODE_IP=192.168.60.246 \
-#   JETTRA_MULTINODE_ACTIVE=on \
-#   docker compose up -d
-#
-#   (O con archivo .env indicando la IP fija):
-#     JETTRA_CONTAINER_NAME=jettra-node-02
-#     CLUSTER_NODE_ID=node-02
-#     CLUSTER_NODE_ROLE=SECONDARY
-#     CLUSTER_NODE_IP=192.168.60.246
-#     JETTRA_MULTINODE_ACTIVE=on
-#   -> docker compose --env-file .env up -d
-# ==============================================================================
-services:
-  jettrastore:
-    image: ${JETTRA_DOCKER_IMAGE:-avbravo/jettrastore:1.0-SNAPSHOT}
-    pull_policy: ${JETTRA_PULL_POLICY:-if_not_present}
-    container_name: ${JETTRA_CONTAINER_NAME:-jettrastore}
-    network_mode: host
-    restart: unless-stopped
-    stop_grace_period: 30s
-    expose:
-      - "${JETTRA_CONTAINER_GRPC_PORT:-50001}"
-      - "${JETTRA_CONTAINER_REST_PORT:-60001}"
-    environment:
-      - CLUSTER_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-05}}
-      - CLUSTER_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-SECONDARY}}
-      # AUTO detecta automáticamente la IP LAN del host mediante hostname -I / ip route
-      - CLUSTER_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
-      - CLUSTER_NODE_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
-      - CLUSTER_NODE_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
-      - JETTRA_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-02}}
-      - JETTRA_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-SECONDARY}}
-      - JETTRA_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
-      - JETTRA_STORAGE_PATH=/jettra/data
-      - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
-      - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
-      - JETTRA_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
-      - JETTRA_CLUSTER_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
-      - JETTRA_CLUSTER_PEERS=${JETTRA_CLUSTER_PEERS:-}
-      # Opcional y efectivo únicamente cuando CLUSTER_NODE_ROLE=SECONDARY (los SECONDARY ignoran cluster.conf)
-      - JETTRA_CLUSTER_CONFIG_PATH=${JETTRA_CLUSTER_CONFIG_PATH:-}
-      - JETTRA_GRPC_PORT=${CLUSTER_NODE_GRPC_PORT:-${JETTRA_HOST_GRPC_PORT:-${JETTRA_CONTAINER_GRPC_PORT:-50001}}}
-      - JETTRA_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
-      - JETTRA_ADMIN_USERNAME=${JETTRA_ADMIN_USERNAME:-admin}
-      - JETTRA_ADMIN_PASSWORD=${JETTRA_ADMIN_PASSWORD:-admin-jettra}
-      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}
-      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
-    entrypoint:
-      - sh
-      - -c
-      - |
-        STATE_DIR="$${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}"
-        mkdir -p "$$STATE_DIR" "$${JETTRA_STORAGE_PATH:-/jettra/data}"
-        NODE_ID_VAL="$${CLUSTER_NODE_ID:-$${JETTRA_NODE_ID:-node-02}}"
-        ROLE_UPPER=$$(printf '%s' "$${CLUSTER_NODE_ROLE:-$${JETTRA_NODE_ROLE:-SECONDARY}}" | tr '[:lower:]' '[:upper:]')
-        NODE_IP_VAL="$${CLUSTER_NODE_IP:-$${JETTRA_NODE_IP:-AUTO}}"
-        if [ "$$NODE_IP_VAL" = "AUTO" ] || [ "$$NODE_IP_VAL" = "auto" ] || [ -z "$$NODE_IP_VAL" ]; then
-          NODE_IP_VAL=$$(hostname -I 2>/dev/null | awk '{print $$1}')
-          if [ -z "$$NODE_IP_VAL" ]; then
-            NODE_IP_VAL=$$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($$i=="src") {print $$(i+1); exit}}')
-          fi
-          if [ -z "$$NODE_IP_VAL" ]; then NODE_IP_VAL=127.0.0.1; fi
-        fi
-        export CLUSTER_NODE_IP="$$NODE_IP_VAL"
-        export JETTRA_NODE_IP="$$NODE_IP_VAL"
-        GRPC_PORT_VAL="$${CLUSTER_NODE_GRPC_PORT:-$${JETTRA_GRPC_PORT:-50001}}"
-        REST_PORT_VAL="$${CLUSTER_NODE_REST_PORT:-$${JETTRA_REST_PORT:-60001}}"
-        echo "[JettraStore] Nodo $$NODE_ID_VAL ($$ROLE_UPPER) anunciando IP local detectada: $$NODE_IP_VAL (gRPC: $$GRPC_PORT_VAL, REST: $$REST_PORT_VAL)"
-        CLUSTER_ARG=""
-        if [ "$$ROLE_UPPER" = "SECONDARY" ]; then
-          if [ -n "$${JETTRA_CLUSTER_CONFIG_PATH:-}" ]; then
-            CLUSTER_ARG="-Dcluster.config.path=$${JETTRA_CLUSTER_CONFIG_PATH}"
-          elif [ -f "/jettra/config/cluster.conf" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
-            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.conf"
-          elif [ -f "/jettra/config/cluster.config" ] && [ ! -f "$$STATE_DIR/cluster-state.config" ]; then
-            CLUSTER_ARG="-Dcluster.config.path=/jettra/config/cluster.config"
-          fi
-        fi
-        exec java $$JAVA_OPTS \
-          -Dcluster.node.id=$$NODE_ID_VAL \
-          -Dcluster.node.role=$$ROLE_UPPER \
-          -Dcluster.node.ip=$$NODE_IP_VAL \
-          -Dcluster.node.grpc.port=$$GRPC_PORT_VAL \
-          -Dcluster.node.rest.port=$$REST_PORT_VAL \
-          -Djettra.storage.path=$${JETTRA_STORAGE_PATH:-/jettra/data} \
-          -Djettra.cluster_state_config_dir=$$STATE_DIR \
-          -Djettra.storage.mode=$${JETTRA_STORAGE_MODE:-OFF_HEAP} \
-          -Dcluster.multinode.active=$${JETTRA_MULTINODE_ACTIVE:-on} \
-          -Djettra.samples.autoload=$${JETTRA_SAMPLES_AUTOLOAD:-false} \
-          -Dmicroprofile.config.file=/app/config/microprofile-config.properties \
-          $$CLUSTER_ARG \
-          -jar /app/JettraStore.jar
-    mem_limit: 640m
-    mem_reservation: 128m
-    cpus: 1.0
-    volumes:
-      # Persistencia permanente en disco (sobrevive a `docker compose down` y `docker rmi`):
-      - ${JETTRA_DATA_VOLUME:-jettrastore_hub_data}:/jettra/data
-      - ${JETTRA_CHECKPOINT_VOLUME:-jettrastore_hub_checkpoint}:/jettra/checkpoint
-      - ${JETTRA_STATE_VOLUME:-jettrastore_hub_state}:/jettra/cluster-state
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${CLUSTER_NODE_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}/api/v1/health || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-      start_period: 8s
-
-volumes:
-  jettrastore_hub_data:
-    name: ${JETTRA_DATA_VOLUME_NAME:-jettrastore_hub_data}
-    driver: local
-  jettrastore_hub_checkpoint:
-    name: ${JETTRA_CHECKPOINT_VOLUME_NAME:-jettrastore_hub_checkpoint}
-    driver: local
-  jettrastore_hub_state:
-    name: ${JETTRA_STATE_VOLUME_NAME:-jettrastore_hub_state}
-    driver: local
-
-```
-
-Ejecute 
-```bash
-docker compose up -d
-
-```
-
-
-Paso 3.
-Ejecute JettraExplorer desde docker compose o ejecute mediante el jar
-
-Mediante docker compose de JettraExplorer
-
-```bash
-docker compose up -d
-
-```
-
-Ingrese a http://localhost:8085/
-con sus credenciales y luego 
-
-luego seleccion cluter
-
-![](images/08-cluster.png)
-
-y en el nodo PRIMARY indique el IP publico del servidor
-
-```
-# ==============================================================================
-# NODO 1: node-01 (PRIMARY)
-# ==============================================================================
-cluster.node.1.id = node-01
-cluster.node.1.role = PRIMARY
-cluster.node.1.ip = 192.168.60.243
-cluster.node.1.grpc.port = 50001
-cluster.node.1.rest.port = 60001
-cluster.node.1.status = RUNNING
-```
-
-Luego seleccione ➕ Registrar Nuevo Nodo en el Clúster
-y añade el nodo
-![](images/09-nodos.png)
-
-se muestra los nodos funcionando
-
-![](images/10-nodes.png)
-
-
-Añadir un tercer nodo
-
-Ejecuto /script/create-nodes.sh
-
-y luego ingreso a la carpeta jettra-node-03
-verificar en el directorio /config
-el archivo microprofile-config.properties
-
-Revise el ip y grpc.port y rest.port
-```
-# Identificador y Rol del Nodo Local en el ClÃºster (enlaza con cluster.config)
-cluster.node.id=node-03
-cluster.node.role=SECONDARY
-cluster.node.ip = 127.0.0.1
-cluster.node.grpc.port = 50003
-cluster.node.rest.port = 60003
-```
-Ejecute el archivo ./start-node.sh
-
-Luego procedalo a agregarlo al cluster como hizo anteriormente.
-
+Ingrese al directorio donde se almacenan la base de datos
+cd /jettra/data

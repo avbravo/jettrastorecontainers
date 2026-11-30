@@ -1,5 +1,5 @@
 #!/bin/bash
-# Crea tres nodos para prueba de la aplicacion
+# Crea N nodos para prueba de la aplicacion
 
 echo ":::::::::::::::::::::::::::::::::::::::::::::::::::::::"
 echo " "
@@ -97,14 +97,25 @@ setup_node() {
 }
 
 # -----------------------------------------------------------------------------
-# EJECUCIÓN PRINCIPAL: Invocación de la función para cada nodo
+# EJECUCIÓN PRINCIPAL: Solicita cantidad de nodos y genera PRIMARY + SECONDARY
 # -----------------------------------------------------------------------------
+read -r -p "Ingrese la cantidad de nodos a crear (por defecto 3): " num_nodes
+num_nodes="${num_nodes:-3}"
 
-setup_node "node-01" "PRIMARY"
-setup_node "node-02" "SECONDARY"
-setup_node "node-03" "SECONDARY"
-setup_node "node-04" "SECONDARY"
-#setup_node "node-05" "SECONDARY"
+if ! [[ "$num_nodes" =~ ^[0-9]+$ ]] || [ "$num_nodes" -lt 1 ]; then
+    echo "Error: Debe ingresar un numero entero mayor o igual a 1."
+    exit 1
+fi
+
+for (( i=1; i<=num_nodes; i++ )); do
+    printf -v node_id "node-%02d" "$i"
+    if [ "$i" -eq 1 ]; then
+        role="PRIMARY"
+    else
+        role="SECONDARY"
+    fi
+    setup_node "$node_id" "$role"
+done
 
 echo ""
 echo "_____________________________________________________________________________"
