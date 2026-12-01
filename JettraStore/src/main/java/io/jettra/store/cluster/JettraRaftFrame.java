@@ -46,6 +46,7 @@ public record JettraRaftFrame(
     public static final byte TYPE_JOIN_CLUSTER_RESP   = 0x19;
     public static final byte TYPE_GET_CLUSTER_CONFIG_REQ  = 0x1A;
     public static final byte TYPE_GET_CLUSTER_CONFIG_RESP = 0x1B;
+    public static final byte TYPE_DROP_ENGINE             = 0x1C;
 
     public static JettraRaftFrame heartbeat(long term, String senderNodeId) {
         return new JettraRaftFrame(TYPE_HEARTBEAT, term, 0, senderNodeId, "", "", "", new byte[0], System.currentTimeMillis());
@@ -65,6 +66,10 @@ public record JettraRaftFrame(
 
     public static JettraRaftFrame createEngine(long term, long logIndex, String senderNodeId, String databaseName, String engineName, String engineType, byte[] payload) {
         return new JettraRaftFrame(TYPE_CREATE_ENGINE, term, logIndex, senderNodeId, databaseName, engineName, engineType, payload != null ? payload : new byte[0], System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame dropEngine(long term, long logIndex, String senderNodeId, String databaseName, String engineName, String engineType) {
+        return new JettraRaftFrame(TYPE_DROP_ENGINE, term, logIndex, senderNodeId, databaseName, engineName, engineType != null ? engineType : "DOCUMENT", new byte[0], System.currentTimeMillis());
     }
 
     public static JettraRaftFrame distributeDatabase(long term, long logIndex, String senderNodeId, String databaseName, byte[] payload) {

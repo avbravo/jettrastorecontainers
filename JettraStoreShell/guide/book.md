@@ -3248,3 +3248,15 @@ volumes:
 SHOW NODES
 SHOW CLUSTER STATE
 ```
+
+---
+
+## Consistencia de `Bucket`s, Registros y `stats` contra el Clúster (RF-56)
+
+Cuando **JettraStoreShell** se conecta a un servidor o clúster remoto (`CONNECT` / `LOGIN` / `USE <db>`), la lectura y escritura de metadatos, `Bucket`s y registros mantiene consistencia directa con el nodo `PRIMARY`:
+
+1. **Preservación del endpoint alcanzable:** Si el nodo `PRIMARY` anuncia una dirección interna de contenedor no alcanzable desde el cliente shell, **JettraStoreShell** conserva automáticamente el host/puerto TCP alcanzable al que el usuario se conectó sin romper las operaciones posteriores (`STATS`, `SHOW BUCKETS`, `SHOW RECORDS`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`).
+2. **Sincronización previa de instantánea:** Antes de ejecutar `STATS`, `SHOW BUCKETS`, `SHOW RECORDS`, `FIND ALL`, `GET`, `COUNT`, `SELECT`, `CREATE BUCKET`, `DROP BUCKET`, `INSERT`, `UPDATE` o `DELETE`, el shell refresca la instantánea remota desde el `PRIMARY` (`refreshDatabaseFromCluster`) y resuelve los nombres de `Bucket` sin distinguir mayúsculas/minúsculas y sin crear `Bucket`s fantasma en operaciones de solo lectura.
+3. **Unificación de motores en `Bucket`s:** Tanto `SHOW BUCKETS`, `SHOW RECORDS`, `COUNT` como `STATS` muestran los `Bucket`s declarados en `bucketSchemas` junto con los registros reales de todos los motores (`DOCUMENT`, `KEY_VALUE`, `VECTOR`, `GRAPH`, `TIMESERIES`, `GEOSPATIAL`, `COLUMNAR`, `JAVA_RECORD`).
+4. **Replicación completa de mutaciones desde la CLI:** Las operaciones `CREATE BUCKET ... TYPE|ENGINE ...`, `DROP BUCKET` (`TYPE_DROP_ENGINE`), `INSERT INTO`, `UPDATE`, `DELETE` y sentencias `SQL` mutantes se persisten en disco y se replican al servidor activo (tanto en clúster `PRIMARY -> SECONDARY` como en servidor remoto independiente).
+

@@ -414,4 +414,94 @@ public class ClusterStateExplorerTest {
             plugin.restoreServerNodes(originalNodes);
         }
     }
+
+    @Test
+    @DisplayName("RF-57: Instalar example_factura_db desde Explorer persiste todos los buckets, 85 registros e índices en PRIMARY")
+    public void testInstallExampleFacturaDbPersistsAllBucketsRecordsAndIndexesToServer() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_rf57_example_");
+        Path state1 = tmp.resolve("state1");
+        Path staticSeed = tmp.resolve("cluster.config");
+        Path isolatedStorage = tmp.resolve("client-storage");
+        Files.createDirectories(isolatedStorage);
+        String prevStateProp = System.getProperty("jettra.cluster_state_config_dir");
+        String prevClusterProp = System.getProperty("cluster.config.path");
+        String prevStorageProp = System.getProperty("jettra.storage.path");
+
+        int g1 = freePort(), r1 = freePort();
+        String seed = "cluster.name=rf57-cluster\n"
+                + "cluster.node.1.id=node-01\ncluster.node.1.role=PRIMARY\ncluster.node.1.ip=127.0.0.1\n"
+                + "cluster.node.1.grpc.port=" + g1 + "\ncluster.node.1.rest.port=" + r1 + "\n";
+        Files.writeString(staticSeed, seed, StandardCharsets.UTF_8);
+
+        JettraStoreServer n1 = null;
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        var originalNodes = new java.util.ArrayList<>(plugin.getServerNodes());
+        boolean hadExampleBefore = false;
+        try {
+            Properties seedProps = new Properties();
+            try (var in = Files.newInputStream(staticSeed)) { seedProps.load(in); }
+            System.setProperty("jettra.cluster_state_config_dir", state1.toAbsolutePath().toString());
+            System.setProperty("cluster.config.path", staticSeed.toAbsolutePath().toString());
+
+            n1 = new JettraStoreServer(new JettraStoreConfig(
+                    nodeProps("node-01", "PRIMARY", g1, r1, tmp.resolve("d1"), state1), seedProps, new Properties()));
+            n1.setClusterStateFilePath(state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n1.setClusterConfigFilePath(staticSeed);
+            n1.start();
+
+            var primaryNode = new io.jettra.store.explorer.model.ServerNodeInfo(
+                    "node-01", "node-01", "PRIMARY", "127.0.0.1", g1,
+                    10.0f, 256, 2048, 512, 1000, 0, 10000, 0.5f, 4, true);
+            primaryNode.setRestPort(r1);
+            plugin.restoreServerNodes(java.util.List.of(primaryNode));
+
+            hadExampleBefore = plugin.getBucket("example_factura_db", "Facturas") != null;
+            JettraAssert.assertTrue(plugin.installExampleDatabase("example_factura_db"),
+                    "installExampleDatabase debe instalar example_factura_db correctamente");
+
+            // Verificar directamente en el servidor PRIMARY
+            var serverDb = n1.getOrCreateDatabaseInternal("example_factura_db", false);
+            JettraAssert.assertNotNull(serverDb);
+            JettraAssert.assertEquals(5, serverDb.getAllBucketNames().size(), "Debe haber 5 buckets reales en el servidor");
+            JettraAssert.assertEquals(25L, serverDb.getDocumentEngineIfPresent("Facturas").count());
+            JettraAssert.assertEquals(15L, serverDb.getDocumentEngineIfPresent("Clientes").count());
+            JettraAssert.assertEquals(15, serverDb.getKeyValueEngine("BalanceCache").size());
+            JettraAssert.assertEquals(15L, serverDb.getDocumentEngineIfPresent("CustomerRecords").count());
+            JettraAssert.assertEquals(15L, serverDb.getDocumentEngineIfPresent("DomainEntities").count());
+            JettraAssert.assertTrue(serverDb.getIndexManager().listIndexes(null).size() >= 6,
+                    "Debe incluir los índices secundarios definidos en example_factura_db");
+
+            // Verificar lectura remota desde cliente aislado (simulando JettraStoreShell)
+            System.setProperty("jettra.storage.path", isolatedStorage.toAbsolutePath().toString());
+            try (io.jettra.driver.JettraClient remoteClient =
+                         io.jettra.driver.JettraClient.connect("127.0.0.1", g1, "admin", "admin-jettra")) {
+                var synced = remoteClient.refreshDatabaseFromCluster("example_factura_db", "127.0.0.1", g1);
+                JettraAssert.assertNotNull(synced);
+                JettraAssert.assertEquals(25L, synced.getDocumentEngineIfPresent("Facturas").count());
+                JettraAssert.assertEquals(15L, synced.getDocumentEngineIfPresent("Clientes").count());
+                JettraAssert.assertEquals(15, synced.getKeyValueEngine("BalanceCache").size());
+                JettraAssert.assertEquals(15L, synced.getDocumentEngineIfPresent("CustomerRecords").count());
+                JettraAssert.assertEquals(15L, synced.getDocumentEngineIfPresent("DomainEntities").count());
+                JettraAssert.assertTrue(synced.getEffectiveMemTableUsedBytes() > 0L,
+                        "MemTable efectiva reportada no debe ser 0 bytes");
+            }
+        } finally {
+            if (!hadExampleBefore) {
+                try { plugin.uninstallExampleDatabase("example_factura_db"); } catch (Exception ignored) {}
+            } else if (n1 != null) {
+                try { n1.dropDatabase("example_factura_db"); } catch (Exception ignored) {}
+            }
+            plugin.restoreServerNodes(originalNodes);
+            if (n1 != null) try { n1.stop(); } catch (Exception ignored) {}
+            if (prevStateProp == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateProp);
+            if (prevClusterProp == null) System.clearProperty("cluster.config.path");
+            else System.setProperty("cluster.config.path", prevClusterProp);
+            if (prevStorageProp == null) System.clearProperty("jettra.storage.path");
+            else System.setProperty("jettra.storage.path", prevStorageProp);
+            JettraExplorerTestCleanup.deleteRecursively(tmp);
+        }
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 2000));
+    }
 }

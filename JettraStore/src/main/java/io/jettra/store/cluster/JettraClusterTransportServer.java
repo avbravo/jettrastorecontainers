@@ -318,8 +318,10 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             }
                             if (!bucketRegistered) {
                                 db.ensureEngineInternal(engineType, engineName, frame.payload());
-                                db.applyReplicatedBucket(engineType, engineName,
-                                        io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
+                                if (db.getBucketMetadata(engineType, engineName) == null) {
+                                    db.applyReplicatedBucket(engineType, engineName,
+                                            io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
+                                }
                             }
                             db.saveToDisk();
                         }
@@ -353,6 +355,32 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                 }
             }
 
+            case JettraRaftFrame.TYPE_DROP_ENGINE -> {
+                String dbName = frame.databaseName();
+                String engineName = frame.bucketName();
+                String engineType = frame.key();
+                try {
+                    if (server != null) {
+                        JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
+                        if (db != null) {
+                            db.dropBucket(engineType, engineName);
+                            db.saveToDisk();
+                        }
+                        if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                                || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
+                                && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                            server.replicateDropEngine(dbName, engineName, engineType);
+                        }
+                    }
+                    return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
+                        server != null ? server.getConfig().getNodeId() : "local",
+                        "Bucket '" + engineName + "' [" + engineType + "] eliminado de base '" + dbName + "'");
+                } catch (Exception ex) {
+                    return JettraRaftFrame.nack(frame.term(), frame.logIndex(),
+                        server != null ? server.getConfig().getNodeId() : "local", ex.getMessage());
+                }
+            }
+
             case JettraRaftFrame.TYPE_PUT_RECORD -> {
                 String dbName = frame.databaseName();
                 String colName = frame.bucketName();
@@ -363,6 +391,11 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         if (db != null) {
                             db.getKeyValueEngine(colName != null && !colName.isEmpty() ? colName : "default").applyReplicatedPut(key, frame.payload());
                             db.flushPersistentStorage();
+                        }
+                        if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                                || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
+                                && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                            server.replicatePutRecord(dbName, colName, key, frame.payload());
                         }
                     }
                     JettraClusterEventBus.getInstance().publish(
@@ -398,6 +431,11 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             db.getKeyValueEngine(colName != null && !colName.isEmpty() ? colName : "default").applyReplicatedRemove(key);
                             db.saveToDisk();
                         }
+                        if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                                || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
+                                && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                            server.replicateDeleteRecord(dbName, colName, key);
+                        }
                     }
                     return JettraRaftFrame.ack(frame.term(), frame.logIndex(), 
                         server != null ? server.getConfig().getNodeId() : "local", "Record deleted");
@@ -416,7 +454,7 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
                         if (db != null) {
                             String jsonStr = frame.getPayloadAsString();
-                            Map<String, Object> doc = new io.jettra.json.JettraJson().fromJson(jsonStr, Map.class);
+                            Map<String, Object> doc = parseDocumentPayloadToMap(jsonStr, id);
                             db.getDocumentEngine(colName).applyReplicatedInsert(id, doc);
                             db.getIndexManager().onDocumentInsert(colName, id, doc);
                             db.flushPersistentStorage();
@@ -812,5 +850,37 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
     public boolean isRunning() {
         return running.get();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> parseDocumentPayloadToMap(String jsonStr, String id) {
+        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        if (jsonStr != null && !jsonStr.isBlank()) {
+            try {
+                io.jettra.json.JettraJson parser = new io.jettra.json.JettraJson();
+                Object parsed = parser.parse(jsonStr.trim());
+                if (parsed instanceof io.jettra.json.JsonObject jo && jo.getMap() != null) {
+                    jo.getMap().forEach((k, v) -> out.put(String.valueOf(k), v));
+                } else if (parsed instanceof Map<?, ?> m) {
+                    m.forEach((k, v) -> out.put(String.valueOf(k), v));
+                } else {
+                    Map<String, Object> legacy = parser.fromJson(jsonStr, Map.class);
+                    if (legacy != null) {
+                        out.putAll(legacy);
+                    }
+                }
+            } catch (Exception ignored) {
+                try {
+                    Map<String, Object> legacy = new io.jettra.json.JettraJson().fromJson(jsonStr, Map.class);
+                    if (legacy != null) {
+                        out.putAll(legacy);
+                    }
+                } catch (Exception ignored2) {}
+            }
+        }
+        if (id != null && !id.isBlank()) {
+            out.putIfAbsent("_id", id.trim());
+        }
+        return out;
     }
 }

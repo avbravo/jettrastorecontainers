@@ -3684,3 +3684,14 @@ Ingrese a la imagen
 
 Ingrese al directorio donde se almacenan la base de datos
 cd /jettra/data
+
+---
+
+### 7.8 Resolución de `Bucket`s, Recuperación en Disco y Trama `TYPE_DROP_ENGINE` (RF-56)
+
+* **Resolución segura sin creación de `Bucket`s fantasma:** `JettraDatabase.resolveDocumentBucketName(...)` y `getDocumentEngineIfPresent(...)` resuelven el `Bucket` existente sin distinguir mayúsculas/minúsculas tanto en el catálogo `bucketSchemas` como en `documentEngines`. `JettraSQLProcessor` (`SELECT`, `AGGREGATE`, `UPDATE`, `DELETE`) y `streamBucket(...)` utilizan esta ruta de solo lectura para reflejar con exactitud los registros existentes.
+* **Recuperación de `<dbDir>/buckets/*.json`:** Si una base de datos persistida en disco carece de `<db>_meta.json` (o si sus registros residen en los respaldos individuales por `Bucket` en `buckets/*.json` y `buckets/*_kv.json`), `JettraDatabase.loadBucketRecordsFromDiskIfNeeded()` restaura los documentos y pares clave-valor automáticamente al cargar la base.
+* **Protección de esquemas `DEFINED` y eliminación replicada (`TYPE_DROP_ENGINE`):**
+  * `JettraClusterTransportServer` valida que una trama `TYPE_CREATE_ENGINE` sin payload no sobrescriba una definición `BucketMetadata` (`DEFINED`) previamente registrada.
+  * La trama `JettraRaftFrame.TYPE_DROP_ENGINE` (`0x1C`) elimina el `Bucket` del catálogo y motores en el servidor `PRIMARY` y propaga la operación a los nodos `SECONDARY`.
+

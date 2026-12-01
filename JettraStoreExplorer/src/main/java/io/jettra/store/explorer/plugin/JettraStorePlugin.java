@@ -2436,15 +2436,41 @@ public class JettraStorePlugin {
     private void sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame frame) {
         if (frame == null)
             return;
+        String targetHost = null;
+        int targetPort = 0;
         ServerNodeInfo primary = getPrimaryNode();
-        if (primary == null || !primary.isActive() || primary.getHost() == null || primary.getHost().isBlank()
-                || primary.getPort() <= 0) {
+        if (primary != null && primary.getHost() != null && !primary.getHost().isBlank() && primary.getPort() > 0) {
+            targetHost = primary.getHost().trim();
+            targetPort = primary.getPort();
+        } else {
+            for (ServerNodeInfo n : getServerNodes()) {
+                if (n != null && isPrimaryRole(n.getRole()) && n.getHost() != null && !n.getHost().isBlank()
+                        && n.getPort() > 0) {
+                    targetHost = n.getHost().trim();
+                    targetPort = n.getPort();
+                    break;
+                }
+            }
+        }
+        if ((targetHost == null || targetPort <= 0) && getDriverClient() != null
+                && getDriverClient().getConfig() != null
+                && !getDriverClient().getConfig().getClusterEndpoints().isEmpty()) {
+            String ep = getDriverClient().getConfig().getClusterEndpoints().get(0);
+            int idx = ep.lastIndexOf(':');
+            if (idx > 0) {
+                targetHost = ep.substring(0, idx).trim();
+                try {
+                    targetPort = Integer.parseInt(ep.substring(idx + 1).trim());
+                } catch (Exception ignored) {}
+            }
+        }
+        if (targetHost == null || targetHost.isBlank() || targetPort <= 0) {
             return;
         }
         try {
-            int rpcConnectMs = Math.min(1200, Math.max(50, this.healthCheckTimeoutMs));
-            int rpcReadMs = Math.min(2000, Math.max(80, this.healthCheckTimeoutMs));
-            getDriverClient().sendClusterFrame(primary.getHost(), primary.getPort(), frame, rpcConnectMs, rpcReadMs);
+            int rpcConnectMs = Math.min(1200, Math.max(80, this.healthCheckTimeoutMs));
+            int rpcReadMs = Math.max(3000, this.healthCheckTimeoutMs * 2);
+            getDriverClient().sendClusterFrame(targetHost, targetPort, frame, rpcConnectMs, rpcReadMs);
         } catch (Exception ignored) {
         }
     }
@@ -2481,11 +2507,74 @@ public class JettraStorePlugin {
         sendFrameToPrimaryNode(
                 io.jettra.store.cluster.JettraRaftFrame.createDatabase(1L, 0L, "jettra-explorer", dbName, metaPayload));
         if (buckets != null) {
+            io.jettra.json.JettraJson jsonHelper = new io.jettra.json.JettraJson();
             for (EngineBucketInfo b : buckets) {
+                var st = io.jettra.store.core.JettraBucketSchema.StructureType.fromString(b.getStructureType());
+                List<io.jettra.store.core.JettraBucketSchema.AttributeRule> attrs =
+                        (st == io.jettra.store.core.JettraBucketSchema.StructureType.DEFINED && b.getAttributes() != null)
+                                ? b.getAttributes()
+                                : List.of();
+                var meta = new io.jettra.store.core.JettraBucketSchema.BucketMetadata(
+                        dbName, b.getEngineType(), b.getBucketName(), st, attrs, System.currentTimeMillis());
+                byte[] bucketMetaBytes = io.jettra.store.core.JettraBucketSchema
+                        .toBucketsCatalogJson(List.of(meta))
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.createEngine(
-                        1L, 0L, "jettra-explorer", dbName, b.getBucketName(), b.getEngineType(), new byte[0]));
+                        1L, 0L, "jettra-explorer", dbName, b.getBucketName(), b.getEngineType(), bucketMetaBytes));
+
+                if (b.getIndexes() != null) {
+                    for (EngineIndexInfo idx : b.getIndexes()) {
+                        if (idx == null || idx.getName() == null || idx.getName().isBlank()) continue;
+                        String rawFields = idx.getFields() != null ? idx.getFields().trim() : "";
+                        String primaryField = rawFields.contains(",") ? rawFields.split(",")[0].trim() : rawFields;
+                        if (primaryField.isBlank()) primaryField = "_id";
+                        sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.createIndex(
+                                1L, 0L, "jettra-explorer", dbName, b.getBucketName(),
+                                idx.getName().trim(), primaryField,
+                                idx.getType() != null ? idx.getType() : "BTREE", idx.isUnique()));
+                    }
+                }
+
+                String normEngine = io.jettra.store.core.JettraBucketSchema.normalizeEngineType(b.getEngineType());
+                if (b.getSampleRecords() != null) {
+                    for (EngineRecordInfo rec : b.getSampleRecords()) {
+                        if (rec == null || rec.getId() == null || rec.getId().isBlank()) continue;
+                        byte[] docBytes = serializeExampleRecordPayload(rec, jsonHelper);
+                        sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putDocument(
+                                1L, 0L, "jettra-explorer", dbName, b.getBucketName(), rec.getId().trim(), docBytes));
+                        if ("KEY_VALUE".equals(normEngine)) {
+                            sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putRecord(
+                                    1L, 0L, "jettra-explorer", dbName, b.getBucketName(), rec.getId().trim(), docBytes));
+                        }
+                    }
+                }
             }
         }
+        try {
+            ServerNodeInfo primary = getPrimaryNode();
+            if (primary != null && primary.getHost() != null && !primary.getHost().isBlank() && primary.getPort() > 0) {
+                getDriverClient().syncDatabaseFromPrimary(primary.getHost(), primary.getPort(), dbName);
+            } else {
+                getDriverClient().syncDatabaseFromPrimary(null, 0, dbName);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private byte[] serializeExampleRecordPayload(EngineRecordInfo rec, io.jettra.json.JettraJson jsonHelper) {
+        Map<String, Object> docMap = parseJsonRecordMap(rec.getDetails());
+        if (docMap == null) {
+            docMap = new LinkedHashMap<>();
+            if (rec.getDetails() != null && !rec.getDetails().isBlank()) {
+                docMap.put("details", rec.getDetails());
+            }
+        }
+        if (rec.getSummary() != null && !rec.getSummary().isBlank()) {
+            docMap.putIfAbsent("_summary", rec.getSummary());
+        }
+        docMap.put("_id", rec.getId().trim());
+        docMap.putIfAbsent("_version", Math.max(1L, rec.getVersion()));
+        return jsonHelper.toJson(docMap).getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
 
     private void populateExampleDatabases(Map<String, List<EngineBucketInfo>> targetCatalog) {
@@ -4217,6 +4306,10 @@ public class JettraStorePlugin {
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8);
             sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putDocument(1L, 0L, "jettra-explorer",
                     dbName, bucketName, effectiveId, docBytes));
+            if ("KEY_VALUE".equals(io.jettra.store.core.JettraBucketSchema.normalizeEngineType(bucket.getEngineType()))) {
+                sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putRecord(1L, 0L, "jettra-explorer",
+                        dbName, bucketName, effectiveId, docBytes));
+            }
             logPoliceIncident("MemTable Purge Dog", "Nuevo registro '" + effectiveId + "' insertado en " + bucketName,
                     "OK",
                     "Escritura en WAL y MemTable");
@@ -4311,8 +4404,13 @@ public class JettraStorePlugin {
                     if (bucket.getSampleRecords().stream().noneMatch(r -> r.getId().equalsIgnoreCase(id))) {
                         bucket.getRecordOverrides().put(target.getId().toUpperCase(Locale.ROOT), target);
                     }
-                    logPoliceIncident(
-                            "MemTable Purge Dog", "Registro '" + id + "' restaurado a versión previa v" + targetVersion
+                    String details = target.getDetails();
+                    byte[] docBytes = (details != null && !details.isBlank() ? details : "{\"id\":\"" + id + "\"}")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putDocument(
+                            1L, 0L, "jettra-explorer", dbName, bucketName, target.getId(), docBytes));
+                    logPoliceIncident("MemTable Purge Dog",
+                            "Registro '" + id + "' restaurado a versión previa v" + targetVersion
                                     + " (nueva versión v" + target.getVersion() + ")",
                             "OK", "Restauración de versión completada");
                     return true;
@@ -4334,6 +4432,10 @@ public class JettraStorePlugin {
                 bucket.setTotalObjects(Math.max(0, bucket.getTotalObjects() - 1));
                 sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.deleteDocument(1L, 0L, "jettra-explorer",
                         dbName, bucketName, id));
+                if ("KEY_VALUE".equals(io.jettra.store.core.JettraBucketSchema.normalizeEngineType(bucket.getEngineType()))) {
+                    sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.deleteRecord(1L, 0L, "jettra-explorer",
+                            dbName, bucketName, id));
+                }
             }
             logPoliceIncident("MemTable Purge Dog", "Tombstone generado para registro '" + id + "' en " + bucketName,
                     "WARN", "Marcado para compactación SSTable");

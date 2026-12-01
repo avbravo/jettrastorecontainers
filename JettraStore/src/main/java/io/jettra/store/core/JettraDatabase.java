@@ -44,6 +44,8 @@ public final class JettraDatabase implements AutoCloseable {
     private volatile JettraMemoryEngine memoryEngine;
     private volatile OffHeapSlottedMap offHeapDatabaseStore;
     private volatile OffHeapPageManager offHeapPageManager;
+    private volatile boolean offHeapPageManagerInitialized = false;
+    private static final Set<String> WARNED_OFFHEAP_FALLBACKS = ConcurrentHashMap.newKeySet();
     private volatile StorageMode storageMode;
     private volatile long remoteMemTableUsedBytes = 0L;
 
@@ -86,6 +88,7 @@ public final class JettraDatabase implements AutoCloseable {
         // 1. Cargar estado previo de disco si existe
         boolean loaded = loadFromDisk();
         loadBucketsFromDisk();
+        loadBucketRecordsFromDiskIfNeeded();
 
         // 2. No cargar bases de datos de ejemplo automáticamente al ejecutar JettraStore
         // (solo se instalan si se habilita explícitamente -Djettra.samples.autoload=true o JETTRA_SAMPLES_AUTOLOAD=true)
@@ -186,20 +189,68 @@ public final class JettraDatabase implements AutoCloseable {
     }
 
     public DocumentEngine getDocumentEngine(String name) {
-        boolean isNew = !documentEngines.containsKey(name);
-        DocumentEngine eng = documentEngines.computeIfAbsent(name, n -> new DocumentEngine(n, this));
+        String resolved = resolveExistingEngineName(documentEngines.keySet(), name);
+        String effectiveName = resolved != null ? resolved : name;
+        boolean isNew = !documentEngines.containsKey(effectiveName);
+        DocumentEngine eng = documentEngines.computeIfAbsent(effectiveName, n -> new DocumentEngine(n, this));
         if (isNew) {
-            onEngineCreated("DOCUMENT", name, null);
+            onEngineCreated("DOCUMENT", effectiveName, null);
         }
         return eng;
     }
 
+    /**
+     * Resuelve de forma insensible a mayúsculas el nombre canónico de un bucket existente
+     * (en motores de documentos o en el catálogo de esquemas) sin crear motores fantasma.
+     */
+    public String resolveDocumentBucketName(String name) {
+        if (name == null || name.isBlank()) {
+            return name;
+        }
+        String clean = name.trim();
+        String existing = resolveExistingEngineName(documentEngines.keySet(), clean);
+        if (existing != null) {
+            return existing;
+        }
+        JettraBucketSchema.BucketMetadata meta = findBucketMetadata(clean);
+        return meta != null ? meta.bucketName() : clean;
+    }
+
+    /**
+     * Obtiene un {@link DocumentEngine} existente sin instanciar ni registrar un bucket nuevo si no existe.
+     */
+    public DocumentEngine getDocumentEngineIfPresent(String name) {
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        String existing = resolveExistingEngineName(documentEngines.keySet(), name.trim());
+        return existing != null ? documentEngines.get(existing) : null;
+    }
+
+    public static String resolveExistingEngineName(Collection<String> names, String requestedName) {
+        if (names == null || requestedName == null || requestedName.isBlank()) {
+            return null;
+        }
+        String trimmed = requestedName.trim();
+        if (names.contains(trimmed)) {
+            return trimmed;
+        }
+        for (String candidate : names) {
+            if (candidate != null && candidate.equalsIgnoreCase(trimmed)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     public StreamResponse<Map<String, Object>> streamBucket(String bucketName) {
-        return getDocumentEngine(bucketName).streamAll();
+        DocumentEngine eng = getDocumentEngineIfPresent(bucketName);
+        return eng != null ? eng.streamAll() : StreamResponse.empty();
     }
 
     public StreamResponse<Map<String, Object>> streamBucket(String bucketName, int limit) {
-        return getDocumentEngine(bucketName).streamAll(limit);
+        DocumentEngine eng = getDocumentEngineIfPresent(bucketName);
+        return eng != null ? eng.streamAll(limit) : StreamResponse.empty();
     }
 
     public VectorEngine getVectorEngine(String name, int dimensions) {
@@ -956,51 +1007,7 @@ public final class JettraDatabase implements AutoCloseable {
                                 if (colName == null) break;
                                 scanner.skipWhitespaceAndSeparators();
                                 if (scanner.peek() == '[') {
-                                    scanner.read();
-                                    var docEng = getDocumentEngine(colName);
-                                    docEng.applyReplicatedClear();
-                                    Map<String, Map<String, Object>> batch = new HashMap<>(5000);
-                                    boolean hasColIndexes = !indexManager.listIndexes(colName).isEmpty();
-                                    long docCount = 0;
-
-                                    while (scanner.hasMore() && scanner.peek() != ']') {
-                                        scanner.skipWhitespaceAndSeparators();
-                                        if (scanner.peek() == ']') break;
-                                        if ((++docCount & 0x3FFF) == 0 && isHeapCriticallyLow()) {
-                                            triggerLowMemoryRingGuard();
-                                            scanner.skipToArrayEnd();
-                                            break;
-                                        }
-                                        io.jettra.collections.map.UnifiedMap<String, Object> map = scanner.readDocumentObject(json);
-                                        if (map != null) {
-                                            Object rawId = map.get("_id");
-                                            String id = (rawId != null) ? rawId.toString() : UUID.randomUUID().toString();
-                                            map.put("_id", id);
-                                            batch.put(id, map);
-                                            if (batch.size() >= 5000) {
-                                                docEng.applyReplicatedBatch(batch);
-                                                if (hasColIndexes) {
-                                                    for (var entry : batch.entrySet()) {
-                                                        indexManager.onDocumentInsert(colName, entry.getKey(), entry.getValue());
-                                                    }
-                                                }
-                                                batch.clear();
-                                            }
-                                        } else {
-                                            scanner.skipValue();
-                                        }
-                                    }
-                                    if (!batch.isEmpty()) {
-                                        docEng.applyReplicatedBatch(batch);
-                                        if (hasColIndexes) {
-                                            for (var entry : batch.entrySet()) {
-                                                indexManager.onDocumentInsert(colName, entry.getKey(), entry.getValue());
-                                            }
-                                        }
-                                        batch.clear();
-                                    }
-                                    scanner.skipWhitespace();
-                                    if (scanner.peek() == ']') scanner.read();
+                                    parseDocumentArrayIntoEngine(scanner, colName, json, true);
                                 } else {
                                     scanner.skipValue();
                                 }
@@ -2597,23 +2604,57 @@ public final class JettraDatabase implements AutoCloseable {
             return this.offHeapPageManager;
         }
         OffHeapPageManager pm = this.offHeapPageManager;
-        if (pm != null) {
+        if (pm != null || this.offHeapPageManagerInitialized) {
             return pm;
         }
         synchronized (this) {
-            if (this.offHeapPageManager == null) {
+            if (!this.offHeapPageManagerInitialized) {
                 try {
-                    Path offHeapPath = Path.of(this.config.getStoragePath(), databaseName, databaseName + "_offheap.pages");
-                    if (offHeapPath.getParent() != null) {
-                        Files.createDirectories(offHeapPath.getParent());
+                    Path baseDir = resolveWritableOffHeapBaseDir();
+                    if (baseDir != null) {
+                        Path offHeapPath = baseDir.resolve(databaseName).resolve(databaseName + "_offheap.pages");
+                        if (offHeapPath.getParent() != null) {
+                            Files.createDirectories(offHeapPath.getParent());
+                        }
+                        this.offHeapPageManager = new OffHeapPageManager(offHeapPath);
                     }
-                    this.offHeapPageManager = new OffHeapPageManager(offHeapPath);
                 } catch (Exception ex) {
-                    System.err.printf("[JettraDatabase] Aviso: JettraStore-OffHeap page manager fallback: %s%n", ex.getMessage());
+                    String warnKey = String.valueOf(this.config != null ? this.config.getStoragePath() : "")
+                            + "|" + ex.getMessage();
+                    if (WARNED_OFFHEAP_FALLBACKS.add(warnKey)) {
+                        System.err.printf("[JettraDatabase] Aviso: JettraStore-OffHeap page manager fallback: %s%n", ex.getMessage());
+                    }
+                } finally {
+                    this.offHeapPageManagerInitialized = true;
                 }
             }
             return this.offHeapPageManager;
         }
+    }
+
+    private Path resolveWritableOffHeapBaseDir() {
+        List<Path> candidates = new ArrayList<>();
+        if (this.config != null && this.config.getStoragePath() != null && !this.config.getStoragePath().isBlank()) {
+            candidates.add(Path.of(this.config.getStoragePath().trim()));
+        }
+        String home = System.getProperty("user.home");
+        if (home != null && !home.isBlank()) {
+            candidates.add(Path.of(home, "jettra", "data"));
+        }
+        String tmp = System.getProperty("java.io.tmpdir");
+        if (tmp != null && !tmp.isBlank()) {
+            candidates.add(Path.of(tmp, "jettra-offheap-data"));
+        }
+        for (Path base : candidates) {
+            try {
+                Path dbSub = base.resolve(databaseName);
+                Files.createDirectories(dbSub);
+                if (Files.isDirectory(dbSub) && Files.isWritable(dbSub)) {
+                    return base;
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     public JettraTransactionContext newTransactionContext(long txId) {
@@ -2659,6 +2700,145 @@ public final class JettraDatabase implements AutoCloseable {
                 ensureEngineBucketAllocated(meta.engineType(), meta.bucketName());
             }
         } catch (Exception ignored) {}
+    }
+
+    /**
+     * Recupera registros persistidos en {@code <dbDir>/buckets/*.json} cuando el archivo principal
+     * {@code _meta.json} no existe o aún no cargó documentos/clave-valor para esos buckets.
+     */
+    public final void loadBucketRecordsFromDiskIfNeeded() {
+        try {
+            Path bucketsDir = getDatabaseDirectory().resolve("buckets");
+            if (!Files.isDirectory(bucketsDir)) {
+                return;
+            }
+            JettraJson json = new JettraJson();
+            try (var stream = Files.list(bucketsDir)) {
+                for (Path file : stream.toList()) {
+                    if (!Files.isRegularFile(file)) {
+                        continue;
+                    }
+                    String fname = file.getFileName().toString();
+                    if (fname.endsWith("_kv.json")) {
+                        String rawName = fname.substring(0, fname.length() - "_kv.json".length());
+                        String bucket = resolveExistingEngineName(keyValueEngines.keySet(), rawName);
+                        if (bucket == null) {
+                            JettraBucketSchema.BucketMetadata meta = findBucketMetadata(rawName);
+                            bucket = meta != null ? meta.bucketName() : rawName;
+                        }
+                        var existingKv = keyValueEngines.get(bucket);
+                        if (existingKv == null || existingKv.size() == 0) {
+                            loadKvFileFromDisk(file, bucket);
+                        }
+                    } else if (fname.endsWith(".json")) {
+                        String rawName = fname.substring(0, fname.length() - ".json".length());
+                        String bucket = resolveDocumentBucketName(rawName);
+                        DocumentEngine existingDoc = getDocumentEngineIfPresent(bucket);
+                        if (existingDoc == null || existingDoc.isEmpty()) {
+                            loadDocumentArrayFileFromDisk(file, bucket, json);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void loadDocumentArrayFileFromDisk(Path docFile, String bucketName, JettraJson json) {
+        try (FileChannel channel = FileChannel.open(docFile, StandardOpenOption.READ);
+             Arena arena = Arena.ofConfined()) {
+            long size = channel.size();
+            if (size <= 2) return;
+            MemorySegment seg = channel.map(FileChannel.MapMode.READ_ONLY, 0, size, arena);
+            PanamaOffHeapScanner scanner = new PanamaOffHeapScanner(seg, size);
+            scanner.skipWhitespace();
+            if (scanner.peek() == '[') {
+                parseDocumentArrayIntoEngine(scanner, bucketName, json, false);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void loadKvFileFromDisk(Path kvFile, String bucketName) {
+        try (FileChannel channel = FileChannel.open(kvFile, StandardOpenOption.READ);
+             Arena arena = Arena.ofConfined()) {
+            long size = channel.size();
+            if (size <= 2) return;
+            MemorySegment seg = channel.map(FileChannel.MapMode.READ_ONLY, 0, size, arena);
+            PanamaOffHeapScanner scanner = new PanamaOffHeapScanner(seg, size);
+            scanner.skipWhitespace();
+            if (scanner.peek() == '{') {
+                scanner.read();
+                var kvEng = getKeyValueEngine(bucketName);
+                while (scanner.hasMore() && scanner.peek() != '}') {
+                    scanner.skipWhitespaceAndSeparators();
+                    if (scanner.peek() == '}') break;
+                    String k = scanner.readQuotedString();
+                    if (k == null) break;
+                    scanner.skipWhitespaceAndSeparators();
+                    String b64 = scanner.readCachedValueString();
+                    if (b64 != null) {
+                        byte[] valBytes;
+                        try {
+                            valBytes = Base64.getDecoder().decode(b64);
+                        } catch (IllegalArgumentException ex) {
+                            valBytes = b64.getBytes(StandardCharsets.UTF_8);
+                        }
+                        kvEng.applyReplicatedPut(k, valBytes);
+                    } else {
+                        scanner.skipValue();
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void parseDocumentArrayIntoEngine(PanamaOffHeapScanner scanner, String colName, JettraJson json, boolean clearExisting) {
+        scanner.read();
+        var docEng = getDocumentEngine(colName);
+        if (clearExisting) {
+            docEng.applyReplicatedClear();
+        }
+        Map<String, Map<String, Object>> batch = new HashMap<>(5000);
+        boolean hasColIndexes = !indexManager.listIndexes(colName).isEmpty();
+        long docCount = 0;
+
+        while (scanner.hasMore() && scanner.peek() != ']') {
+            scanner.skipWhitespaceAndSeparators();
+            if (scanner.peek() == ']') break;
+            if ((++docCount & 0x3FFF) == 0 && isHeapCriticallyLow()) {
+                triggerLowMemoryRingGuard();
+                scanner.skipToArrayEnd();
+                break;
+            }
+            io.jettra.collections.map.UnifiedMap<String, Object> map = scanner.readDocumentObject(json);
+            if (map != null) {
+                Object rawId = map.get("_id");
+                String id = (rawId != null) ? rawId.toString() : UUID.randomUUID().toString();
+                map.put("_id", id);
+                batch.put(id, map);
+                if (batch.size() >= 5000) {
+                    docEng.applyReplicatedBatch(batch);
+                    if (hasColIndexes) {
+                        for (var entry : batch.entrySet()) {
+                            indexManager.onDocumentInsert(colName, entry.getKey(), entry.getValue());
+                        }
+                    }
+                    batch.clear();
+                }
+            } else {
+                scanner.skipValue();
+            }
+        }
+        if (!batch.isEmpty()) {
+            docEng.applyReplicatedBatch(batch);
+            if (hasColIndexes) {
+                for (var entry : batch.entrySet()) {
+                    indexManager.onDocumentInsert(colName, entry.getKey(), entry.getValue());
+                }
+            }
+            batch.clear();
+        }
+        scanner.skipWhitespace();
+        if (scanner.peek() == ']') scanner.read();
     }
 
     public synchronized void saveBucketsToDisk() {
@@ -2732,11 +2912,19 @@ public final class JettraDatabase implements AutoCloseable {
     public synchronized boolean dropBucket(String engineType, String bucketName) {
         assertWritable();
         if (bucketName == null || bucketName.isBlank()) return false;
-        String key = JettraBucketSchema.buildKey(engineType, bucketName);
+        String targetName = resolveDocumentBucketName(bucketName);
+        String key = JettraBucketSchema.buildKey(engineType, targetName);
         boolean removedMeta = bucketSchemas.remove(key) != null;
-        boolean removedCol = dropBucket(bucketName.trim());
-        if (removedMeta) {
+        if (!removedMeta) {
+            var meta = findBucketMetadata(targetName);
+            if (meta != null) {
+                removedMeta = bucketSchemas.remove(meta.compositeKey()) != null;
+            }
+        }
+        boolean removedCol = dropBucket(targetName);
+        if (removedMeta || removedCol) {
             saveBucketsToDisk();
+            saveToDisk();
         }
         return removedMeta || removedCol;
     }

@@ -1147,5 +1147,65 @@ public class JettraClusterReplicationTest extends JettraStoreBaseTest {
         assertTrue(JettraStoreServer.isTcpPortAvailable("127.0.0.1", p3));
     }
 
+    @Test
+    @DisplayName("Debe preservar esquema DEFINED ante trama TYPE_CREATE_ENGINE vacía y recuperar buckets/*.json sin _meta.json")
+    public void testEmptyCreateEnginePreservesDefinedSchemaAndDiskBucketFallbackLoadsRecords() throws Exception {
+        Path root = Files.createTempDirectory("jettra_bucket_recovery_");
+        int grpcPort = freePort();
+        int restPort = freePort();
+        Properties mp = new Properties();
+        mp.setProperty("cluster.node.id", "node-01");
+        mp.setProperty("cluster.node.role", "PRIMARY");
+        mp.setProperty("jettra.network.host", "127.0.0.1");
+        mp.setProperty("jettra.network.grpc.port", String.valueOf(grpcPort));
+        mp.setProperty("jettra.network.rest.port", String.valueOf(restPort));
+        mp.setProperty("jettra.storage.path", root.toString());
+        mp.setProperty("jettra.storage.mode", "OFF_HEAP");
+        mp.setProperty("cluster.multinode.active", "off");
+
+        JettraStoreConfig cfg = new JettraStoreConfig(mp, new Properties());
+        JettraStoreServer server = new JettraStoreServer(cfg);
+        try (JettraClusterTransportServer transport = new JettraClusterTransportServer(grpcPort, server)) {
+            transport.start();
+            Thread.sleep(80);
+
+            String dbName = "facturacion_rec_db";
+            io.jettra.store.core.JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
+            var attr = new io.jettra.store.core.JettraBucketSchema.AttributeRule("codigo", "String", "NOT_NULL", "Codigo");
+            db.createBucket("DOCUMENT", "cabecera",
+                    io.jettra.store.core.JettraBucketSchema.StructureType.DEFINED, List.of(attr));
+            db.insertBucketRecord("DOCUMENT", "cabecera", "c1", java.util.Map.of("codigo", "A-100"));
+
+            // Simular trama secundaria TYPE_CREATE_ENGINE sin payload (como hace Explorer tras crear bucket)
+            var emptyEngineFrame = JettraRaftFrame.createEngine(1L, 0L, "jettra-explorer", dbName, "DOCUMENT", "cabecera", new byte[0]);
+            var peer = new ClusterNode("node-01", "127.0.0.1", grpcPort, ClusterNode.Role.PRIMARY);
+            try (JettraClusterReplicationClient repClient = new JettraClusterReplicationClient("jettra-explorer", List.of(peer))) {
+                var ack = repClient.sendFrameToPeer(peer, emptyEngineFrame);
+                assertNotNull(ack);
+                assertEquals(JettraRaftFrame.TYPE_ACK, ack.frameType());
+            }
+
+            var metaAfter = db.getBucketMetadata("DOCUMENT", "cabecera");
+            assertNotNull(metaAfter);
+            assertEquals(io.jettra.store.core.JettraBucketSchema.StructureType.DEFINED, metaAfter.structureType());
+            assertEquals(1, metaAfter.attributes().size());
+
+            // Eliminar _meta.json manteniendo <dbDir>/buckets/*.json y _buckets.json y recargar base desde disco
+            db.saveToDisk();
+            Path metaFile = io.jettra.store.core.JettraDatabase.resolveMetaFile(dbName, cfg);
+            Files.deleteIfExists(metaFile);
+
+            io.jettra.store.core.JettraDatabase reloaded = new io.jettra.store.core.JettraDatabase(dbName, cfg, null);
+            var eng = reloaded.getDocumentEngineIfPresent("CABECERA");
+            assertNotNull(eng, "Debe resolver bucket case-insensitive desde disco");
+            assertEquals(1L, eng.count());
+            assertNotNull(eng.findById("c1"));
+            assertNull(reloaded.getDocumentEngineIfPresent("inexistente"), "No debe crear buckets fantasma en lectura");
+        } finally {
+            server.stop();
+            JettraTestCleanup.deleteRecursively(root);
+        }
+    }
+
     public record TestRecord(String id, String name, int score) {}
 }

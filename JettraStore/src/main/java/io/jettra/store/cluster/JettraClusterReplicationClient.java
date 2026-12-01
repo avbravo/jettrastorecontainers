@@ -143,6 +143,13 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
         return broadcastFrameWithQuorum(frame);
     }
 
+    public boolean broadcastDropEngine(String dbName, String engineName, String engineType) {
+        long term = currentTerm.get();
+        long idx = logIndex.incrementAndGet();
+        JettraRaftFrame frame = JettraRaftFrame.dropEngine(term, idx, localNodeId, dbName, engineName, engineType);
+        return broadcastFrameWithQuorum(frame);
+    }
+
     /**
      * Envía una trama de inserción/actualización de documento a todos los nodos secundarios.
      */

@@ -278,7 +278,7 @@ public final class JettraClient implements AutoCloseable {
         boolean onDisk = deletePhysicalDatabase(name.trim());
         if (io.jettra.store.JettraStoreServer.getActiveInstance() != null) {
             io.jettra.store.JettraStoreServer.getActiveInstance().dropDatabase(name);
-        } else if (config.isClusterMultinodeActive()) {
+        } else if (config.isClusterMultinodeActive() || hasRemoteClusterEndpoints()) {
             triggerServerDatabaseOp("DROP_DATABASE", name);
         }
         return inMemory || onDisk;
@@ -399,10 +399,10 @@ public final class JettraClient implements AutoCloseable {
             db.saveToDisk();
         }
         if ((isNew && preferredStorageMode != null) || preferredStorageMode != null) {
-            if (config.isClusterMultinodeActive()) {
+            if (config.isClusterMultinodeActive() || hasRemoteClusterEndpoints()) {
                 triggerServerDatabaseOp("CREATE_DATABASE", name, preferredStorageMode);
             }
-        } else if (isNew && config.isClusterMultinodeActive() && db.getAllBucketNames().isEmpty()) {
+        } else if (isNew && (config.isClusterMultinodeActive() || hasRemoteClusterEndpoints()) && db.getAllBucketNames().isEmpty()) {
             // Only send CREATE_DATABASE if it wasn't just fetched populated from remote
             triggerServerDatabaseOp("CREATE_DATABASE", name, null);
         }
@@ -968,7 +968,8 @@ public final class JettraClient implements AutoCloseable {
      */
     public io.jettra.store.police.JettraPolice.PoliceDecision evaluateQuerySafety(String databaseName, String collection, int requestedLimit) {
         JettraDatabase db = getDatabase(databaseName);
-        long count = db.getDocumentEngine(collection) != null ? db.getDocumentEngine(collection).count() : 0;
+        var docEng = db.getDocumentEngineIfPresent(collection);
+        long count = docEng != null ? docEng.count() : 0;
         return io.jettra.store.police.JettraPolice.getInstance().evaluateHeapSafety("DRIVER_EVALUATE", collection, count, requestedLimit, 512L);
     }
 
@@ -1009,7 +1010,62 @@ public final class JettraClient implements AutoCloseable {
     public JettraSQLProcessor.QueryResult sql(String databaseName, String query) {
         JettraDatabase db = getDatabase(databaseName);
         JettraSQLProcessor processor = new JettraSQLProcessor(db);
-        return processor.execute(query);
+        JettraSQLProcessor.QueryResult res = processor.execute(query);
+        if (query != null && res != null && res.affectedRows() > 0
+                && (io.jettra.store.JettraStoreServer.getActiveInstance() != null || hasRemoteClusterEndpoints())) {
+            syncSqlMutationToCluster(databaseName, db, query, res);
+        }
+        return res;
+    }
+
+    private void syncSqlMutationToCluster(
+            String databaseName, JettraDatabase db, String query, JettraSQLProcessor.QueryResult res) {
+        String trimmed = query.trim();
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        try {
+            if (upper.startsWith("INSERT ") && !res.rows().isEmpty() && res.rows().get(0).size() >= 2) {
+                int intoIdx = upper.indexOf("INTO ");
+                if (intoIdx >= 0) {
+                    String afterInto = trimmed.substring(intoIdx + 5).trim();
+                    String colToken = afterInto.split("[\\s(]+")[0].replace("'", "").replace("\"", "").trim();
+                    String resolvedCol = db.resolveDocumentBucketName(colToken);
+                    String id = String.valueOf(res.rows().get(0).get(1));
+                    var docEng = db.getDocumentEngineIfPresent(resolvedCol);
+                    Map<String, Object> doc = docEng != null ? docEng.findById(id) : null;
+                    if (doc != null) {
+                        db.saveToDisk();
+                        replicatePutDocument(databaseName, resolvedCol, id, doc);
+                    }
+                }
+            } else if (upper.startsWith("UPDATE ") && upper.contains(" SET ") && upper.contains(" WHERE ")) {
+                int setIdx = upper.indexOf(" SET ");
+                int whereIdx = upper.indexOf(" WHERE ");
+                String col = db.resolveDocumentBucketName(trimmed.substring(6, setIdx).replace("'", "").replace("\"", "").trim());
+                String whereClause = trimmed.substring(whereIdx + 7).trim();
+                String[] kv = whereClause.split("=");
+                if (kv.length == 2) {
+                    String id = kv[1].replace(";", "").replace("'", "").replace("\"", "").trim();
+                    var docEng = db.getDocumentEngineIfPresent(col);
+                    Map<String, Object> doc = docEng != null ? docEng.findById(id) : null;
+                    if (doc != null) {
+                        db.saveToDisk();
+                        replicatePutDocument(databaseName, col, id, doc);
+                    }
+                }
+            } else if (upper.startsWith("DELETE ") && upper.contains(" WHERE ")) {
+                int whereIdx = upper.indexOf(" WHERE ");
+                String targetPart = trimmed.substring(0, whereIdx).replaceAll("(?i)^DELETE\\s+(FROM\\s+)?", "")
+                        .replace("'", "").replace("\"", "").trim();
+                String col = db.resolveDocumentBucketName(targetPart);
+                String whereClause = trimmed.substring(whereIdx + 7).trim();
+                String[] kv = whereClause.split("=");
+                if (kv.length == 2) {
+                    String id = kv[1].replace(";", "").replace("'", "").replace("\"", "").trim();
+                    db.saveToDisk();
+                    replicateDeleteDocument(databaseName, col, id);
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     public io.jettra.store.calc.JettraAggregation.AggregationResult aggregate(
@@ -1472,33 +1528,28 @@ public final class JettraClient implements AutoCloseable {
     }
 
     public void createBucket(String databaseName, String bucketName, String engineType) {
-        var db = getDatabase(databaseName);
-        switch (engineType != null ? engineType.toUpperCase() : "DOCUMENT") {
-            case "VECTOR" -> db.getVectorEngine(bucketName, 3);
-            case "GRAPH" -> db.getGraphEngine(bucketName);
-            case "TIMESERIES" -> db.getTimeSeriesEngine(bucketName);
-            case "KEYVALUE" -> db.getKeyValueEngine(bucketName);
-            default -> db.getDocumentEngine(bucketName);
-        }
+        String normEngine = io.jettra.store.core.JettraBucketSchema.normalizeEngineType(engineType);
+        createBucket(databaseName, normEngine, bucketName,
+                io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
     }
 
     public boolean dropBucket(String databaseName, String bucketName) {
-        boolean dropped = getDatabase(databaseName).dropBucket(bucketName);
-        if (dropped) {
-            versionManager.dropBucketHistory(databaseName, bucketName);
-        }
-        return dropped;
+        var meta = getDatabase(databaseName).findBucketMetadata(bucketName);
+        String engineType = meta != null ? meta.engineType() : "DOCUMENT";
+        return dropBucket(databaseName, engineType, bucketName);
     }
 
     public boolean deleteDocument(String databaseName, String bucketName, String id) {
         var db = getDatabase(databaseName);
-        if (db.getDocumentEngineNames().contains(bucketName)) {
-            var docEngine = db.getDocumentEngine(bucketName);
+        String resolvedBucket = db.resolveDocumentBucketName(bucketName);
+        var docEngine = db.getDocumentEngineIfPresent(resolvedBucket);
+        if (docEngine != null) {
             Map<String, Object> beforeDelete = docEngine.findById(id);
             boolean deleted = docEngine.delete(id);
             if (deleted) {
+                replicateDeleteDocument(databaseName, resolvedBucket, id);
                 versionManager.recordVersion(
-                        databaseName, bucketName, id,
+                        databaseName, resolvedBucket, id,
                         VersionOperation.DELETE,
                         beforeDelete != null ? beforeDelete : Collections.emptyMap(),
                         currentVersionAuthor(),
@@ -2706,9 +2757,21 @@ public final class JettraClient implements AutoCloseable {
     }
 
     public boolean dropBucket(String databaseName, String engineType, String bucketName) {
-        boolean dropped = getDatabase(databaseName).dropBucket(engineType, bucketName);
+        JettraDatabase db = getDatabase(databaseName);
+        String resolvedName = db.resolveDocumentBucketName(bucketName);
+        var meta = db.findBucketMetadata(resolvedName);
+        String effectiveEngine = (engineType != null && !engineType.isBlank())
+                ? io.jettra.store.core.JettraBucketSchema.normalizeEngineType(engineType)
+                : (meta != null ? meta.engineType() : "DOCUMENT");
+        boolean dropped = db.dropBucket(effectiveEngine, resolvedName);
         if (dropped) {
-            versionManager.dropBucketHistory(databaseName, bucketName);
+            versionManager.dropBucketHistory(databaseName, resolvedName);
+            if (io.jettra.store.JettraStoreServer.getActiveInstance() != null) {
+                io.jettra.store.JettraStoreServer.getActiveInstance().replicateDropEngine(databaseName, resolvedName, effectiveEngine);
+            } else if (hasRemoteClusterEndpoints()) {
+                sendRemoteClusterMutation(io.jettra.store.cluster.JettraRaftFrame.dropEngine(
+                        1L, 0L, "jettra-client", databaseName, resolvedName, effectiveEngine));
+            }
         }
         return dropped;
     }
@@ -2830,7 +2893,7 @@ public final class JettraClient implements AutoCloseable {
             }
             if (targetHost.isBlank() || targetPort <= 0) continue;
 
-            var resp = sendClusterFrame(targetHost, targetPort, req, 1200, 4000);
+            var resp = sendClusterFrame(targetHost, targetPort, req, 1500, 15000);
             if (resp != null && resp.frameType() == io.jettra.store.cluster.JettraRaftFrame.TYPE_SYNC_DATA_RESP
                     && resp.payload() != null && resp.payload().length > 2) {
                 try {
@@ -2897,13 +2960,18 @@ public final class JettraClient implements AutoCloseable {
 
     public Map<String, Object> findBucketRecordById(String databaseName, String bucketName, String id) {
         if (databaseName == null || bucketName == null || id == null || id.isBlank()) return null;
-        return getDatabase(databaseName).getDocumentEngine(bucketName.trim()).findById(id.trim());
+        JettraDatabase db = getDatabase(databaseName);
+        var docEng = db.getDocumentEngineIfPresent(bucketName.trim());
+        return docEng != null ? docEng.findById(id.trim()) : null;
     }
 
     public List<Map<String, Object>> findAllBucketRecords(String databaseName, String bucketName) {
         if (databaseName == null || bucketName == null) return List.of();
+        JettraDatabase db = getDatabase(databaseName);
+        var docEng = db.getDocumentEngineIfPresent(bucketName.trim());
+        if (docEng == null) return List.of();
         List<Map<String, Object>> out = new ArrayList<>();
-        for (Map<String, Object> doc : getDatabase(databaseName).getDocumentEngine(bucketName.trim())) {
+        for (Map<String, Object> doc : docEng) {
             out.add(doc);
         }
         return out;

@@ -12,6 +12,9 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 public final class JettraStoreConfig {
+    private static final java.util.Set<String> WARNED_STORAGE_PATHS = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static volatile String lastLoggedStorageMode = null;
+
     private final String nodeId;
     private final String nodeIp;
     private volatile ClusterNode.Role nodeRole;
@@ -249,18 +252,22 @@ public final class JettraStoreConfig {
                     Files.createDirectories(path);
                 }
             } catch (Exception ex) {
-                System.err.printf("[JettraStoreConfig] Advertencia: No se pudo crear directorio '%s': %s%n",
-                    resolvedPath, ex.getMessage());
+                if (WARNED_STORAGE_PATHS.add("create:" + resolvedPath)) {
+                    System.err.printf("[JettraStoreConfig] Advertencia: No se pudo crear directorio '%s': %s%n",
+                        resolvedPath, ex.getMessage());
+                }
             }
-            if (!(Files.exists(path) && Files.isWritable(path)) && resolvedPath.startsWith("/jettra")) {
-                Path userHomeFallback = Path.of(System.getProperty("user.home"), resolvedPath.substring(1));
-                try {
+        }
+        if (!(Files.exists(path) && Files.isWritable(path)) && resolvedPath.startsWith("/jettra")) {
+            Path userHomeFallback = Path.of(System.getProperty("user.home"), resolvedPath.substring(1));
+            try {
+                if (storagePathExplicitlyConfigured || Files.exists(userHomeFallback.getParent())) {
                     Files.createDirectories(userHomeFallback);
-                    if (Files.exists(userHomeFallback) && Files.isWritable(userHomeFallback)) {
-                        effectivePath = userHomeFallback.toAbsolutePath().toString();
-                    }
-                } catch (Exception ignored) {}
-            }
+                }
+                if (Files.exists(userHomeFallback) && Files.isWritable(userHomeFallback)) {
+                    effectivePath = userHomeFallback.toAbsolutePath().toString();
+                }
+            } catch (Exception ignored) {}
         }
 
         this.storagePath = effectivePath;
@@ -273,8 +280,12 @@ public final class JettraStoreConfig {
             new String[]{"JETTRA_STORAGE_MODE", "STORAGE_MODE"}, 
             "OFF_HEAP");
         this.storageMode = StorageMode.fromString(modeStr);
-        System.out.printf("[JettraStoreConfig] Parámetro 'jettra.storage.mode' configurado como: %s (%s)%n",
-            this.storageMode.name(), this.storageMode.getDescription());
+        String modeLogKey = this.storageMode.name() + "|" + effectivePath;
+        if (!modeLogKey.equals(lastLoggedStorageMode)) {
+            lastLoggedStorageMode = modeLogKey;
+            System.out.printf("[JettraStoreConfig] Parámetro 'jettra.storage.mode' configurado como: %s (%s)%n",
+                this.storageMode.name(), this.storageMode.getDescription());
+        }
         this.ringSaturationThresholdPercent = Integer.parseInt(props.getProperty("jettra.ring.saturation.threshold.percent", "85"));
         this.ringReleaseTargetPercent = Integer.parseInt(props.getProperty("jettra.ring.release.target.percent", "45"));
         this.jettraPoliceActive = Boolean.parseBoolean(props.getProperty("jettrapolice.active", "true"));
@@ -431,8 +442,10 @@ public final class JettraStoreConfig {
                 }
             }
         } catch (Exception ex) {
-            System.err.printf("[JettraStoreConfig] Advertencia al verificar/crear directorio de almacenamiento ('%s'): %s%n",
-                this.storagePath, ex.getMessage());
+            if (WARNED_STORAGE_PATHS.add("ensure:" + this.storagePath)) {
+                System.err.printf("[JettraStoreConfig] Advertencia al verificar/crear directorio de almacenamiento ('%s'): %s%n",
+                    this.storagePath, ex.getMessage());
+            }
         }
     }
     public int getMemTableSizeMb() { return memTableSizeMb; }

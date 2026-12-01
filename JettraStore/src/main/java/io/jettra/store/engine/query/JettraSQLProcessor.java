@@ -205,7 +205,7 @@ public final class JettraSQLProcessor {
             collection = sanitize(afterFrom.split("\\s+")[0]);
         }
 
-        DocumentEngine docEngine = database.getDocumentEngine(collection);
+        DocumentEngine docEngine = database.getDocumentEngineIfPresent(collection);
         if (docEngine == null || docEngine.isEmpty()) {
             return new QueryResult(List.of("result"), Collections.emptyList(), 0, "0 registros en bucket '" + collection + "'");
         }
@@ -281,7 +281,7 @@ public final class JettraSQLProcessor {
             return new QueryResult(List.of("error"), List.of(List.of((Object) "Uso: AGGREGATE <coleccion> [GROUP BY <campo>] [SUM <f>] [AVG <f>] [COUNT]")), 0, "Error");
         }
         String collection = sanitize(tokens[0]);
-        DocumentEngine docEngine = database.getDocumentEngine(collection);
+        DocumentEngine docEngine = database.getDocumentEngineIfPresent(collection);
         if (docEngine == null || docEngine.isEmpty()) {
             return new QueryResult(List.of("result"), Collections.emptyList(), 0, "0 registros en bucket '" + collection + "'");
         }
@@ -739,7 +739,8 @@ public final class JettraSQLProcessor {
             collection = sanitize(afterFrom.split("\s+")[0]);
         }
 
-        DocumentEngine docEngine = database.getDocumentEngine(collection);
+        String resolvedBucket = database.resolveDocumentBucketName(collection);
+        DocumentEngine docEngine = database.getDocumentEngineIfPresent(resolvedBucket);
         if (docEngine == null || docEngine.isEmpty()) {
             return new QueryResult(List.of("_id"), Collections.emptyList(), 0, "0 records returned from '" + collection + "'");
         }
@@ -750,7 +751,7 @@ public final class JettraSQLProcessor {
         int requestedLimit = explicitLimit ? limit : 0;
         io.jettra.store.police.JettraPolice.PoliceDecision policeDecision = 
             io.jettra.store.police.JettraPolice.getInstance().evaluateHeapSafety(
-                "SQL_SELECT", collection, totalCount, requestedLimit, 512L);
+                "SQL_SELECT", resolvedBucket, totalCount, requestedLimit, 512L);
 
         boolean policeIntervened = false;
         if (policeDecision.interventionRequired()) {
@@ -761,7 +762,7 @@ public final class JettraSQLProcessor {
         // 3. Consulta acelerada por índices secundarios si aplica
         Set<String> indexedDocIds = null;
         if (whereField != null && whereVal != null && database.getIndexManager() != null) {
-            indexedDocIds = database.getIndexManager().findDocIds(collection, whereField, whereVal);
+            indexedDocIds = database.getIndexManager().findDocIds(resolvedBucket, whereField, whereVal);
         }
 
         // 4. Streaming y filtrado acotado en memoria (Zero Full-Heap Allocation)
@@ -885,11 +886,12 @@ public final class JettraSQLProcessor {
                 } else {
                     doc.put("value", sanitize(dataStr));
                 }
-                database.getDocumentEngine(col).insert(id, doc);
+                String resolvedCol = database.resolveDocumentBucketName(col);
+                database.getDocumentEngine(resolvedCol).insert(id, doc);
                 if (database.getIndexManager() != null) {
-                    database.getIndexManager().onDocumentInsert(col, id, doc);
+                    database.getIndexManager().onDocumentInsert(resolvedCol, id, doc);
                 }
-                return new QueryResult(List.of("status", "id"), List.of(List.of("INSERTED", id)), 1, "Inserted 1 row into '" + col + "'");
+                return new QueryResult(List.of("status", "id"), List.of(List.of("INSERTED", id)), 1, "Inserted 1 row into '" + resolvedCol + "'");
             }
         } catch (Exception ignored) {}
         return new QueryResult(List.of("affected"), List.of(List.of(1)), 1, "INSERT executed");
@@ -901,7 +903,7 @@ public final class JettraSQLProcessor {
             int setIdx = upper.indexOf(" SET ");
             int whereIdx = upper.indexOf(" WHERE ");
             if (setIdx != -1) {
-                String col = sql.substring(6, setIdx).trim();
+                String col = database.resolveDocumentBucketName(sql.substring(6, setIdx).trim());
                 String whereClause = whereIdx != -1 ? sql.substring(whereIdx + 7).trim() : null;
                 String targetId = null;
                 if (whereClause != null && whereClause.contains("=")) {
@@ -912,8 +914,12 @@ public final class JettraSQLProcessor {
                 if (kv.length == 2 && targetId != null) {
                     String k = sanitize(kv[0]);
                     String v = sanitize(kv[1]);
-                    database.getDocumentEngine(col).update(targetId, Map.of(k, v));
-                    return new QueryResult(List.of("status"), List.of(List.of("UPDATED")), 1, "Updated 1 record in '" + col + "'");
+                    var docEng = database.getDocumentEngineIfPresent(col);
+                    if (docEng != null) {
+                        docEng.update(targetId, Map.of(k, v));
+                        return new QueryResult(List.of("status"), List.of(List.of("UPDATED")), 1, "Updated 1 record in '" + col + "'");
+                    }
+                    return new QueryResult(List.of("status"), List.of(List.of("NOT_FOUND")), 0, "Bucket '" + col + "' not found");
                 }
             }
         } catch (Exception ignored) {}
@@ -924,13 +930,14 @@ public final class JettraSQLProcessor {
         try {
             int whereIdx = sql.toUpperCase().indexOf(" WHERE ");
             if (whereIdx != -1) {
-                String col = sql.substring(11, whereIdx).trim();
+                String col = database.resolveDocumentBucketName(sql.substring(11, whereIdx).trim());
                 String whereClause = sql.substring(whereIdx + 7).trim();
                 String[] kv = whereClause.split("=");
                 if (kv.length == 2) {
                     String id = sanitize(kv[1]);
-                    boolean del = database.getDocumentEngine(col).delete(id);
-                    if (database.getIndexManager() != null) {
+                    var docEng = database.getDocumentEngineIfPresent(col);
+                    boolean del = docEng != null && docEng.delete(id);
+                    if (del && database.getIndexManager() != null) {
                         database.getIndexManager().onDocumentDelete(col, id, null);
                     }
                     return new QueryResult(List.of("affected"), List.of(List.of(del ? 1 : 0)), del ? 1 : 0, "Deleted " + (del ? 1 : 0) + " row from '" + col + "'");

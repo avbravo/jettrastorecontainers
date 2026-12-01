@@ -1546,3 +1546,12 @@ En el modelo de arranque desacoplado de **JettraStore**:
 4. **Entrega automática de `cluster-state.config`:** Al incorporarse cada `SECONDARY`, el `PRIMARY` actualiza su `cluster-state.config` y transmite una copia actualizada al nuevo nodo y a los demás miembros; el `SECONDARY` la almacena atómicamente en su directorio local `jettra.cluster_state_config_dir` y queda sincronizado.
 5. **Administración remota de `cluster-state.config`:** Los métodos `client.readPrimaryClusterConfig()` y `client.writePrimaryClusterConfig(content, true)` permiten leer, validar y replicar cambios de `cluster-state.config` del `PRIMARY` hacia todos los nodos del clúster.
 
+---
+
+## Sincronización Consistente de `Bucket`s y Registros desde el Driver (RF-56)
+
+* **`refreshDatabaseFromCluster` y `syncDatabaseFromPrimary`:** Recuperan la instantánea completa de la base de datos desde el endpoint remoto activo o `PRIMARY` vía `TYPE_SYNC_DATA_REQ` (con tiempo de espera ampliado para snapshots extensos), actualizando el caché local del driver antes de consultas y estadísticas.
+* **Consultas no mutantes (`findBucketRecordById`, `findAllBucketRecords`, `evaluateQuerySafety`, `sql`):** Resuelven el `Bucket` de forma insensible a mayúsculas mediante `getDocumentEngineIfPresent` sin crear `Bucket`s vacíos ante nombres inexistentes.
+* **Replicación remota en servidor independiente y multinodo:** Las operaciones `createDatabase`, `dropDatabase`, `createBucket`, `dropBucket` (`TYPE_DROP_ENGINE`), `deleteDocument` y sentencias `sql(...)` con `INSERT`/`UPDATE`/`DELETE` propagan los cambios hacia los endpoints remotos configurados.
+
+

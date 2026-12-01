@@ -1178,6 +1178,15 @@ public final class JettraStoreServer implements AutoCloseable {
         }
     }
 
+    public void replicateDropEngine(String dbName, String engineName, String engineType) {
+        if (config.isClusterMultinodeActive() && config.getNodeRole() == ClusterNode.Role.PRIMARY) {
+            JettraClusterReplicationClient client = getOrCreateReplicationClient();
+            if (client != null) {
+                client.broadcastDropEngine(dbName, engineName, engineType);
+            }
+        }
+    }
+
     public void replicatePutDocument(String dbName, String colName, String id, byte[] jsonBytes) {
         if (config.isClusterMultinodeActive() && config.getNodeRole() == ClusterNode.Role.PRIMARY) {
             JettraClusterReplicationClient client = getOrCreateReplicationClient();

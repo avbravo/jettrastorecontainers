@@ -1701,4 +1701,227 @@ public class JettraStoreShellTest {
             }
         }
     }
+
+    @Test
+    @DisplayName("RF-55: STATS y SELECT en modo OFF_HEAP no repiten el aviso 'JettraStore-OffHeap page manager fallback'")
+    public void testNoRepeatedOffHeapFallbackWarningOnStatsAndSelect() throws Exception {
+        String dbName = "rf55_no_spam_" + System.nanoTime();
+        String prevStorage = System.getProperty("jettra.storage.path");
+        java.io.PrintStream origErr = System.err;
+        java.io.ByteArrayOutputStream capturedErr = new java.io.ByteArrayOutputStream();
+        try {
+            // Simular ruta por defecto no escribible (/jettra/data) en cliente shell remoto
+            System.setProperty("jettra.storage.path", "/jettra/data");
+            try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                JettraStoreShellApp shell = new JettraStoreShellApp(client);
+                assertTrue(shell.executeCommand("CREATE DATABASE " + dbName + " OFF-HEAP").contains("[SUCCESS]"));
+                assertTrue(shell.executeCommand("USE " + dbName).contains("Conmutado a base de datos activa"));
+                assertTrue(shell.executeCommand("CREATE BUCKET items TYPE DOCUMENT").contains("[SUCCESS]"));
+                for (int i = 1; i <= 5; i++) {
+                    assertTrue(shell.executeCommand("INSERT INTO items ID i" + i + " JSON {\"codigo\":" + i + ",\"nombre\":\"Item" + i + "\"}")
+                            .contains("[SUCCESS]"));
+                }
+
+                System.setErr(new java.io.PrintStream(capturedErr, true, java.nio.charset.StandardCharsets.UTF_8));
+                String statsOut = shell.executeCommand("STATS");
+                assertTrue(statsOut.contains("items (5)"), statsOut);
+                String selectOut = shell.executeCommand("SELECT * FROM items");
+                assertTrue(selectOut.contains("Item1") && selectOut.contains("Item5"), selectOut);
+                shell.executeCommand("STATS");
+                shell.executeCommand("SELECT * FROM items");
+            }
+
+            String errText = capturedErr.toString(java.nio.charset.StandardCharsets.UTF_8);
+            int occurrences = errText.split("JettraStore-OffHeap page manager fallback", -1).length - 1;
+            assertTrue(occurrences <= 1, "El aviso OffHeap fallback no debe repetirse múltiples veces (ocurrencias="
+                    + occurrences + "):\n" + errText);
+        } finally {
+            System.setErr(origErr);
+            if (prevStorage == null) {
+                System.clearProperty("jettra.storage.path");
+            } else {
+                System.setProperty("jettra.storage.path", prevStorage);
+            }
+            try (JettraClient cleanup = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                cleanup.dropDatabase(dbName);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    @Test
+    @DisplayName("Debe mostrar buckets, registros, COUNT, FIND ALL, GET y SELECT desde Shell remoto en múltiples motores y case-insensitive")
+    public void testRemoteShellShowBucketsRecordsSelectFindAllCountAcrossEngines() throws Exception {
+        String dbName = "shell_vis_" + System.nanoTime();
+        java.nio.file.Path isolatedStorage = Files.createTempDirectory("jettra_shell_vis_");
+        String prevStorage = System.getProperty("jettra.storage.path");
+        try {
+            // 1. Poblar base en el servidor con DOCUMENT, KEY_VALUE y JAVA_RECORD
+            try (JettraClient setupClient = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                setupClient.getDatabase(dbName, io.jettra.store.core.StorageMode.OFF_HEAP);
+                setupClient.createBucket(dbName, "DOCUMENT", "Facturas",
+                        io.jettra.store.core.JettraBucketSchema.StructureType.NONE, java.util.List.of());
+                setupClient.insertBucketRecord(dbName, "DOCUMENT", "Facturas", "fac-1",
+                        java.util.Map.of("numero", "F-001", "total", 125.50));
+                setupClient.insertBucketRecord(dbName, "DOCUMENT", "Facturas", "fac-2",
+                        java.util.Map.of("numero", "F-002", "total", 300.00));
+
+                setupClient.createBucket(dbName, "KEY_VALUE", "Parametros",
+                        io.jettra.store.core.JettraBucketSchema.StructureType.NONE, java.util.List.of());
+                setupClient.insertBucketRecord(dbName, "KEY_VALUE", "Parametros", "iva",
+                        java.util.Map.of("clave", "iva", "valor", "7%"));
+
+                setupClient.createBucket(dbName, "JAVA_RECORD", "ClientesRec",
+                        io.jettra.store.core.JettraBucketSchema.StructureType.NONE, java.util.List.of());
+                setupClient.insertBucketRecord(dbName, "JAVA_RECORD", "ClientesRec", "cli-1",
+                        java.util.Map.of("nombre", "Acme S.A.", "activo", true));
+            }
+
+            // 2. Shell remoto con storage aislado diferente del servidor
+            System.setProperty("jettra.storage.path", isolatedStorage.toAbsolutePath().toString());
+            try (JettraClient dummy = JettraClient.connect("127.0.0.1", 59999, "admin", "admin-jettra");
+                 JettraStoreShellApp remoteShell = new JettraStoreShellApp(dummy)) {
+                assertTrue(remoteShell.executeCommand("CONNECT 127.0.0.1 " + sharedGrpcPort).contains("[CONNECTED]"));
+                assertTrue(remoteShell.executeCommand("USE " + dbName).contains("Conmutado a base de datos activa"));
+
+                String bucketsOut = remoteShell.executeCommand("SHOW BUCKETS");
+                assertTrue(bucketsOut.contains("Facturas") && bucketsOut.contains("2"), bucketsOut);
+                assertTrue(bucketsOut.contains("Parametros") && bucketsOut.contains("KEYVALUE") && bucketsOut.contains("1"), bucketsOut);
+                assertTrue(bucketsOut.contains("ClientesRec") && bucketsOut.contains("RECORDS") && bucketsOut.contains("1"), bucketsOut);
+
+                String recsDoc = remoteShell.executeCommand("SHOW RECORDS Facturas");
+                assertTrue(recsDoc.contains("F-001") && recsDoc.contains("F-002"), recsDoc);
+
+                String recsKvCaseInsensitive = remoteShell.executeCommand("SHOW RECORDS parametros");
+                assertFalse(recsKvCaseInsensitive.contains("está vacío") || recsKvCaseInsensitive.contains("[NOT FOUND]"), recsKvCaseInsensitive);
+                assertTrue(recsKvCaseInsensitive.contains("7%"), recsKvCaseInsensitive);
+
+                String recsTypedCaseInsensitive = remoteShell.executeCommand("SHOW RECORDS clientesrec");
+                assertFalse(recsTypedCaseInsensitive.contains("está vacío") || recsTypedCaseInsensitive.contains("[NOT FOUND]"), recsTypedCaseInsensitive);
+                assertTrue(recsTypedCaseInsensitive.contains("Acme S.A."), recsTypedCaseInsensitive);
+
+                String sqlOut = remoteShell.executeCommand("SELECT * FROM facturas");
+                assertTrue(sqlOut.contains("F-001") && sqlOut.contains("F-002"), sqlOut);
+
+                String findAllOut = remoteShell.executeCommand("FIND ALL FACTURAS");
+                assertTrue(findAllOut.contains("F-001") && findAllOut.contains("F-002"), findAllOut);
+
+                String getOut = remoteShell.executeCommand("GET facturas fac-1");
+                assertTrue(getOut.contains("F-001"), getOut);
+
+                String countAllOut = remoteShell.executeCommand("COUNT ALL");
+                assertTrue(countAllOut.contains("Gran Total en '" + dbName + "': 4 registro(s)"), countAllOut);
+
+                String countKvOut = remoteShell.executeCommand("COUNT parametros");
+                assertTrue(countKvOut.contains("'Parametros': 1 registro(s)"), countKvOut);
+            }
+        } finally {
+            if (prevStorage == null) {
+                System.clearProperty("jettra.storage.path");
+            } else {
+                System.setProperty("jettra.storage.path", prevStorage);
+            }
+            try (JettraClient cleanup = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                cleanup.dropDatabase(dbName);
+            } catch (Exception ignored) {}
+            try (var walk = Files.walk(isolatedStorage)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("RF-56: Consistencia extremo a extremo de STATS, Buckets, CRUD y DROP BUCKET contra el clúster")
+    public void testRf56ShellReadWriteBucketAndStatsConsistencyAgainstCluster() throws Exception {
+        String dbName = "rf56_shell_sync_" + System.nanoTime();
+        java.nio.file.Path isolatedStorageA = Files.createTempDirectory("jettra_rf56_a_");
+        java.nio.file.Path isolatedStorageB = Files.createTempDirectory("jettra_rf56_b_");
+        String prevStorage = System.getProperty("jettra.storage.path");
+        try {
+            // 1. Poblar base en el servidor con buckets, registros e índice secundario
+            try (JettraClient seedClient = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                seedClient.getDatabase(dbName, io.jettra.store.core.StorageMode.OFF_HEAP);
+                seedClient.createBucket(dbName, "DOCUMENT", "Facturas",
+                        io.jettra.store.core.JettraBucketSchema.StructureType.NONE, java.util.List.of());
+                seedClient.createBucket(dbName, "DOCUMENT", "TempDrop",
+                        io.jettra.store.core.JettraBucketSchema.StructureType.NONE, java.util.List.of());
+                seedClient.insertBucketRecord(dbName, "DOCUMENT", "Facturas", "fac-1",
+                        java.util.Map.of("numero", "F-001", "total", 100));
+                seedClient.insertBucketRecord(dbName, "DOCUMENT", "Facturas", "fac-2",
+                        java.util.Map.of("numero", "F-002", "total", 200));
+                seedClient.createIndex(dbName, "Facturas", "idx_num", "numero", "BTREE", false);
+            }
+
+            // 2. Shell A con storage aislado se conecta, ejecuta STATS y realiza operaciones CRUD + CREATE/DROP BUCKET
+            System.setProperty("jettra.storage.path", isolatedStorageA.toAbsolutePath().toString());
+            try (JettraClient dummyA = JettraClient.connect("127.0.0.1", 59999, "admin", "admin-jettra");
+                 JettraStoreShellApp shellA = new JettraStoreShellApp(dummyA)) {
+                assertTrue(shellA.executeCommand("CONNECT 127.0.0.1 " + sharedGrpcPort).contains("[CONNECTED]"));
+                assertTrue(shellA.executeCommand("LOGIN admin admin-jettra").contains("[AUTH SUCCESS]"));
+
+                String dbsOut = shellA.executeCommand("SHOW DATABASES");
+                assertTrue(dbsOut.contains("| Buckets") && dbsOut.contains(dbName), dbsOut);
+                assertFalse(dbsOut.contains("| Colecciones"), dbsOut);
+
+                assertTrue(shellA.executeCommand("USE " + dbName).contains("Conmutado a base de datos activa"));
+
+                String statsInitial = shellA.executeCommand("STATS");
+                assertTrue(statsInitial.contains("- Buckets Totales:     2"), statsInitial);
+                assertTrue(statsInitial.contains("- Registros Totales:   2"), statsInitial);
+                assertTrue(statsInitial.contains("Facturas (2)"), statsInitial);
+                assertTrue(statsInitial.contains("- Índices Secundarios: 1"), statsInitial);
+                assertFalse(statsInitial.contains("MemTable Utilizada:  0,00 KB")
+                        || statsInitial.contains("MemTable Utilizada:  0.00 KB"), statsInitial);
+
+                // Crear bucket con sintaxis TYPE, insertar case-insensitive, actualizar, eliminar registro y eliminar bucket
+                assertTrue(shellA.executeCommand("CREATE BUCKET pagos TYPE KEY_VALUE").contains("KEY_VALUE"));
+                assertTrue(shellA.executeCommand("INSERT INTO facturas ID fac-3 JSON {\"numero\":\"F-003\",\"total\":300}")
+                        .contains("[SUCCESS]"));
+                assertTrue(shellA.executeCommand("UPDATE facturas SET {\"total\":999} WHERE _id = 'fac-1'")
+                        .contains("[SUCCESS]"));
+                assertTrue(shellA.executeCommand("DELETE FROM facturas WHERE _id = 'fac-2'")
+                        .contains("[SUCCESS]"));
+                assertTrue(shellA.executeCommand("DROP BUCKET tempdrop").contains("[SUCCESS]"));
+            }
+
+            // 3. Nuevo Shell B completamente aislado valida persistencia real en el servidor
+            System.setProperty("jettra.storage.path", isolatedStorageB.toAbsolutePath().toString());
+            try (JettraClient dummyB = JettraClient.connect("127.0.0.1", 59999, "admin", "admin-jettra");
+                 JettraStoreShellApp shellB = new JettraStoreShellApp(dummyB)) {
+                assertTrue(shellB.executeCommand("CONNECT 127.0.0.1 " + sharedGrpcPort).contains("[CONNECTED]"));
+                assertTrue(shellB.executeCommand("USE " + dbName).contains("Conmutado a base de datos activa"));
+
+                String statsB = shellB.executeCommand("STATS");
+                assertTrue(statsB.contains("- Buckets Totales:     2"), statsB);
+                assertTrue(statsB.contains("- Registros Totales:   2"), statsB);
+                assertTrue(statsB.contains("Facturas (2)"), statsB);
+                assertTrue(statsB.contains("pagos (0)"), statsB);
+
+                String bucketsB = shellB.executeCommand("SHOW BUCKETS");
+                assertTrue(bucketsB.contains("Facturas") && bucketsB.contains("pagos"), bucketsB);
+                assertFalse(bucketsB.contains("TempDrop"), "Bucket eliminado no debe reaparecer: " + bucketsB);
+
+                String sqlB = shellB.executeCommand("SELECT * FROM facturas");
+                assertTrue(sqlB.contains("F-001") && sqlB.contains("999") && sqlB.contains("F-003"), sqlB);
+                assertFalse(sqlB.contains("F-002"), "Registro eliminado no debe aparecer: " + sqlB);
+            }
+        } finally {
+            if (prevStorage == null) {
+                System.clearProperty("jettra.storage.path");
+            } else {
+                System.setProperty("jettra.storage.path", prevStorage);
+            }
+            try (JettraClient cleanup = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                cleanup.dropDatabase(dbName);
+            } catch (Exception ignored) {}
+            for (var dir : java.util.List.of(isolatedStorageA, isolatedStorageB)) {
+                try (var walk = Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                        try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                    });
+                }
+            }
+        }
+    }
 }

@@ -350,8 +350,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
         }
         if (snap.primaryHost() != null && !snap.primaryHost().isBlank() && snap.primaryGrpcPort() > 0) {
-            this.currentHost = snap.primaryHost().trim();
-            this.currentPort = snap.primaryGrpcPort();
+            ResolvedEndpoint ep = resolveReachablePrimaryEndpoint(this.currentHost, this.currentPort, snap);
+            this.currentHost = ep.host();
+            this.currentPort = ep.port();
         }
     }
 
@@ -1976,6 +1977,34 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
     private volatile String currentPassword;
 
+    private record ResolvedEndpoint(String host, int port) {
+    }
+
+    private static boolean isTcpEndpointReachable(String host, int port, int timeoutMs) {
+        if (host == null || host.isBlank() || port <= 0) {
+            return false;
+        }
+        try (java.net.Socket socket = new java.net.Socket()) {
+            socket.connect(new java.net.InetSocketAddress(host.trim(), port), Math.max(100, timeoutMs));
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private ResolvedEndpoint resolveReachablePrimaryEndpoint(
+            String fallbackHost, int fallbackPort, JettraClient.PrimaryClusterStatusSnapshot snap) {
+        if (snap != null && snap.primaryHost() != null && !snap.primaryHost().isBlank() && snap.primaryGrpcPort() > 0) {
+            String candidateHost = snap.primaryHost().trim();
+            int candidatePort = snap.primaryGrpcPort();
+            if ((candidateHost.equals(fallbackHost) && candidatePort == fallbackPort)
+                    || isTcpEndpointReachable(candidateHost, candidatePort, 350)) {
+                return new ResolvedEndpoint(candidateHost, candidatePort);
+            }
+        }
+        return new ResolvedEndpoint(fallbackHost, fallbackPort);
+    }
+
     // --- 1. Conexión y Autenticación ---
     public boolean connectAndLogin(String host, int port, String user, String pass) {
         try {
@@ -1985,11 +2014,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     List.of(targetHost + ":" + targetPort), 500, 900);
             if (primarySnap != null) {
                 this.latestPrimaryClusterStatus = primarySnap;
-                if (primarySnap.primaryHost() != null && !primarySnap.primaryHost().isBlank()
-                        && primarySnap.primaryGrpcPort() > 0) {
-                    targetHost = primarySnap.primaryHost().trim();
-                    targetPort = primarySnap.primaryGrpcPort();
-                }
+                ResolvedEndpoint ep = resolveReachablePrimaryEndpoint(targetHost, targetPort, primarySnap);
+                targetHost = ep.host();
+                targetPort = ep.port();
             }
             this.currentHost = targetHost;
             this.currentPort = targetPort;
@@ -2108,12 +2135,10 @@ public final class JettraStoreShellApp implements AutoCloseable {
             this.latestPrimaryClusterStatus = snap;
         }
 
-        String targetHost = snap != null && snap.primaryHost() != null && !snap.primaryHost().isBlank()
-                ? snap.primaryHost().trim()
-                : parsedEndpoints.get(0).host();
-        int targetPort = snap != null && snap.primaryGrpcPort() > 0
-                ? snap.primaryGrpcPort()
-                : parsedEndpoints.get(0).port();
+        ResolvedEndpoint resolved = resolveReachablePrimaryEndpoint(
+                parsedEndpoints.get(0).host(), parsedEndpoints.get(0).port(), snap);
+        String targetHost = resolved.host();
+        int targetPort = resolved.port();
 
         this.currentHost = targetHost;
         this.currentPort = targetPort;
@@ -2178,10 +2203,11 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 this.currentHost = eps.get(0).host();
                 this.currentPort = eps.get(0).port();
                 var snap = JettraClient.fetchPrimaryClusterStatus(List.of(normalized), 400, 700);
-                if (snap != null && snap.primaryHost() != null && !snap.primaryHost().isBlank() && snap.primaryGrpcPort() > 0) {
+                if (snap != null) {
                     this.latestPrimaryClusterStatus = snap;
-                    this.currentHost = snap.primaryHost();
-                    this.currentPort = snap.primaryGrpcPort();
+                    ResolvedEndpoint resolved = resolveReachablePrimaryEndpoint(this.currentHost, this.currentPort, snap);
+                    this.currentHost = resolved.host();
+                    this.currentPort = resolved.port();
                 }
                 rebindClientEndpoint(this.currentHost, this.currentPort);
                 if (saveFlag) {
@@ -2887,21 +2913,21 @@ public final class JettraStoreShellApp implements AutoCloseable {
     }
 
     private String handleCreateBucketCommand(String command) {
-        // Sintaxis: CREATE BUCKET <name> [ENGINE <engineType>] [STRUCTURE NONE|DEFINED
+        // Sintaxis: CREATE BUCKET <name> [ENGINE|TYPE <engineType>] [STRUCTURE NONE|DEFINED
         // <json_attributes>]
         String rest = command.substring("CREATE BUCKET ".length()).trim();
         if (rest.isBlank()) {
             return "[ERROR] Uso: CREATE BUCKET <nombre> [ENGINE DOCUMENT|JAVA_RECORD|KEY_VALUE|VECTOR|GRAPH|TIMESERIES|COLUMNAR|GEOSPATIAL] [STRUCTURE NONE|DEFINED <json_atributos>]";
         }
-        String bucketName = rest.split("\\s+")[0].trim();
+        String bucketName = cleanQuotes(rest.split("\\s+")[0].trim());
         String engineType = "DOCUMENT";
         String structure = "NONE";
         String attrsJson = "[]";
 
-        java.util.regex.Matcher engM = java.util.regex.Pattern.compile("(?i)\\bENGINE\\s+([A-Za-z0-9_\\-]+)")
+        java.util.regex.Matcher engM = java.util.regex.Pattern.compile("(?i)\\b(?:ENGINE|TYPE)\\s+([A-Za-z0-9_\\-]+)")
                 .matcher(rest);
         if (engM.find()) {
-            engineType = engM.group(1).trim();
+            engineType = io.jettra.store.core.JettraBucketSchema.normalizeEngineType(engM.group(1).trim());
         }
         java.util.regex.Matcher stM = java.util.regex.Pattern
                 .compile("(?i)\\bSTRUCTURE\\s+(NONE|DEFINED)(?:\\s+(\\[.*\\]))?").matcher(rest);
@@ -2912,7 +2938,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
         }
         try {
-            var meta = client.createBucket(resolveActiveDb(), engineType, bucketName, structure, attrsJson);
+            String activeDb = resolveActiveDb();
+            getSyncedDatabase(activeDb);
+            var meta = client.createBucket(activeDb, engineType, bucketName, structure, attrsJson);
             return String.format(
                     "[SUCCESS] Bucket '%s' creado en DB '%s' | Engine: %s | Estructura: %s (%d atributo(s)).",
                     meta.bucketName(), meta.databaseName(), meta.engineType(), meta.structureType(),
@@ -2953,17 +2981,32 @@ public final class JettraStoreShellApp implements AutoCloseable {
         return sb.toString();
     }
 
+    private String executeDropBucket(String bucketName, String explicitEngine) {
+        if (bucketName == null || bucketName.isBlank()) {
+            return "[ERROR] Nombre de bucket requerido.";
+        }
+        String dbName = resolveActiveDb();
+        JettraDatabase db = getSyncedDatabase(dbName);
+        String resolvedName = db != null ? db.resolveDocumentBucketName(bucketName) : bucketName;
+        var meta = db != null ? db.findBucketMetadata(resolvedName) : null;
+        String effectiveEngine = (explicitEngine != null && !explicitEngine.isBlank())
+                ? io.jettra.store.core.JettraBucketSchema.normalizeEngineType(explicitEngine)
+                : (meta != null ? meta.engineType() : "DOCUMENT");
+        boolean ok = client.dropBucket(dbName, effectiveEngine, resolvedName);
+        return ok ? String.format("[SUCCESS] Bucket '%s' eliminado de la base de datos '%s'.", resolvedName, dbName)
+                : String.format("[WARN] Bucket '%s' no encontrado en '%s'.", bucketName, dbName);
+    }
+
     private String handleDropBucketCommand(String command) {
         String rest = command.substring("DROP BUCKET ".length()).trim();
         if (rest.isBlank())
             return "[ERROR] Uso: DROP BUCKET <nombre> [ENGINE <engineType>]";
         String[] parts = rest.split("\\s+");
-        String bucketName = parts[0].trim();
-        String engineType = (parts.length >= 3 && "ENGINE".equalsIgnoreCase(parts[1])) ? parts[2].trim() : "DOCUMENT";
-        String dbName = resolveActiveDb();
-        boolean ok = client.dropBucket(dbName, engineType, bucketName);
-        return ok ? String.format("[SUCCESS] Bucket '%s' eliminado de la base de datos '%s'.", bucketName, dbName)
-                : String.format("[WARN] Bucket '%s' no encontrado en '%s'.", bucketName, dbName);
+        String bucketName = cleanQuotes(parts[0]);
+        String engineType = (parts.length >= 3 && ("ENGINE".equalsIgnoreCase(parts[1]) || "TYPE".equalsIgnoreCase(parts[1])))
+                ? parts[2].trim()
+                : null;
+        return executeDropBucket(bucketName, engineType);
     }
 
     private String handleInsertBucketRecordCommand(String command) {
@@ -2997,9 +3040,12 @@ public final class JettraStoreShellApp implements AutoCloseable {
             } else {
                 return "[VALIDATION ERROR] El registro debe ser un objeto JSON válido {...}.";
             }
-            var meta = client.getDatabase(dbName).findBucketMetadata(bucketName);
+            JettraDatabase db = getSyncedDatabase(dbName);
+            var meta = db != null ? db.findBucketMetadata(bucketName) : null;
+            String resolvedBucket = meta != null ? meta.bucketName()
+                    : (db != null ? db.resolveDocumentBucketName(bucketName) : bucketName);
             String engineType = meta != null ? meta.engineType() : "DOCUMENT";
-            String assignedId = client.insertBucketRecord(dbName, engineType, bucketName, customId, record);
+            String assignedId = client.insertBucketRecord(dbName, engineType, resolvedBucket, customId, record);
             return String.format("[SUCCESS] Registro con JettraId '%s' insertado y validado en bucket '%s' (%s).",
                     assignedId, bucketName, engineType);
         } catch (IllegalStateException pkEx) {
@@ -3527,7 +3573,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
         StringBuilder sb = new StringBuilder();
         sb.append("+------------------------------------+----------+-------------+----------------+\n");
-        sb.append("| Base de Datos                      | Tipo     | Colecciones | Estado         |\n");
+        sb.append("| Base de Datos                      | Tipo     | Buckets     | Estado         |\n");
         sb.append("+------------------------------------+----------+-------------+----------------+\n");
         for (String db : dbs) {
             int colCount;
@@ -3755,11 +3801,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
         }
 
-        java.util.function.ToLongFunction<String> docCount = name -> db.getDocumentEngine(name).count();
+        java.util.function.ToLongFunction<String> docCount = name -> {
+            var de = db.getDocumentEngineIfPresent(name);
+            return de != null ? de.count() : 0L;
+        };
         long totalRecords = 0L;
         for (String bName : db.getAllBucketNames()) {
             long nativeCount = db.getRecordCount(bName);
-            long dCount = db.getDocumentEngineNames().contains(bName) ? db.getDocumentEngine(bName).count() : 0L;
+            long dCount = docCount.applyAsLong(bName);
             String decl = declaredEngineByBucket.get(bName.toLowerCase(Locale.ROOT));
             if (decl != null && !"DOCUMENT".equals(decl) && !"OBJECT".equals(decl) && dCount > 0 && nativeCount >= dCount) {
                 totalRecords += Math.max(db.getRecordCountExceptDocument(bName), dCount);
@@ -3785,23 +3834,16 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 """, currentDatabase, db.getAllBucketNames().size(),
                 Math.max(totalRecords, db.getAllRecordCount()),
                 formatEngineBucketList(docNames, docCount),
-                formatEngineBucketList(kvNames, name -> Math.max(db.getKeyValueEngine(name).size(),
-                        db.getDocumentEngineNames().contains(name) ? docCount.applyAsLong(name) : 0L)),
-                formatEngineBucketList(vecNames, name -> Math.max(db.getVectorEngine(name, 3).size(),
-                        db.getDocumentEngineNames().contains(name) ? docCount.applyAsLong(name) : 0L)),
-                formatEngineBucketList(graphNames, name -> Math.max(db.getGraphEngine(name).size(),
-                        db.getDocumentEngineNames().contains(name) ? docCount.applyAsLong(name) : 0L)),
-                formatEngineBucketList(tsNames, name -> Math.max(db.getTimeSeriesEngine(name).size(),
-                        db.getDocumentEngineNames().contains(name) ? docCount.applyAsLong(name) : 0L)),
-                formatEngineBucketList(geoNames, name -> Math.max(db.getGeospatialEngine(name).size(),
-                        db.getDocumentEngineNames().contains(name) ? docCount.applyAsLong(name) : 0L)),
-                formatEngineBucketList(colNames, name -> Math.max(db.getColumnarEngine(name).size(),
-                        db.getDocumentEngineNames().contains(name) ? docCount.applyAsLong(name) : 0L)),
+                formatEngineBucketList(kvNames, name -> Math.max(db.getKeyValueEngine(name).size(), docCount.applyAsLong(name))),
+                formatEngineBucketList(vecNames, name -> Math.max(db.getVectorEngine(name, 3).size(), docCount.applyAsLong(name))),
+                formatEngineBucketList(graphNames, name -> Math.max(db.getGraphEngine(name).size(), docCount.applyAsLong(name))),
+                formatEngineBucketList(tsNames, name -> Math.max(db.getTimeSeriesEngine(name).size(), docCount.applyAsLong(name))),
+                formatEngineBucketList(geoNames, name -> Math.max(db.getGeospatialEngine(name).size(), docCount.applyAsLong(name))),
+                formatEngineBucketList(colNames, name -> Math.max(db.getColumnarEngine(name).size(), docCount.applyAsLong(name))),
                 formatEngineBucketList(recNames, name -> {
                     var rec = db.getRecordsEngine(name);
                     long rCount = rec != null ? rec.count() : 0L;
-                    long dCount = db.getDocumentEngineNames().contains(name) ? docCount.applyAsLong(name) : 0L;
-                    return Math.max(rCount, dCount);
+                    return Math.max(rCount, docCount.applyAsLong(name));
                 }),
                 db.getIndexManager().listIndexes(null).size(),
                 (db.getEffectiveMemTableUsedBytes() / 1024.0));
@@ -3848,9 +3890,15 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
             boolean unique = tail.contains("UNIQUE");
 
-            JettraDatabase db = client.getDatabase(currentDatabase);
-            var info = db.getIndexManager().createIndex(col, indexName, field, type, unique, db.getDocumentEngine(col));
-            client.replicateCreateIndex(currentDatabase, col, indexName, field, type, unique);
+            String activeDb = resolveActiveDb();
+            JettraDatabase db = getSyncedDatabase(activeDb);
+            if (db == null) {
+                return "[ERROR] No se pudo acceder a la base de datos '" + activeDb + "'.";
+            }
+            String resolvedCol = db.resolveDocumentBucketName(col);
+            var info = db.getIndexManager().createIndex(resolvedCol, indexName, field, type, unique,
+                    db.getDocumentEngine(resolvedCol));
+            client.replicateCreateIndex(activeDb, resolvedCol, indexName, field, type, unique);
             return String.format("[SUCCESS] Índice '%s' creado sobre '%s'(%s) tipo %s (Entradas indexadas: %d).",
                     info.name(), info.bucket(), info.field(), info.type(), info.entriesCount());
         } catch (UnsupportedOperationException e) {
@@ -3864,13 +3912,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
         String clean = cleanQuotes(command.substring("DROP INDEX ".length()).trim());
         String indexName = clean.split("\\s+")[0];
         try {
-            JettraDatabase db = client.getDatabase(currentDatabase);
-            boolean ok = db.getIndexManager().dropIndex(indexName);
+            String activeDb = resolveActiveDb();
+            JettraDatabase db = getSyncedDatabase(activeDb);
+            boolean ok = db != null && db.getIndexManager().dropIndex(indexName);
             if (ok) {
-                client.replicateDropIndex(currentDatabase, indexName);
+                client.replicateDropIndex(activeDb, indexName);
             }
             return ok ? "[SUCCESS] Índice '" + indexName + "' eliminado correctamente."
-                    : "[WARN] El índice '" + indexName + "' no existe en la base de datos '" + currentDatabase + "'.";
+                    : "[WARN] El índice '" + indexName + "' no existe en la base de datos '" + activeDb + "'.";
         } catch (UnsupportedOperationException e) {
             return "[ERROR] " + e.getMessage();
         }
@@ -3880,8 +3929,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
         String clean = cleanQuotes(
                 command.replaceAll("(?i)^(ALTER INDEX|REINDEX)\\s+", "").replaceAll("(?i)REBUILD", "").trim());
         String indexName = clean.split("\\s+")[0];
-        JettraDatabase db = client.getDatabase(currentDatabase);
-        var info = db.getIndexManager().getIndex(indexName);
+        JettraDatabase db = getSyncedDatabase(resolveActiveDb());
+        var info = db != null ? db.getIndexManager().getIndex(indexName) : null;
         if (info == null)
             return "[ERROR] Índice '" + indexName + "' no encontrado.";
 
@@ -3895,20 +3944,25 @@ public final class JettraStoreShellApp implements AutoCloseable {
         if (command.toUpperCase().contains(" ON ")) {
             col = cleanQuotes(command.substring(command.toUpperCase().indexOf(" ON ") + 4).trim());
         }
-        JettraDatabase db = client.getDatabase(currentDatabase);
-        List<JettraIndexManager.IndexInfo> list = db.getIndexManager().listIndexes(col);
+        String activeDb = resolveActiveDb();
+        JettraDatabase db = getSyncedDatabase(activeDb);
+        if (db == null) {
+            return "[ERROR] No se pudo acceder a la base de datos '" + activeDb + "'.";
+        }
+        String resolvedCol = col != null ? db.resolveDocumentBucketName(col) : null;
+        List<JettraIndexManager.IndexInfo> list = db.getIndexManager().listIndexes(resolvedCol);
 
         if (list.isEmpty()) {
-            return "[INFO] No se encontraron índices en '" + currentDatabase + "'"
-                    + (col != null ? " para la colección '" + col + "'." : ".");
+            return "[INFO] No se encontraron índices en '" + activeDb + "'"
+                    + (col != null ? " para el bucket '" + col + "'." : ".");
         }
 
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format("=== ÍNDICES DE BASE DE DATOS: '%s' ===\n", currentDatabase));
+        sb.append(String.format("=== ÍNDICES DE BASE DE DATOS: '%s' ===\n", activeDb));
         sb.append(
                 "+----------------------+----------------------+----------------------+--------+--------+----------+\n");
         sb.append(
-                "| Nombre de Índice     | Colección            | Campo Indexado       | Tipo   | Único  | Entradas |\n");
+                "| Nombre de Índice     | Bucket               | Campo Indexado       | Tipo   | Único  | Entradas |\n");
         sb.append(
                 "+----------------------+----------------------+----------------------+--------+--------+----------+\n");
         for (var idx : list) {
@@ -4400,6 +4454,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             clean = clean.substring(9).trim();
 
         long start = System.currentTimeMillis();
+        getSyncedDatabase(currentDatabase);
         JettraQLProcessor.JQLResult res = client.jql(currentDatabase, clean);
         long elapsed = System.currentTimeMillis() - start;
 
@@ -4420,6 +4475,38 @@ public final class JettraStoreShellApp implements AutoCloseable {
     }
 
     // --- 10. CRUD de Documentos ---
+    private String insertRecordIntoResolvedBucket(String activeDb, String requestedCol, String customId,
+            Map<String, Object> data) {
+        JettraDatabase db = getSyncedDatabase(activeDb);
+        if (db == null) {
+            return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", activeDb);
+        }
+        String resolvedCol = db.resolveDocumentBucketName(requestedCol);
+        var meta = db.findBucketMetadata(resolvedCol);
+        String targetBucket = meta != null ? meta.bucketName() : resolvedCol;
+        String assignedId = (customId != null && !customId.isBlank())
+                ? customId
+                : io.jettra.store.core.JettraId.generate(activeDb, targetBucket).toHexString();
+        if (meta != null) {
+            assignedId = client.insertBucketRecord(activeDb, meta.engineType(), targetBucket, assignedId, data);
+        } else {
+            db.getDocumentEngine(targetBucket).insertStrict(assignedId, data);
+            db.getIndexManager().onDocumentInsert(targetBucket, assignedId, data);
+            db.saveToDisk();
+            Map<String, Object> persisted = db.getDocumentEngine(targetBucket).findById(assignedId);
+            client.replicatePutDocument(activeDb, targetBucket, assignedId, persisted != null ? persisted : data);
+            client.getVersionManager().recordVersion(
+                    activeDb, targetBucket, assignedId,
+                    VersionOperation.CREATE,
+                    persisted != null ? persisted : data,
+                    currentUser,
+                    "Inserción desde JettraStoreShell",
+                    null);
+        }
+        return String.format("[SUCCESS] Registro con _id '%s' (JettraId) insertado en el bucket '%s'.",
+                assignedId, targetBucket);
+    }
+
     private String handleInsert(String command) {
         try {
             String after = command.substring("INSERT INTO ".length()).trim();
@@ -4437,27 +4524,11 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 }
                 String jsonPart = after.substring(jsonIdx + 6).trim();
                 Map<String, Object> data = parseJsonOrKeyValues(jsonPart);
-                String assignedId = (id != null && !id.isBlank())
-                        ? id
-                        : io.jettra.store.core.JettraId.generate(resolveActiveDb(), col).toHexString();
-                JettraDatabase db = client.getDatabase(resolveActiveDb());
-                db.getDocumentEngine(col).insertStrict(assignedId, data);
-                db.getIndexManager().onDocumentInsert(col, assignedId, data);
-                db.saveToDisk();
-                client.replicatePutDocument(resolveActiveDb(), col, assignedId, data);
-                Map<String, Object> persisted = db.getDocumentEngine(col).findById(assignedId);
-                client.getVersionManager().recordVersion(
-                        resolveActiveDb(), col, assignedId,
-                        VersionOperation.CREATE,
-                        persisted != null ? persisted : data,
-                        currentUser,
-                        "Inserción desde JettraStoreShell",
-                        null);
-                return String.format("[SUCCESS] Registro con _id '%s' (JettraId) insertado en el bucket '%s'.", assignedId, col);
+                return insertRecordIntoResolvedBucket(resolveActiveDb(), col, id, data);
             }
             int valIdx = after.toUpperCase().indexOf(" VALUES");
             if (valIdx != -1) {
-                String col = after.substring(0, valIdx).trim();
+                String col = cleanQuotes(after.substring(0, valIdx).trim());
                 String rawVals = after.substring(valIdx + 7).trim();
                 if (rawVals.startsWith("(") && rawVals.endsWith(")")) {
                     rawVals = rawVals.substring(1, rawVals.length() - 1).trim();
@@ -4466,34 +4537,17 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 String jsonPart;
                 String stripped = cleanQuotes(rawVals);
                 if (stripped.startsWith("{") && stripped.endsWith("}")) {
-                    id = io.jettra.store.core.JettraId.generate(resolveActiveDb(), col).toHexString();
+                    id = null;
                     jsonPart = stripped;
                 } else {
                     String[] parts = rawVals.split(",", 2);
                     id = cleanQuotes(parts[0]);
-                    if (id.isBlank()) {
-                        id = io.jettra.store.core.JettraId.generate(resolveActiveDb(), col).toHexString();
-                    }
                     jsonPart = parts.length > 1 ? parts[1].trim() : "{}";
                 }
                 Map<String, Object> data = parseJsonOrKeyValues(jsonPart);
-
-                JettraDatabase db = client.getDatabase(resolveActiveDb());
-                db.getDocumentEngine(col).insertStrict(id, data);
-                db.getIndexManager().onDocumentInsert(col, id, data);
-                db.saveToDisk();
-                client.replicatePutDocument(resolveActiveDb(), col, id, data);
-                Map<String, Object> persisted = db.getDocumentEngine(col).findById(id);
-                client.getVersionManager().recordVersion(
-                        resolveActiveDb(), col, id,
-                        VersionOperation.CREATE,
-                        persisted != null ? persisted : data,
-                        currentUser,
-                        "Inserción desde JettraStoreShell",
-                        null);
-                return String.format("[SUCCESS] Registro con _id '%s' (JettraId) insertado en el bucket '%s'.", id, col);
+                return insertRecordIntoResolvedBucket(resolveActiveDb(), col, id, data);
             }
-        } catch (UnsupportedOperationException | IllegalStateException e) {
+        } catch (UnsupportedOperationException | IllegalStateException | IllegalArgumentException e) {
             return "[ERROR] " + e.getMessage();
         } catch (Exception ignored) {
         }
@@ -4501,15 +4555,23 @@ public final class JettraStoreShellApp implements AutoCloseable {
     }
 
     private String handleGetRecord(String command) {
+        if (currentDatabase == null || currentDatabase.isBlank()) {
+            return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
+        }
         String clean = command.replaceAll("(?i)^(GET|FIND ONE|FIND BY ID)\\s+", "").trim();
         String[] parts = clean.split("\\s+");
         if (parts.length < 2)
             return "[ERROR] Uso: GET <colección> <id>";
-        String colName = parts[0].trim();
+        String colName = cleanQuotes(parts[0]);
         String id = cleanQuotes(parts[1]);
 
-        JettraDatabase db = client.getDatabase(currentDatabase);
-        Map<String, Object> doc = db.getDocumentEngine(colName).findById(id);
+        JettraDatabase db = getSyncedDatabase(currentDatabase);
+        if (db == null) {
+            return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", currentDatabase);
+        }
+        String resolvedCol = db.resolveDocumentBucketName(colName);
+        var docEng = db.getDocumentEngineIfPresent(resolvedCol);
+        Map<String, Object> doc = docEng != null ? docEng.findById(id) : null;
         if (doc == null) {
             return String.format("[NOT FOUND] No se encontró el registro con _id '%s' en el bucket '%s'.", id,
                     colName);
@@ -4530,6 +4592,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
     }
 
     private String handleFindAll(String command) {
+        if (currentDatabase == null || currentDatabase.isBlank()) {
+            return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
+        }
         String clean = command.replaceAll("(?i)^(FIND ALL|SCAN)\\s+", "").trim();
         String[] parts = clean.split("\\s+");
         if (parts.length < 1 || parts[0].isBlank())
@@ -4547,14 +4612,18 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         JettraDatabase db = getSyncedDatabase(currentDatabase);
-        var docEngine = db.getDocumentEngine(colName);
+        if (db == null) {
+            return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", currentDatabase);
+        }
+        String resolvedCol = db.resolveDocumentBucketName(colName);
+        var docEngine = db.getDocumentEngineIfPresent(resolvedCol);
         if (docEngine == null || docEngine.isEmpty()) {
             return String.format("[INFO] El bucket '%s' está vacío.", colName);
         }
 
         StringBuilder sb = new StringBuilder();
         sb.append(String.format("--- BUCKET '%s' (Mostrando %d de %d registros) ---\n",
-                colName, Math.min((int) docEngine.count(), limit), docEngine.count()));
+                resolvedCol, Math.min((int) docEngine.count(), limit), docEngine.count()));
         int count = 0;
         for (Map<String, Object> doc : docEngine) {
             if (++count > limit)
@@ -4582,21 +4651,29 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
                 if (id != null) {
                     String activeDb = resolveActiveDb();
-                    JettraDatabase db = client.getDatabase(activeDb);
-                    db.getDocumentEngine(col).update(id, updates);
+                    JettraDatabase db = getSyncedDatabase(activeDb);
+                    if (db == null) {
+                        return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", activeDb);
+                    }
+                    String resolvedCol = db.resolveDocumentBucketName(col);
+                    var docEngine = db.getDocumentEngineIfPresent(resolvedCol);
+                    if (docEngine == null || docEngine.findById(id) == null) {
+                        return String.format("[NOT FOUND] No se encontró el registro con _id '%s' en '%s'.", id, col);
+                    }
+                    docEngine.update(id, updates);
                     db.saveToDisk();
-                    Map<String, Object> full = db.getDocumentEngine(col).findById(id);
+                    Map<String, Object> full = docEngine.findById(id);
                     if (full != null) {
-                        client.replicatePutDocument(activeDb, col, id, full);
+                        client.replicatePutDocument(activeDb, resolvedCol, id, full);
                         client.getVersionManager().recordVersion(
-                                activeDb, col, id,
+                                activeDb, resolvedCol, id,
                                 VersionOperation.UPDATE,
                                 full,
                                 currentUser,
                                 "Actualización desde JettraStoreShell",
                                 null);
                     }
-                    return String.format("[SUCCESS] Registro con _id '%s' actualizado en '%s'.", id, col);
+                    return String.format("[SUCCESS] Registro con _id '%s' actualizado en '%s'.", id, resolvedCol);
                 }
             }
         } catch (UnsupportedOperationException e) {
@@ -4604,6 +4681,36 @@ public final class JettraStoreShellApp implements AutoCloseable {
         } catch (Exception ignored) {
         }
         return "[ERROR] Formato inválido. Uso: UPDATE <colección> SET {campo:valor} WHERE _id = '<id>'";
+    }
+
+    private String deleteRecordFromResolvedBucket(String col, String id) {
+        String activeDb = resolveActiveDb();
+        JettraDatabase db = getSyncedDatabase(activeDb);
+        if (db == null) {
+            return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", activeDb);
+        }
+        String resolvedCol = db.resolveDocumentBucketName(col);
+        var docEngine = db.getDocumentEngineIfPresent(resolvedCol);
+        if (docEngine == null) {
+            return String.format("[WARN] No se encontró el registro con _id '%s' para eliminar.", id);
+        }
+        Map<String, Object> beforeDelete = docEngine.findById(id);
+        boolean deleted = docEngine.delete(id);
+        if (deleted) {
+            db.getIndexManager().onDocumentDelete(resolvedCol, id, null);
+            db.saveToDisk();
+            client.replicateDeleteDocument(activeDb, resolvedCol, id);
+            client.getVersionManager().recordVersion(
+                    activeDb, resolvedCol, id,
+                    VersionOperation.DELETE,
+                    beforeDelete != null ? beforeDelete : Collections.emptyMap(),
+                    currentUser,
+                    "Eliminación desde JettraStoreShell",
+                    null);
+        }
+        return deleted
+                ? String.format("[SUCCESS] Registro con _id '%s' eliminado de '%s'.", id, resolvedCol)
+                : String.format("[WARN] No se encontró el registro con _id '%s' para eliminar.", id);
     }
 
     private String handleDeleteRecord(String command) {
@@ -4615,51 +4722,12 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 String whereClause = clean.substring(whereIdx + 7).trim();
                 String[] kv = whereClause.split("=");
                 if (kv.length == 2) {
-                    String id = cleanQuotes(kv[1].trim());
-                    String activeDb = resolveActiveDb();
-                    JettraDatabase db = client.getDatabase(activeDb);
-                    Map<String, Object> beforeDelete = db.getDocumentEngine(col).findById(id);
-                    boolean deleted = db.getDocumentEngine(col).delete(id);
-                    db.getIndexManager().onDocumentDelete(col, id, null);
-                    db.saveToDisk();
-                    if (deleted) {
-                        client.replicateDeleteDocument(activeDb, col, id);
-                        client.getVersionManager().recordVersion(
-                                activeDb, col, id,
-                                VersionOperation.DELETE,
-                                beforeDelete != null ? beforeDelete : Collections.emptyMap(),
-                                currentUser,
-                                "Eliminación desde JettraStoreShell",
-                                null);
-                    }
-                    return deleted
-                            ? String.format("[SUCCESS] Registro con _id '%s' eliminado de '%s'.", id, col)
-                            : String.format("[WARN] No se encontró el registro con _id '%s' para eliminar.", id);
+                    return deleteRecordFromResolvedBucket(col, cleanQuotes(kv[1].trim()));
                 }
             } else {
                 String[] parts = clean.split("\\s+");
                 if (parts.length >= 2) {
-                    String col = cleanQuotes(parts[0]);
-                    String id = cleanQuotes(parts[1]);
-                    String activeDb = resolveActiveDb();
-                    JettraDatabase db = client.getDatabase(activeDb);
-                    Map<String, Object> beforeDelete = db.getDocumentEngine(col).findById(id);
-                    boolean deleted = db.getDocumentEngine(col).delete(id);
-                    db.getIndexManager().onDocumentDelete(col, id, null);
-                    db.saveToDisk();
-                    if (deleted) {
-                        client.replicateDeleteDocument(activeDb, col, id);
-                        client.getVersionManager().recordVersion(
-                                activeDb, col, id,
-                                VersionOperation.DELETE,
-                                beforeDelete != null ? beforeDelete : Collections.emptyMap(),
-                                currentUser,
-                                "Eliminación desde JettraStoreShell",
-                                null);
-                    }
-                    return deleted
-                            ? String.format("[SUCCESS] Registro con _id '%s' eliminado de '%s'.", id, col)
-                            : String.format("[WARN] No se encontró el registro con _id '%s' para eliminar.", id);
+                    return deleteRecordFromResolvedBucket(cleanQuotes(parts[0]), cleanQuotes(parts[1]));
                 }
             }
         } catch (UnsupportedOperationException e) {
@@ -5670,95 +5738,125 @@ public final class JettraStoreShellApp implements AutoCloseable {
         String bucketName = cleanQuotes(parts[2]);
         String type = "DOCUMENT";
         for (int i = 3; i < parts.length - 1; i++) {
-            if ("TYPE".equalsIgnoreCase(parts[i])) {
+            if ("TYPE".equalsIgnoreCase(parts[i]) || "ENGINE".equalsIgnoreCase(parts[i])) {
                 type = parts[i + 1].toUpperCase();
             }
         }
-
-        JettraDatabase db = client.getDatabase(currentDatabase);
-        switch (type) {
-            case "VECTOR" -> db.getVectorEngine(bucketName, 3);
-            case "GRAPH" -> db.getGraphEngine(bucketName);
-            case "TIMESERIES", "TIME_SERIES" -> db.getTimeSeriesEngine(bucketName);
-            case "KEYVALUE", "KEY_VALUE", "KV" -> db.getKeyValueEngine(bucketName);
-            case "COLUMNAR" -> db.getColumnarEngine(bucketName);
-            case "GEOSPATIAL", "GEO" -> db.getGeospatialEngine(bucketName);
-            case "JAVA_RECORD", "JAVARECORD", "RECORD", "RECORDS" -> db.getRecordsEngine(bucketName);
-            default -> db.getDocumentEngine(bucketName);
-        }
+        String activeDb = resolveActiveDb();
+        String normType = io.jettra.store.core.JettraBucketSchema.normalizeEngineType(type);
+        getSyncedDatabase(activeDb);
+        var meta = client.createBucket(activeDb, normType, bucketName,
+                io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
         return String.format("[SUCCESS] Bucket '%s' creado en el motor '%s' en base de datos '%s'.",
-                bucketName, type, currentDatabase);
+                meta.bucketName(), meta.engineType(), activeDb);
     }
 
     // --- Control de Buckets / Units, Conteo y Visualización de Registros ---
+    private record BucketInventoryRow(String engine, String unitType, String name, long count, String status) {
+    }
+
+    private List<BucketInventoryRow> collectBucketInventory(JettraDatabase db) {
+        Set<String> docNames = new java.util.TreeSet<>(db.getDocumentEngineNames());
+        Set<String> kvNames = new java.util.TreeSet<>(db.getKeyValueEngineNames());
+        Set<String> vecNames = new java.util.TreeSet<>(db.getVectorEngineNames());
+        Set<String> graphNames = new java.util.TreeSet<>(db.getGraphEngineNames());
+        Set<String> tsNames = new java.util.TreeSet<>(db.getTimeSeriesEngineNames());
+        Set<String> geoNames = new java.util.TreeSet<>(db.getGeospatialEngineNames());
+        Set<String> colNames = new java.util.TreeSet<>(db.getColumnarEngineNames());
+        Set<String> recNames = new java.util.TreeSet<>(db.getRecordsEngineNames());
+
+        for (var bm : db.listBuckets()) {
+            if (bm == null || bm.bucketName() == null || bm.bucketName().isBlank()) continue;
+            String bName = bm.bucketName().trim();
+            String norm = io.jettra.store.core.JettraBucketSchema.normalizeEngineType(bm.engineType());
+            String docMatch = JettraDatabase.resolveExistingEngineName(docNames, bName);
+            switch (norm) {
+                case "KEY_VALUE" -> { kvNames.add(bName); if (docMatch != null) docNames.remove(docMatch); }
+                case "VECTOR" -> { vecNames.add(bName); if (docMatch != null) docNames.remove(docMatch); }
+                case "GRAPH" -> { graphNames.add(bName); if (docMatch != null) docNames.remove(docMatch); }
+                case "TIMESERIES" -> { tsNames.add(bName); if (docMatch != null) docNames.remove(docMatch); }
+                case "GEOSPATIAL" -> { geoNames.add(bName); if (docMatch != null) docNames.remove(docMatch); }
+                case "COLUMNAR" -> { colNames.add(bName); if (docMatch != null) docNames.remove(docMatch); }
+                case "JAVA_RECORD" -> { recNames.add(bName); if (docMatch != null) docNames.remove(docMatch); }
+                default -> { if (docMatch == null) docNames.add(bName); }
+            }
+        }
+
+        List<BucketInventoryRow> rows = new ArrayList<>();
+        for (String bucket : docNames) {
+            var de = db.getDocumentEngineIfPresent(bucket);
+            rows.add(new BucketInventoryRow("DOCUMENT", "Bucket", bucket, de != null ? de.count() : 0L, "ACTIVE (In-Memory)"));
+        }
+        for (String col : vecNames) {
+            var vEng = db.getVectorEngine(col, 3);
+            var de = db.getDocumentEngineIfPresent(col);
+            long count = Math.max(vEng.size(), de != null ? de.count() : 0L);
+            rows.add(new BucketInventoryRow("VECTOR", "Vector Index [" + vEng.getDimensions() + "d]", col, count, "INDEXED (HNSW)"));
+        }
+        for (String col : graphNames) {
+            var gEng = db.getGraphEngine(col);
+            var de = db.getDocumentEngineIfPresent(col);
+            long count = Math.max(gEng.size(), de != null ? de.count() : 0L);
+            rows.add(new BucketInventoryRow("GRAPH", "Property Graph", col, count, "TOPOLOGY (In-Memory)"));
+        }
+        for (String col : tsNames) {
+            var ts = db.getTimeSeriesEngine(col);
+            var de = db.getDocumentEngineIfPresent(col);
+            long count = Math.max(ts.size(), de != null ? de.count() : 0L);
+            rows.add(new BucketInventoryRow("TIMESERIES", "Metric Series", col, count, "APPEND-ONLY (Delta)"));
+        }
+        for (String col : kvNames) {
+            var kv = db.getKeyValueEngine(col);
+            var de = db.getDocumentEngineIfPresent(col);
+            long count = Math.max(kv.size(), de != null ? de.count() : 0L);
+            rows.add(new BucketInventoryRow("KEYVALUE", "KV Store", col, count, "HASH-MAP (Persistent)"));
+        }
+        for (String col : geoNames) {
+            var geo = db.getGeospatialEngine(col);
+            var de = db.getDocumentEngineIfPresent(col);
+            long count = Math.max(geo.size(), de != null ? de.count() : 0L);
+            rows.add(new BucketInventoryRow("GEOSPATIAL", "Spatial Layer", col, count, "R-TREE (Spatial)"));
+        }
+        for (String col : colNames) {
+            var colEng = db.getColumnarEngine(col);
+            var de = db.getDocumentEngineIfPresent(col);
+            long count = Math.max(colEng.size(), de != null ? de.count() : 0L);
+            rows.add(new BucketInventoryRow("COLUMNAR", "Column Family", col, count, "ARROW/SLOT (Compressed)"));
+        }
+        for (String col : recNames) {
+            var recEng = db.getRecordsEngine(col);
+            var de = db.getDocumentEngineIfPresent(col);
+            long count = Math.max(recEng != null ? recEng.count() : 0L, de != null ? de.count() : 0L);
+            rows.add(new BucketInventoryRow("RECORDS", "Typed Java Record", col, count, "TYPED-HEAP (Zero-Copy)"));
+        }
+        return rows;
+    }
+
     private String handleShowBuckets(String command) {
         if (currentDatabase == null || currentDatabase.isBlank()) {
             return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
         }
         JettraDatabase db = getSyncedDatabase(currentDatabase);
-        record UnitRow(String engine, String unitType, String name, long count, String status) {
+        if (db == null) {
+            return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", currentDatabase);
         }
-        List<UnitRow> rows = new ArrayList<>();
 
         String clean = command.replaceAll("(?i)^SHOW\\s+(BUCKETS|BUCKET|UNITS|UNIT)\\s*", "").trim();
         String filterEngine = clean.isBlank() ? null : clean.toUpperCase();
 
-        // 1. Documents
-        if (filterEngine == null || filterEngine.contains("DOC")) {
-            for (String bucket : db.getDocumentEngineNames()) {
-                long c = db.getDocumentEngine(bucket).count();
-                rows.add(new UnitRow("DOCUMENT", "Bucket", bucket, c, "ACTIVE (In-Memory)"));
-            }
-        }
-        // 2. Vectors
-        if (filterEngine == null || filterEngine.contains("VEC")) {
-            for (String col : db.getVectorEngineNames()) {
-                var vEng = db.getVectorEngine(col, 3);
-                rows.add(new UnitRow("VECTOR", "Vector Index [" + vEng.getDimensions() + "d]", col, vEng.size(),
-                        "INDEXED (HNSW)"));
-            }
-        }
-        // 3. Graph
-        if (filterEngine == null || filterEngine.contains("GRAPH")) {
-            for (String col : db.getGraphEngineNames()) {
-                var gEng = db.getGraphEngine(col);
-                rows.add(new UnitRow("GRAPH", "Property Graph", col, gEng.size(), "TOPOLOGY (In-Memory)"));
-            }
-        }
-        // 4. TimeSeries
-        if (filterEngine == null || filterEngine.contains("TIME") || filterEngine.contains("SERIES")) {
-            for (String col : db.getTimeSeriesEngineNames()) {
-                var ts = db.getTimeSeriesEngine(col);
-                rows.add(new UnitRow("TIMESERIES", "Metric Series", col, ts.size(), "APPEND-ONLY (Delta)"));
-            }
-        }
-        // 5. Key-Value
-        if (filterEngine == null || filterEngine.contains("KEY") || filterEngine.contains("KV")) {
-            for (String col : db.getKeyValueEngineNames()) {
-                var kv = db.getKeyValueEngine(col);
-                rows.add(new UnitRow("KEYVALUE", "KV Store", col, kv.size(), "HASH-MAP (Persistent)"));
-            }
-        }
-        // 6. Geospatial
-        if (filterEngine == null || filterEngine.contains("GEO") || filterEngine.contains("GIS")) {
-            for (String col : db.getGeospatialEngineNames()) {
-                var geo = db.getGeospatialEngine(col);
-                rows.add(new UnitRow("GEOSPATIAL", "Spatial Layer", col, geo.size(), "R-TREE (Spatial)"));
-            }
-        }
-        // 7. Columnar
-        if (filterEngine == null || filterEngine.contains("COL")) {
-            for (String col : db.getColumnarEngineNames()) {
-                var colEng = db.getColumnarEngine(col);
-                rows.add(new UnitRow("COLUMNAR", "Column Family", col, colEng.size(), "ARROW/SLOT (Compressed)"));
-            }
-        }
-        // 8. Records
-        if (filterEngine == null || filterEngine.contains("REC")) {
-            for (String col : db.getRecordsEngineNames()) {
-                var recEng = db.getRecordsEngine(col);
-                rows.add(new UnitRow("RECORDS", "Typed Java Record", col, recEng != null ? recEng.count() : 0,
-                        "TYPED-HEAP (Zero-Copy)"));
+        List<BucketInventoryRow> rows = new ArrayList<>();
+        for (BucketInventoryRow r : collectBucketInventory(db)) {
+            boolean include = filterEngine == null
+                    || ("DOCUMENT".equals(r.engine()) && filterEngine.contains("DOC"))
+                    || ("VECTOR".equals(r.engine()) && filterEngine.contains("VEC"))
+                    || ("GRAPH".equals(r.engine()) && filterEngine.contains("GRAPH"))
+                    || ("TIMESERIES".equals(r.engine()) && (filterEngine.contains("TIME") || filterEngine.contains("SERIES")))
+                    || ("KEYVALUE".equals(r.engine()) && (filterEngine.contains("KEY") || filterEngine.contains("KV")))
+                    || ("GEOSPATIAL".equals(r.engine()) && (filterEngine.contains("GEO") || filterEngine.contains("GIS")))
+                    || ("COLUMNAR".equals(r.engine()) && filterEngine.contains("COL"))
+                    || ("RECORDS".equals(r.engine()) && filterEngine.contains("REC"));
+            if (include) {
+                rows.add(r);
             }
         }
 
@@ -5776,7 +5874,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
         sb.append("+-------------+----------------------+--------------------+-----------+----------------------+\n");
         sb.append("| Motor       | Tipo de Unidad       | Nombre de Unidad   | Registros | Estado               |\n");
         sb.append("+-------------+----------------------+--------------------+-----------+----------------------+\n");
-        for (UnitRow r : rows) {
+        for (BucketInventoryRow r : rows) {
             sb.append(String.format("| %-11s | %-20s | %-18s | %-9d | %-20s |\n",
                     r.engine(), r.unitType(), r.name(), r.count(), r.status()));
         }
@@ -5786,12 +5884,52 @@ public final class JettraStoreShellApp implements AutoCloseable {
         return sb.toString();
     }
 
+    private String renderDocumentRecords(JettraDatabase db, String bucketLabel, String unitName,
+            io.jettra.store.engine.models.DocumentEngine docEngine, int limit) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format("=== REGISTROS DE %s '%s' (Mostrando %d de %d) ===\n",
+                bucketLabel, unitName, Math.min((int) docEngine.count(), limit), docEngine.count()));
+
+        StreamResponse<Map<String, Object>> stream = client.streamFindAll(currentDatabase, unitName, limit);
+        if (stream.isSentinelActivated() || lastSentinelNotification != null) {
+            sb.append("🛡️  [JETTRAPOLICE SENTINEL: STREAMING POR CHUNKS ACTIVADO]\n");
+            sb.append(String.format("   Partición defensiva en lotes de %d registros para evitar OOM.\n",
+                    stream.getSafeBatchSize()));
+        }
+
+        int idx = 1;
+        int chunkIndex = 1;
+        for (List<Map<String, Object>> chunk : stream) {
+            sb.append(String.format("--- [Chunk #%d: %d registro(s) recibidos progresivamente] ---\n", chunkIndex++,
+                    chunk.size()));
+            for (Map<String, Object> doc : chunk) {
+                if (idx > limit)
+                    break;
+                sb.append(String.format("  [%02d] _id: %-15s -> %s\n", idx++, doc.getOrDefault("_id", "?"), doc));
+                if (showReferences) {
+                    for (var entry : doc.entrySet()) {
+                        if (entry.getKey().startsWith("_ref_") || String.valueOf(entry.getValue()).contains("::")) {
+                            sb.append(String.format("       ↳ Ref [%s]: %s\n", entry.getKey(),
+                                    resolveReference(db, String.valueOf(entry.getValue()))));
+                        }
+                    }
+                }
+            }
+            if (idx > limit)
+                break;
+        }
+        return sb.toString();
+    }
+
     private String handleShowRecords(String command) {
         if (currentDatabase == null || currentDatabase.isBlank()) {
             return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
         }
         String clean = command.replaceAll("(?i)^SHOW\\s+RECORDS(\\s+FROM)?\\s*", "").trim();
         JettraDatabase db = getSyncedDatabase(currentDatabase);
+        if (db == null) {
+            return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", currentDatabase);
+        }
         if (clean.isBlank()) {
             var all = db.getAllBucketNames();
             if (all.isEmpty()) {
@@ -5812,58 +5950,41 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
         }
 
-        // 1. DOCUMENT
-        if (db.getDocumentEngineNames().contains(unitName)) {
-            var docEngine = db.getDocumentEngine(unitName);
-            if (docEngine.isEmpty())
-                return String.format("[INFO] El bucket de documentos '%s' está vacío.", unitName);
+        String docResolved = JettraDatabase.resolveExistingEngineName(db.getDocumentEngineNames(), unitName);
+        String vecResolved = JettraDatabase.resolveExistingEngineName(db.getVectorEngineNames(), unitName);
+        String graphResolved = JettraDatabase.resolveExistingEngineName(db.getGraphEngineNames(), unitName);
+        String tsResolved = JettraDatabase.resolveExistingEngineName(db.getTimeSeriesEngineNames(), unitName);
+        String kvResolved = JettraDatabase.resolveExistingEngineName(db.getKeyValueEngineNames(), unitName);
+        String geoResolved = JettraDatabase.resolveExistingEngineName(db.getGeospatialEngineNames(), unitName);
+        String colResolved = JettraDatabase.resolveExistingEngineName(db.getColumnarEngineNames(), unitName);
+        String recResolved = JettraDatabase.resolveExistingEngineName(db.getRecordsEngineNames(), unitName);
+        var bucketMeta = db.findBucketMetadata(unitName);
+        String declaredEngine = bucketMeta != null
+                ? io.jettra.store.core.JettraBucketSchema.normalizeEngineType(bucketMeta.engineType())
+                : null;
+        var docFallbackEngine = docResolved != null ? db.getDocumentEngineIfPresent(docResolved) : null;
 
-            StringBuilder sb = new StringBuilder();
-            sb.append(String.format("=== REGISTROS DE DOCUMENT BUCKET '%s' (Mostrando %d de %d) ===\n",
-                    unitName, Math.min((int) docEngine.count(), limit), docEngine.count()));
-
-            // Streaming por Chunks interactivo con protección Anti-OOM
-            StreamResponse<Map<String, Object>> stream = client.streamFindAll(currentDatabase, unitName, limit);
-            if (stream.isSentinelActivated() || lastSentinelNotification != null) {
-                sb.append("🛡️  [JETTRAPOLICE SENTINEL: STREAMING POR CHUNKS ACTIVADO]\n");
-                sb.append(String.format("   Partición defensiva en lotes de %d registros para evitar OOM.\n",
-                        stream.getSafeBatchSize()));
-            }
-
-            int idx = 1;
-            int chunkIndex = 1;
-            for (List<Map<String, Object>> chunk : stream) {
-                sb.append(String.format("--- [Chunk #%d: %d registro(s) recibidos progresivamente] ---\n", chunkIndex++,
-                        chunk.size()));
-                for (Map<String, Object> doc : chunk) {
-                    if (idx > limit)
-                        break;
-                    sb.append(String.format("  [%02d] _id: %-15s -> %s\n", idx++, doc.getOrDefault("_id", "?"), doc));
-                    if (showReferences) {
-                        for (var entry : doc.entrySet()) {
-                            if (entry.getKey().startsWith("_ref_") || String.valueOf(entry.getValue()).contains("::")) {
-                                sb.append(String.format("       ↳ Ref [%s]: %s\n", entry.getKey(),
-                                        resolveReference(db, String.valueOf(entry.getValue()))));
-                            }
-                        }
-                    }
-                }
-                if (idx > limit)
-                    break;
-            }
-            return sb.toString();
+        // 1. DOCUMENT explícito o sin motor especializado con datos
+        if (docFallbackEngine != null && !docFallbackEngine.isEmpty()
+                && (declaredEngine == null || "DOCUMENT".equals(declaredEngine) || "OBJECT".equals(declaredEngine))) {
+            return renderDocumentRecords(db, "DOCUMENT BUCKET", docResolved, docFallbackEngine, limit);
         }
 
         // 2. VECTOR
-        if (db.getVectorEngineNames().contains(unitName)) {
-            var vecEngine = db.getVectorEngine(unitName, 3);
+        if (vecResolved != null || "VECTOR".equals(declaredEngine)) {
+            String target = vecResolved != null ? vecResolved : bucketMeta.bucketName();
+            var vecEngine = db.getVectorEngine(target, 3);
             var vecs = vecEngine.getAllVectors();
-            if (vecs.isEmpty())
-                return String.format("[INFO] El bucket vectorial '%s' está vacío.", unitName);
+            if (vecs.isEmpty()) {
+                if (docFallbackEngine != null && !docFallbackEngine.isEmpty()) {
+                    return renderDocumentRecords(db, "VECTOR BUCKET", target, docFallbackEngine, limit);
+                }
+                return String.format("[INFO] El bucket vectorial '%s' está vacío.", target);
+            }
 
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("=== REGISTROS DE VECTOR BUCKET '%s' (Dim: %d | Mostrando %d de %d) ===\n",
-                    unitName, vecEngine.getDimensions(), Math.min(vecs.size(), limit), vecs.size()));
+                    target, vecEngine.getDimensions(), Math.min(vecs.size(), limit), vecs.size()));
             int idx = 1;
             for (var entry : vecs.entrySet()) {
                 if (idx > limit)
@@ -5875,13 +5996,18 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         // 3. GRAPH
-        if (db.getGraphEngineNames().contains(unitName)) {
-            var graph = db.getGraphEngine(unitName);
-            if (graph.getVertices().isEmpty())
-                return String.format("[INFO] El bucket de grafos '%s' está vacío.", unitName);
+        if (graphResolved != null || "GRAPH".equals(declaredEngine)) {
+            String target = graphResolved != null ? graphResolved : bucketMeta.bucketName();
+            var graph = db.getGraphEngine(target);
+            if (graph.getVertices().isEmpty()) {
+                if (docFallbackEngine != null && !docFallbackEngine.isEmpty()) {
+                    return renderDocumentRecords(db, "GRAPH BUCKET", target, docFallbackEngine, limit);
+                }
+                return String.format("[INFO] El bucket de grafos '%s' está vacío.", target);
+            }
 
             StringBuilder sb = new StringBuilder();
-            sb.append(String.format("=== REGISTROS DE GRAPH BUCKET '%s' (%d vértices) ===\n", unitName,
+            sb.append(String.format("=== REGISTROS DE GRAPH BUCKET '%s' (%d vértices) ===\n", target,
                     graph.getVertices().size()));
             int idx = 1;
             for (String v : graph.getVertices()) {
@@ -5898,15 +6024,20 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         // 4. TIMESERIES
-        if (db.getTimeSeriesEngineNames().contains(unitName)) {
-            var ts = db.getTimeSeriesEngine(unitName);
+        if (tsResolved != null || "TIMESERIES".equals(declaredEngine)) {
+            String target = tsResolved != null ? tsResolved : bucketMeta.bucketName();
+            var ts = db.getTimeSeriesEngine(target);
             var pts = ts.getAll();
-            if (pts.isEmpty())
-                return String.format("[INFO] El bucket de series temporales '%s' está vacío.", unitName);
+            if (pts.isEmpty()) {
+                if (docFallbackEngine != null && !docFallbackEngine.isEmpty()) {
+                    return renderDocumentRecords(db, "TIMESERIES BUCKET", target, docFallbackEngine, limit);
+                }
+                return String.format("[INFO] El bucket de series temporales '%s' está vacío.", target);
+            }
 
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("=== REGISTROS DE TIMESERIES BUCKET '%s' (Mostrando %d de %d) ===\n",
-                    unitName, Math.min(pts.size(), limit), pts.size()));
+                    target, Math.min(pts.size(), limit), pts.size()));
             int idx = 1;
             for (var entry : pts.entrySet()) {
                 if (idx > limit)
@@ -5918,15 +6049,20 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         // 5. KEYVALUE
-        if (db.getKeyValueEngineNames().contains(unitName)) {
-            var kv = db.getKeyValueEngine(unitName);
+        if (kvResolved != null || "KEY_VALUE".equals(declaredEngine)) {
+            String target = kvResolved != null ? kvResolved : bucketMeta.bucketName();
+            var kv = db.getKeyValueEngine(target);
             var store = kv.getAll();
-            if (store.isEmpty())
-                return String.format("[INFO] El bucket clave-valor '%s' está vacío.", unitName);
+            if (store.isEmpty()) {
+                if (docFallbackEngine != null && !docFallbackEngine.isEmpty()) {
+                    return renderDocumentRecords(db, "KEYVALUE BUCKET", target, docFallbackEngine, limit);
+                }
+                return String.format("[INFO] El bucket clave-valor '%s' está vacío.", target);
+            }
 
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("=== REGISTROS DE KEYVALUE BUCKET '%s' (Mostrando %d de %d) ===\n",
-                    unitName, Math.min(store.size(), limit), store.size()));
+                    target, Math.min(store.size(), limit), store.size()));
             int idx = 1;
             for (var entry : store.entrySet()) {
                 if (idx > limit)
@@ -5938,15 +6074,20 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         // 6. GEOSPATIAL
-        if (db.getGeospatialEngineNames().contains(unitName)) {
-            var geo = db.getGeospatialEngine(unitName);
+        if (geoResolved != null || "GEOSPATIAL".equals(declaredEngine)) {
+            String target = geoResolved != null ? geoResolved : bucketMeta.bucketName();
+            var geo = db.getGeospatialEngine(target);
             var pts = geo.getAllPoints();
-            if (pts.isEmpty())
-                return String.format("[INFO] El bucket geoespacial '%s' está vacío.", unitName);
+            if (pts.isEmpty()) {
+                if (docFallbackEngine != null && !docFallbackEngine.isEmpty()) {
+                    return renderDocumentRecords(db, "GEOSPATIAL BUCKET", target, docFallbackEngine, limit);
+                }
+                return String.format("[INFO] El bucket geoespacial '%s' está vacío.", target);
+            }
 
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("=== REGISTROS DE GEOSPATIAL BUCKET '%s' (Mostrando %d de %d) ===\n",
-                    unitName, Math.min(pts.size(), limit), pts.size()));
+                    target, Math.min(pts.size(), limit), pts.size()));
             int idx = 1;
             for (var p : pts.values()) {
                 if (idx > limit)
@@ -5958,13 +6099,18 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         // 7. COLUMNAR
-        if (db.getColumnarEngineNames().contains(unitName)) {
-            var col = db.getColumnarEngine(unitName);
-            if (col.getRowCount() == 0)
-                return String.format("[INFO] El bucket columnar '%s' está vacío.", unitName);
+        if (colResolved != null || "COLUMNAR".equals(declaredEngine)) {
+            String target = colResolved != null ? colResolved : bucketMeta.bucketName();
+            var col = db.getColumnarEngine(target);
+            if (col.getRowCount() == 0) {
+                if (docFallbackEngine != null && !docFallbackEngine.isEmpty()) {
+                    return renderDocumentRecords(db, "COLUMNAR BUCKET", target, docFallbackEngine, limit);
+                }
+                return String.format("[INFO] El bucket columnar '%s' está vacío.", target);
+            }
 
             StringBuilder sb = new StringBuilder();
-            sb.append(String.format("=== REGISTROS DE COLUMNAR BUCKET '%s' (Total Filas: %d) ===\n", unitName,
+            sb.append(String.format("=== REGISTROS DE COLUMNAR BUCKET '%s' (Total Filas: %d) ===\n", target,
                     col.getRowCount()));
             sb.append("  Columnas Numéricas: ").append(col.getNumericColumns().keySet()).append("\n");
             sb.append("  Columnas Texto:     ").append(col.getTextColumns().keySet()).append("\n");
@@ -5972,15 +6118,20 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         // 8. RECORDS
-        if (db.getRecordsEngineNames().contains(unitName)) {
-            var recEng = db.getRecordsEngine(unitName);
-            if (recEng == null || recEng.count() == 0)
-                return String.format("[INFO] El bucket de registros tipados '%s' está vacío.", unitName);
+        if (recResolved != null || "JAVA_RECORD".equals(declaredEngine)) {
+            String target = recResolved != null ? recResolved : bucketMeta.bucketName();
+            var recEng = db.getRecordsEngine(target);
+            if (recEng == null || recEng.count() == 0) {
+                if (docFallbackEngine != null && !docFallbackEngine.isEmpty()) {
+                    return renderDocumentRecords(db, "TYPED RECORD BUCKET", target, docFallbackEngine, limit);
+                }
+                return String.format("[INFO] El bucket de registros tipados '%s' está vacío.", target);
+            }
 
             var recs = recEng.findAll();
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("=== REGISTROS DE TYPED RECORD BUCKET '%s' (Tipo: %s | Mostrando %d de %d) ===\n",
-                    unitName, recEng.getRecordClass().getSimpleName(), Math.min(recs.size(), limit), recs.size()));
+                    target, recEng.getRecordClass().getSimpleName(), Math.min(recs.size(), limit), recs.size()));
             int idx = 1;
             for (var entry : recs.entrySet()) {
                 if (idx > limit)
@@ -5988,6 +6139,12 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 sb.append(String.format("  [%02d] Record ID: %-15s -> %s\n", idx++, entry.getKey(), entry.getValue()));
             }
             return sb.toString();
+        }
+
+        // 9. Bucket vacío pero existente en documentEngines o catálogo
+        if (docResolved != null || bucketMeta != null) {
+            String target = docResolved != null ? docResolved : bucketMeta.bucketName();
+            return String.format("[INFO] El bucket de documentos '%s' está vacío.", target);
         }
 
         return String.format(
@@ -6001,90 +6158,28 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
         String clean = command.replaceAll("(?i)^COUNT(\\s+FROM)?\\s*", "").trim();
         JettraDatabase db = getSyncedDatabase(currentDatabase);
+        if (db == null) {
+            return String.format("[ERROR] No se pudo acceder a la base de datos '%s'.", currentDatabase);
+        }
 
+        List<BucketInventoryRow> inventory = collectBucketInventory(db);
         if (clean.isBlank() || clean.equalsIgnoreCase("ALL") || clean.equals("*")) {
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("=== CONTEO TOTAL DE REGISTROS EN BASE DE DATOS: '%s' ===\n", currentDatabase));
             long grandTotal = 0;
-            for (String col : db.getDocumentEngineNames()) {
-                long c = db.getDocumentEngine(col).count();
-                grandTotal += c;
-                sb.append(String.format("  * [DOCUMENT]   %-22s : %d registro(s)\n", col, c));
-            }
-            for (String col : db.getVectorEngineNames()) {
-                long c = db.getVectorEngine(col, 3).size();
-                grandTotal += c;
-                sb.append(String.format("  * [VECTOR]     %-22s : %d vector(es)\n", col, c));
-            }
-            for (String col : db.getGraphEngineNames()) {
-                long c = db.getGraphEngine(col).size();
-                grandTotal += c;
-                sb.append(String.format("  * [GRAPH]      %-22s : %d vértice(s)\n", col, c));
-            }
-            for (String col : db.getTimeSeriesEngineNames()) {
-                long c = db.getTimeSeriesEngine(col).size();
-                grandTotal += c;
-                sb.append(String.format("  * [TIMESERIES] %-22s : %d punto(s)\n", col, c));
-            }
-            for (String col : db.getKeyValueEngineNames()) {
-                long c = db.getKeyValueEngine(col).size();
-                grandTotal += c;
-                sb.append(String.format("  * [KEYVALUE]   %-22s : %d clave(s)\n", col, c));
-            }
-            for (String col : db.getColumnarEngineNames()) {
-                long c = db.getColumnarEngine(col).size();
-                grandTotal += c;
-                sb.append(String.format("  * [COLUMNAR]   %-22s : %d fila(s)\n", col, c));
-            }
-            for (String col : db.getGeospatialEngineNames()) {
-                long c = db.getGeospatialEngine(col).size();
-                grandTotal += c;
-                sb.append(String.format("  * [GEOSPATIAL] %-22s : %d punto(s) GIS\n", col, c));
-            }
-            for (String col : db.getRecordsEngineNames()) {
-                var rec = db.getRecordsEngine(col);
-                long c = rec != null ? rec.count() : 0;
-                grandTotal += c;
-                sb.append(String.format("  * [RECORDS]    %-22s : %d objeto(s) tipado(s)\n", col, c));
+            for (BucketInventoryRow row : inventory) {
+                grandTotal += row.count();
+                sb.append(String.format("  * [%-10s] %-22s : %d registro(s)\n", row.engine(), row.name(), row.count()));
             }
             sb.append(String.format("Gran Total en '%s': %d registro(s) multimodelo.\n", currentDatabase, grandTotal));
             return sb.toString();
         }
 
         String unitName = cleanQuotes(clean.split("\\s+")[0]);
-
-        if (db.getDocumentEngineNames().contains(unitName)) {
-            long c = db.getDocumentEngine(unitName).count();
-            return String.format("[COUNT] [DOCUMENT] '%s': %d registro(s).", unitName, c);
-        }
-        if (db.getVectorEngineNames().contains(unitName)) {
-            long c = db.getVectorEngine(unitName, 3).size();
-            return String.format("[COUNT] [VECTOR] '%s': %d vector(es).", unitName, c);
-        }
-        if (db.getGraphEngineNames().contains(unitName)) {
-            long c = db.getGraphEngine(unitName).size();
-            return String.format("[COUNT] [GRAPH] '%s': %d vértice(s).", unitName, c);
-        }
-        if (db.getTimeSeriesEngineNames().contains(unitName)) {
-            long c = db.getTimeSeriesEngine(unitName).size();
-            return String.format("[COUNT] [TIMESERIES] '%s': %d punto(s) temporales.", unitName, c);
-        }
-        if (db.getKeyValueEngineNames().contains(unitName)) {
-            long c = db.getKeyValueEngine(unitName).size();
-            return String.format("[COUNT] [KEYVALUE] '%s': %d clave(s).", unitName, c);
-        }
-        if (db.getColumnarEngineNames().contains(unitName)) {
-            long c = db.getColumnarEngine(unitName).size();
-            return String.format("[COUNT] [COLUMNAR] '%s': %d fila(s).", unitName, c);
-        }
-        if (db.getGeospatialEngineNames().contains(unitName)) {
-            long c = db.getGeospatialEngine(unitName).size();
-            return String.format("[COUNT] [GEOSPATIAL] '%s': %d punto(s) espaciales.", unitName, c);
-        }
-        if (db.getRecordsEngineNames().contains(unitName)) {
-            var rec = db.getRecordsEngine(unitName);
-            long c = rec != null ? rec.count() : 0;
-            return String.format("[COUNT] [RECORDS] '%s': %d objeto(s) tipado(s).", unitName, c);
+        for (BucketInventoryRow row : inventory) {
+            if (row.name().equalsIgnoreCase(unitName)) {
+                return String.format("[COUNT] [%s] '%s': %d registro(s).", row.engine(), row.name(), row.count());
+            }
         }
 
         return String.format("[NOT FOUND] El bucket/unit '%s' no existe en la base de datos '%s'.", unitName,
@@ -6093,10 +6188,12 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
     private String handleDropBucket(String command) {
         String clean = command.replaceAll("(?i)^(DROP ENGINE|DROP BUCKET|DROP UNIT)\\s+", "").trim();
-        String bucket = cleanQuotes(clean.split("\\s+")[0]);
-        boolean ok = client.getDatabase(currentDatabase).dropBucket(bucket);
-        return ok ? String.format("[SUCCESS] Bucket '%s' eliminado.", bucket)
-                : String.format("[WARN] El bucket '%s' no existía.", bucket);
+        String[] parts = clean.split("\\s+");
+        String bucket = cleanQuotes(parts[0]);
+        String explicitEngine = (parts.length >= 3 && ("ENGINE".equalsIgnoreCase(parts[1]) || "TYPE".equalsIgnoreCase(parts[1])))
+                ? parts[2].trim()
+                : null;
+        return executeDropBucket(bucket, explicitEngine);
     }
 
     // --- Auxiliares de Parseo ---
