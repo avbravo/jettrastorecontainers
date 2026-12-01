@@ -301,10 +301,30 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                     if (server != null) {
                         JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
                         if (db != null) {
-                            db.ensureEngineInternal(engineType, engineName, frame.payload());
+                            String payloadStr = frame.getPayloadAsString();
+                            boolean bucketRegistered = false;
+                            if (payloadStr != null) {
+                                String trimmedPayload = payloadStr.trim();
+                                if (trimmedPayload.startsWith("[") || trimmedPayload.startsWith("{")) {
+                                    String arrayJson = trimmedPayload.startsWith("{")
+                                            ? "[" + trimmedPayload + "]"
+                                            : trimmedPayload;
+                                    var parsedBuckets = io.jettra.store.core.JettraBucketSchema.parseBucketsCatalogJson(arrayJson);
+                                    for (var bm : parsedBuckets) {
+                                        db.applyReplicatedBucket(bm.engineType(), bm.bucketName(), bm.structureType(), bm.attributes());
+                                        bucketRegistered = true;
+                                    }
+                                }
+                            }
+                            if (!bucketRegistered) {
+                                db.ensureEngineInternal(engineType, engineName, frame.payload());
+                                db.applyReplicatedBucket(engineType, engineName,
+                                        io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
+                            }
                             db.saveToDisk();
                         }
-                        if ("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                        if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                                || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
                                 && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
                             server.replicateCreateEngine(dbName, engineName, engineType, frame.payload());
                         }
@@ -472,6 +492,11 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                 db.getIndexManager().applyReplicatedIndex(colName, indexName, field, type, unique, db.getDocumentEngine(colName));
                             }
                             db.saveToDisk();
+                            if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                                    || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
+                                    && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                                server.replicateCreateIndex(dbName, colName, indexName, field, type, unique);
+                            }
                         }
                     }
                     JettraClusterEventBus.getInstance().publish(

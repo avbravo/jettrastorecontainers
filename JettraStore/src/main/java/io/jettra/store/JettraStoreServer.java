@@ -1759,6 +1759,9 @@ public final class JettraStoreServer implements AutoCloseable {
                     return ("{\"databaseName\":\"" + dbName + "\",\"large\":true}").getBytes(StandardCharsets.UTF_8);
                 }
             }
+            if (db != null) {
+                return db.serializeMetadataBytes();
+            }
         } catch (Exception ignored) {}
         return new byte[0];
     }

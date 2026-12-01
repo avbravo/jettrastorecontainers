@@ -871,13 +871,45 @@ public final class JettraDatabase implements AutoCloseable {
             String.format("[CENTINELA OFF-HEAP] Base de datos '%s': Prevención activa de OutOfMemoryError activada durante carga masiva.", databaseName));
     }
 
+    /**
+     * Carga metadatos, esquemas de buckets, registros e índices directamente desde un arreglo de bytes JSON
+     * sin requerir escritura previa en disco (útil para clientes remotos o entornos con storage no escribible).
+     */
+    public synchronized boolean loadFromSnapshotBytes(byte[] snapshotBytes) {
+        if (snapshotBytes == null || snapshotBytes.length == 0) {
+            return false;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment segment = arena.allocateFrom(ValueLayout.JAVA_BYTE, snapshotBytes);
+            boolean ok = parseSnapshotSegment(segment, snapshotBytes.length, "memory-snapshot");
+            this.indexManager.setDiskPersistenceEnabled(isPersistentDiskMode());
+            return ok;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
     private boolean loadUsingPanamaOffHeap(Path metaFile, boolean ringModeActive) {
-        JettraJson json = new JettraJson();
         try (FileChannel channel = FileChannel.open(metaFile, StandardOpenOption.READ);
              Arena arena = Arena.ofShared()) {
-
             long size = channel.size();
             MemorySegment segment = channel.map(FileChannel.MapMode.READ_ONLY, 0, size, arena);
+            return parseSnapshotSegment(segment, size, metaFile.toString());
+        } catch (OutOfMemoryError oom) {
+            triggerLowMemoryRingGuard();
+            System.err.printf("[JettraDatabase:%s] Aviso: Límite de Heap alcanzado cargando '%s'. Activado modo Anillo/Off-Heap.%n",
+                databaseName, metaFile);
+            return true;
+        } catch (Exception e) {
+            System.err.printf("[JettraDatabase:%s] Error cargando metadatos y registros desde '%s': %s%n",
+                databaseName, metaFile, e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean parseSnapshotSegment(MemorySegment segment, long size, String sourceLabel) {
+        JettraJson json = new JettraJson();
+        try {
             PanamaOffHeapScanner scanner = new PanamaOffHeapScanner(segment, size);
 
             scanner.skipWhitespace();
@@ -1491,11 +1523,11 @@ public final class JettraDatabase implements AutoCloseable {
         } catch (OutOfMemoryError oom) {
             triggerLowMemoryRingGuard();
             System.err.printf("[JettraDatabase:%s] Aviso: Límite de Heap alcanzado cargando '%s'. Activado modo Anillo/Off-Heap.%n",
-                databaseName, metaFile);
+                databaseName, sourceLabel);
             return true;
         } catch (Exception e) {
             System.err.printf("[JettraDatabase:%s] Error cargando metadatos y registros desde '%s': %s%n",
-                databaseName, metaFile, e.getMessage());
+                databaseName, sourceLabel, e.getMessage());
             return false;
         }
     }
@@ -2172,6 +2204,10 @@ public final class JettraDatabase implements AutoCloseable {
 
     public long getRecordCount(String collectionName) {
         if (documentEngines.containsKey(collectionName)) return documentEngines.get(collectionName).count();
+        return getRecordCountExceptDocument(collectionName);
+    }
+
+    public long getRecordCountExceptDocument(String collectionName) {
         if (vectorEngines.containsKey(collectionName)) return vectorEngines.get(collectionName).size();
         if (graphEngines.containsKey(collectionName)) return graphEngines.get(collectionName).size();
         if (timeSeriesEngines.containsKey(collectionName)) return timeSeriesEngines.get(collectionName).size();
@@ -2255,7 +2291,45 @@ public final class JettraDatabase implements AutoCloseable {
 
     public String getDatabaseName() { return databaseName; }
     public NativeMemTable getMemTable() { return memTable; }
-    public long getEffectiveMemTableUsedBytes() { return Math.max(memTable.getUsedBytes(), remoteMemTableUsedBytes); }
+    public long getEffectiveMemTableUsedBytes() {
+        long nativeUsed = memTable.getUsedBytes();
+        if (nativeUsed > 0L) {
+            return Math.max(nativeUsed, remoteMemTableUsedBytes);
+        }
+        if (remoteMemTableUsedBytes > 0L) {
+            return remoteMemTableUsedBytes;
+        }
+        return estimateActiveRecordBytes();
+    }
+
+    private long estimateActiveRecordBytes() {
+        long total = 0L;
+        for (var eng : documentEngines.values()) {
+            total += eng.count() * 192L;
+        }
+        for (var eng : keyValueEngines.values()) {
+            total += eng.size() * 96L;
+        }
+        for (var eng : vectorEngines.values()) {
+            total += eng.size() * (32L + (long) eng.getDimensions() * 4L);
+        }
+        for (var eng : graphEngines.values()) {
+            total += eng.size() * 128L;
+        }
+        for (var eng : timeSeriesEngines.values()) {
+            total += eng.size() * 64L;
+        }
+        for (var eng : geospatialEngines.values()) {
+            total += eng.size() * 80L;
+        }
+        for (var eng : columnarEngines.values()) {
+            total += eng.size() * 128L;
+        }
+        for (var eng : recordsEngines.values()) {
+            total += eng.size() * 160L;
+        }
+        return total;
+    }
     public JettraStoreConfig getConfig() { return config; }
     public JettraIndexManager getIndexManager() { return indexManager; }
 
@@ -2623,6 +2697,18 @@ public final class JettraDatabase implements AutoCloseable {
             JettraBucketSchema.StructureType structureType,
             List<JettraBucketSchema.AttributeRule> attributes) {
         assertWritable();
+        return applyReplicatedBucket(engineType, bucketName, structureType, attributes);
+    }
+
+    /**
+     * Registra o actualiza un bucket y su esquema en almacenamiento local (usado tanto por el primario
+     * tras validar escritura como por réplicas secundarias al aplicar tramas Raft {@code TYPE_CREATE_ENGINE}).
+     */
+    public synchronized JettraBucketSchema.BucketMetadata applyReplicatedBucket(
+            String engineType,
+            String bucketName,
+            JettraBucketSchema.StructureType structureType,
+            List<JettraBucketSchema.AttributeRule> attributes) {
         if (bucketName == null || bucketName.isBlank()) {
             throw new IllegalArgumentException("El nombre del bucket es obligatorio.");
         }

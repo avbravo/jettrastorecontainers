@@ -2078,6 +2078,7 @@ public class App {
         String user = getLoggedUser(req);
         String flash = req.getQueryParam("msg");
         boolean isError = "true".equalsIgnoreCase(req.getQueryParam("error"));
+        String activeTab = req.getQueryParam("tab");
         boolean canDownload = lastMigratorZipBytes != null && lastMigratorZipBytes.length > 0;
 
         Widget view = new MigratorFluxView(
@@ -2090,7 +2091,8 @@ public class App {
                 isError,
                 canDownload,
                 lastSqlScriptName,
-                lastSqlScriptContent
+                lastSqlScriptContent,
+                activeTab
         );
         renderTemplate(resp, server, user, "Migrador PostgreSQL - JettraStore Explorer", "migrator", view);
     }
@@ -2107,8 +2109,7 @@ public class App {
         cfg.setSchema(form.getOrDefault("schema", "public"));
         String targetDb = form.getOrDefault("targetDatabase", "");
         boolean isSqlAction = "analyze_sql".equalsIgnoreCase(action)
-                || "migrate_sql".equalsIgnoreCase(action)
-                || "dry_run_sql".equalsIgnoreCase(action);
+                || "migrate_sql".equalsIgnoreCase(action);
         if ((targetDb.isBlank() || "migrated_db".equals(targetDb)) && !isSqlAction) {
             targetDb = cfg.getDatabase();
         }
@@ -2293,8 +2294,8 @@ public class App {
         Map<String, String> form = parsed.fields();
         String action = form.getOrDefault("action", "migrate_sql").trim();
         PostgresConnectionConfig cfg = buildMigratorConfigFromForm(form, action);
-        boolean isSqlMode = "migrate_sql".equalsIgnoreCase(action) || "dry_run_sql".equalsIgnoreCase(action);
-        boolean isDry = "dry_run_sql".equalsIgnoreCase(action) || "dry-run".equalsIgnoreCase(action);
+        boolean isSqlMode = "migrate_sql".equalsIgnoreCase(action);
+        boolean isDry = "dry-run".equalsIgnoreCase(action);
         cfg.setDryRun(isDry);
         lastMigratorConfig = cfg;
 
@@ -2372,7 +2373,7 @@ public class App {
 
         JettraPostgresMigrator migrator = new JettraPostgresMigrator();
 
-        if ("analyze_sql".equalsIgnoreCase(action) || "migrate_sql".equalsIgnoreCase(action) || "dry_run_sql".equalsIgnoreCase(action)) {
+        if ("analyze_sql".equalsIgnoreCase(action) || "migrate_sql".equalsIgnoreCase(action)) {
             try {
                 String sqlText = resolveSqlScriptTextAndAutoDb(parsed, form, cfg, migrator);
                 if (sqlText == null) {
@@ -2398,8 +2399,7 @@ public class App {
                     return;
                 }
 
-                boolean isDry = "dry_run_sql".equalsIgnoreCase(action);
-                cfg.setDryRun(isDry);
+                cfg.setDryRun(false);
                 MigrationProgress prog = executeMigrationJob(cfg, sqlText, true, migrator);
                 if (prog.isCancelled()) {
                     redirect(resp, "/migrator?msg=" + java.net.URLEncoder.encode(
@@ -2409,10 +2409,8 @@ public class App {
                     redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
                             "Migración desde script SQL finalizada con advertencias o errores. Revise la consola.", StandardCharsets.UTF_8));
                 } else {
-                    String msg = isDry
-                            ? "Simulación del script '" + lastSqlScriptName + "' completada. Backend generado."
-                            : "Base de datos '" + cfg.getTargetDatabase() + "' creada en JettraStore desde '" + lastSqlScriptName
-                                    + "' (" + prog.getTablesMigrated() + " tablas, " + prog.getRecordsMigrated() + " registros).";
+                    String msg = "Base de datos '" + cfg.getTargetDatabase() + "' creada en JettraStore desde '" + lastSqlScriptName
+                            + "' (" + prog.getTablesMigrated() + " tablas, " + prog.getRecordsMigrated() + " registros).";
                     redirect(resp, "/migrator?msg=" + java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8));
                 }
                 return;

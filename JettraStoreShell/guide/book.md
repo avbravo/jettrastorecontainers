@@ -2169,7 +2169,8 @@ Cuando ya se cuenta con un respaldo lógico o script DDL/DML en formato `.sql` (
 
 #### Sintaxis
 ```text
-import sql <ruta-archivo.sql> [DB <nombre-db>] [ENGINE <DOCUMENT|JAVA_RECORD>] [--dry-run] [--generate-backend] [--output-zip=<ruta.zip>]
+import <ruta-archivo.sql> ENGINE <MOTOR> <base-datos> [--dry-run]
+import sql <ruta-archivo.sql> [DB <nombre-db>] [ENGINE <DOCUMENT|KEY_VALUE|VECTOR|GRAPH|TIME_SERIES|GEOSPATIAL|COLUMNAR|OBJECT|JAVA_RECORD>] [--dry-run] [--generate-backend] [--output-zip=<ruta.zip>]
 ```
 *(También admite banderas equivalentes: `--file=<ruta.sql>`, `--db=<nombre>`, `INTO <nombre>`, `--engine=<motor>` y rutas entrecomilladas o con `~/`.)*
 
@@ -2181,10 +2182,13 @@ import sql <ruta-archivo.sql> [DB <nombre-db>] [ENGINE <DOCUMENT|JAVA_RECORD>] [
 
 #### Ejemplo Completo con `import sql`
 ```sql
--- 1. Simular la importación antes de escribir datos (--dry-run)
+-- 1. Importación directa indicando motor y base destino (RF-54)
+jettra-shell> import ./scripts/facturacion.sql ENGINE KEY_VALUE billing_kv_db
+
+-- 2. Simular la importación antes de escribir datos (--dry-run)
 jettra-shell> IMPORT SQL ./scripts/facturacion.sql DB billing_sql_db --dry-run
 
--- 2. Ejecutar la importación real en modo DOCUMENT (predeterminado)
+-- 3. Ejecutar la importación real en modo DOCUMENT (predeterminado)
 jettra-shell> IMPORT SQL ./scripts/facturacion.sql DB billing_sql_db
 ==============================================================================================
               IMPORTACIÓN Y MIGRACIÓN SQL -> JETTRASTORE (RF-52)

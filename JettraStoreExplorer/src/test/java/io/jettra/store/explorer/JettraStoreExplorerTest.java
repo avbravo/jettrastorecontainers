@@ -3986,4 +3986,47 @@ public class JettraStoreExplorerTest {
                         plugin.deleteDatabase(targetDb);
                 }
         }
+
+        @Test
+        @DisplayName("RF-54.1: Pestañas en /migrator (SQL activa por defecto, PostgreSQL colapsada) y sin botón Simular Script (Dry-Run)")
+        public void testMigratorTabsAndNoDryRunScriptButtonRf54() throws Exception {
+                ensureSharedServer();
+
+                // 1. Al cargar /migrator, Tab 1 (.sql) está activa por defecto y Tab 2 (Conexión PostgreSQL) está colapsada
+                HttpResponse<String> defaultRes = get("/migrator");
+                JettraAssert.assertEquals(200, defaultRes.statusCode());
+                String html = defaultRes.body();
+
+                JettraAssert.assertTrue(html.contains("data-migrator-tab-btn=\"sql\"")
+                                && html.contains("Migrar desde Script SQL de PostgreSQL (.sql)"),
+                                "Debe incluir pestaña 1 para Script SQL");
+                JettraAssert.assertTrue(html.contains("data-migrator-tab-btn=\"jdbc\"")
+                                && html.contains("Parámetros de Conexión PostgreSQL y Destino JettraStore"),
+                                "Debe incluir pestaña 2 para Parámetros de Conexión PostgreSQL");
+
+                int sqlPanelIdx = html.indexOf("id=\"migrator-tab-panel-sql\"");
+                int jdbcPanelIdx = html.indexOf("id=\"migrator-tab-panel-jdbc\"");
+                JettraAssert.assertTrue(sqlPanelIdx > 0 && jdbcPanelIdx > sqlPanelIdx,
+                                "Ambos paneles de pestaña deben estar presentes");
+                String sqlPanelTag = html.substring(sqlPanelIdx, html.indexOf(">", sqlPanelIdx)).replace(" ", "");
+                String jdbcPanelTag = html.substring(jdbcPanelIdx, html.indexOf(">", jdbcPanelIdx)).replace(" ", "");
+                JettraAssert.assertTrue(sqlPanelTag.contains("display:block;"),
+                                "La pestaña de Script SQL debe iniciar activa/visible por defecto: " + sqlPanelTag);
+                JettraAssert.assertTrue(jdbcPanelTag.contains("display:none;"),
+                                "La pestaña de Parámetros PostgreSQL debe iniciar colapsada/oculta: " + jdbcPanelTag);
+
+                // 2. Verificar eliminación del botón y acción Simular Script (Dry-Run)
+                JettraAssert.assertFalse(html.contains("Simular Script SQL (Dry-Run)")
+                                || html.contains("value=\"dry_run_sql\""),
+                                "No debe existir botón ni acción Simular Script (Dry-Run) en /migrator");
+
+                // 3. Con parámetro ?tab=jdbc se despliega la pestaña de conexión PostgreSQL
+                HttpResponse<String> jdbcTabRes = get("/migrator?tab=jdbc");
+                JettraAssert.assertEquals(200, jdbcTabRes.statusCode());
+                String jdbcHtml = jdbcTabRes.body();
+                int jSqlIdx = jdbcHtml.indexOf("id=\"migrator-tab-panel-sql\"");
+                int jJdbcIdx = jdbcHtml.indexOf("id=\"migrator-tab-panel-jdbc\"");
+                JettraAssert.assertTrue(jdbcHtml.substring(jSqlIdx, jdbcHtml.indexOf(">", jSqlIdx)).replace(" ", "").contains("display:none;"));
+                JettraAssert.assertTrue(jdbcHtml.substring(jJdbcIdx, jdbcHtml.indexOf(">", jJdbcIdx)).replace(" ", "").contains("display:block;"));
+        }
 }

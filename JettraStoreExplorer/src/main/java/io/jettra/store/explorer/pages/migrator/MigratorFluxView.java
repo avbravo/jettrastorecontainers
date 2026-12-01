@@ -29,6 +29,7 @@ public class MigratorFluxView extends FluxView {
     private final boolean canDownloadZip;
     private final String loadedSqlName;
     private final String loadedSqlContent;
+    private final String activeTab;
 
     public MigratorFluxView(PostgresConnectionConfig config,
                             List<String> discoveredDatabases,
@@ -39,7 +40,7 @@ public class MigratorFluxView extends FluxView {
                             boolean isErrorFlash,
                             boolean canDownloadZip) {
         this(config, discoveredDatabases, discoveredSchemas, introspection, progress,
-                flashMessage, isErrorFlash, canDownloadZip, null, null);
+                flashMessage, isErrorFlash, canDownloadZip, null, null, "sql");
     }
 
     public MigratorFluxView(PostgresConnectionConfig config,
@@ -52,6 +53,21 @@ public class MigratorFluxView extends FluxView {
                             boolean canDownloadZip,
                             String loadedSqlName,
                             String loadedSqlContent) {
+        this(config, discoveredDatabases, discoveredSchemas, introspection, progress,
+                flashMessage, isErrorFlash, canDownloadZip, loadedSqlName, loadedSqlContent, "sql");
+    }
+
+    public MigratorFluxView(PostgresConnectionConfig config,
+                            List<String> discoveredDatabases,
+                            List<String> discoveredSchemas,
+                            PostgresIntrospectionResult introspection,
+                            MigrationProgress progress,
+                            String flashMessage,
+                            boolean isErrorFlash,
+                            boolean canDownloadZip,
+                            String loadedSqlName,
+                            String loadedSqlContent,
+                            String activeTab) {
         this.config = config != null ? config : new PostgresConnectionConfig();
         this.discoveredDatabases = discoveredDatabases != null ? discoveredDatabases : Collections.emptyList();
         this.discoveredSchemas = discoveredSchemas != null ? discoveredSchemas : Collections.emptyList();
@@ -62,6 +78,7 @@ public class MigratorFluxView extends FluxView {
         this.canDownloadZip = canDownloadZip;
         this.loadedSqlName = loadedSqlName;
         this.loadedSqlContent = loadedSqlContent;
+        this.activeTab = "jdbc".equalsIgnoreCase(activeTab) ? "jdbc" : "sql";
     }
 
     public MigratorFluxView(PostgresConnectionConfig config, PostgresIntrospectionResult introspection,
@@ -89,11 +106,49 @@ public class MigratorFluxView extends FluxView {
             root.add(alert);
         }
 
-        // Tarjeta 1: Carga y Análisis de Script SQL PostgreSQL (.sql)
-        root.add(buildSqlScriptUploadCard());
+        boolean jdbcActive = "jdbc".equals(activeTab);
 
-        // Tarjeta 2: Formulario de Conexión Directa JDBC PostgreSQL
-        root.add(buildConnectionFormCard());
+        // Barra de Pestañas (Tabs): Script SQL activo por defecto, Conexión PostgreSQL colapsada por defecto
+        Button tabSqlBtn = Button.of("📄 Migrar desde Script SQL de PostgreSQL (.sql)");
+        tabSqlBtn.modifier(new Modifier()
+                .attribute("type", "button")
+                .attribute("id", "tab-btn-sql")
+                .attribute("data-migrator-tab-btn", "sql")
+                .attribute("aria-selected", String.valueOf(!jdbcActive))
+                .style("padding: 0.7rem 1.25rem; font-size: 0.92rem; font-weight: 700; border-radius: 8px 8px 0 0; cursor: pointer; border: 1px solid var(--border-color); "
+                        + (!jdbcActive ? "background: #4f46e5; color: white;" : "background: var(--bg-hover); color: var(--text-muted);")));
+
+        Button tabJdbcBtn = Button.of("🔌 Parámetros de Conexión PostgreSQL y Destino JettraStore");
+        tabJdbcBtn.modifier(new Modifier()
+                .attribute("type", "button")
+                .attribute("id", "tab-btn-jdbc")
+                .attribute("data-migrator-tab-btn", "jdbc")
+                .attribute("aria-selected", String.valueOf(jdbcActive))
+                .style("padding: 0.7rem 1.25rem; font-size: 0.92rem; font-weight: 700; border-radius: 8px 8px 0 0; cursor: pointer; border: 1px solid var(--border-color); "
+                        + (jdbcActive ? "background: #0284c7; color: white;" : "background: var(--bg-hover); color: var(--text-muted);")));
+
+        Div tabsBar = Div.of(tabSqlBtn, tabJdbcBtn);
+        tabsBar.modifier(new Modifier()
+                .attribute("id", "migrator-tabs-bar")
+                .attribute("role", "tablist")
+                .style("display: flex; gap: 0.5rem; flex-wrap: wrap; border-bottom: 2px solid var(--border-color); margin-bottom: -0.4rem;"));
+        root.add(tabsBar);
+
+        // Pestaña 1 (Predeterminada): Carga y Análisis de Script SQL PostgreSQL (.sql)
+        Div sqlTabPanel = Div.of(buildSqlScriptUploadCard());
+        sqlTabPanel.modifier(new Modifier()
+                .attribute("id", "migrator-tab-panel-sql")
+                .attribute("data-migrator-tab-panel", "sql")
+                .style(!jdbcActive ? "display: block;" : "display: none;"));
+        root.add(sqlTabPanel);
+
+        // Pestaña 2 (Colapsada/oculta al inicio): Conexión Directa JDBC PostgreSQL
+        Div jdbcTabPanel = Div.of(buildConnectionFormCard());
+        jdbcTabPanel.modifier(new Modifier()
+                .attribute("id", "migrator-tab-panel-jdbc")
+                .attribute("data-migrator-tab-panel", "jdbc")
+                .style(jdbcActive ? "display: block;" : "display: none;"));
+        root.add(jdbcTabPanel);
 
         // Panel de Descarga y Progreso de Migración (siempre presente para soporte en vivo y detención)
         root.add(buildProgressCard());
@@ -183,14 +238,6 @@ public class MigratorFluxView extends FluxView {
                 .attribute("value", "migrate_sql")
                 .style("padding: 0.72rem 1.5rem; font-size: 0.92rem; font-weight: 700; cursor: pointer; background: #4f46e5; color: white; border: none; border-radius: 6px;"));
 
-        Button btnDryRunSql = Button.of("🧪 Simular Script SQL (Dry-Run)");
-        btnDryRunSql.modifier(new Modifier()
-                .cssClass("app-btn-secondary")
-                .attribute("type", "submit")
-                .attribute("name", "action")
-                .attribute("value", "dry_run_sql")
-                .style("padding: 0.72rem 1.2rem; font-size: 0.92rem; font-weight: 600; cursor: pointer; border-radius: 6px;"));
-
         Button btnClearSql = Button.of("🧹 Limpiar");
         btnClearSql.modifier(new Modifier()
                 .cssClass("app-btn-secondary")
@@ -201,7 +248,7 @@ public class MigratorFluxView extends FluxView {
                 .attribute("formnovalidate", "formnovalidate")
                 .style("padding: 0.72rem 1.2rem; font-size: 0.92rem; font-weight: 700; cursor: pointer; background: #475569; color: white; border: none; border-radius: 6px;"));
 
-        Div buttonsRow = Div.of(btnAnalyzeSql, btnMigrateSql, btnDryRunSql, btnClearSql);
+        Div buttonsRow = Div.of(btnAnalyzeSql, btnMigrateSql, btnClearSql);
         buttonsRow.modifier(new Modifier().style("display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; padding-top: 0.5rem; border-top: 1px solid var(--border-color);"));
 
         Form sqlForm = Form.of(uploadRow, sqlEditorCol, checkBackend, buttonsRow)
@@ -652,6 +699,27 @@ public class MigratorFluxView extends FluxView {
     private Widget buildMigratorClientScript() {
         return RawScript.of("""
                 (function() {
+                    // 0. Alternar pestañas en /migrator (Script SQL predeterminado vs Conexión JDBC colapsada)
+                    const tabButtons = document.querySelectorAll('[data-migrator-tab-btn]');
+                    const tabPanels = document.querySelectorAll('[data-migrator-tab-panel]');
+                    function activateMigratorTab(tabId) {
+                        tabButtons.forEach(btn => {
+                            const isSelected = btn.getAttribute('data-migrator-tab-btn') === tabId;
+                            btn.setAttribute('aria-selected', String(isSelected));
+                            btn.style.background = isSelected ? (tabId === 'sql' ? '#4f46e5' : '#0284c7') : 'var(--bg-hover)';
+                            btn.style.color = isSelected ? 'white' : 'var(--text-muted)';
+                        });
+                        tabPanels.forEach(panel => {
+                            const show = panel.getAttribute('data-migrator-tab-panel') === tabId;
+                            panel.style.display = show ? 'block' : 'none';
+                        });
+                    }
+                    tabButtons.forEach(btn => {
+                        btn.addEventListener('click', () => {
+                            activateMigratorTab(btn.getAttribute('data-migrator-tab-btn'));
+                        });
+                    });
+
                     const globalSelects = document.querySelectorAll('select[data-global-engine-select="true"]');
                     const tableSelects = () => document.querySelectorAll('select[data-table-engine-select="true"]');
                     const mappingHiddenEngine = document.getElementById('mapping-hidden-target-engine');
@@ -773,7 +841,7 @@ public class MigratorFluxView extends FluxView {
                         }, 400);
                     }
 
-                    const asyncActions = new Set(['migrate_sql', 'dry_run_sql', 'migrate', 'dry-run']);
+                    const asyncActions = new Set(['migrate_sql', 'migrate', 'dry-run']);
                     ['migrator-sql-form', 'migrator-pg-form', 'migrator-mapping-form'].forEach(formId => {
                         const form = document.getElementById(formId);
                         if (!form) return;

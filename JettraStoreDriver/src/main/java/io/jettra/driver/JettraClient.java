@@ -360,12 +360,16 @@ public final class JettraClient implements AutoCloseable {
     }
 
     public JettraDatabase refreshDatabaseFromCluster(String name) {
+        return refreshDatabaseFromCluster(name, null, 0);
+    }
+
+    public JettraDatabase refreshDatabaseFromCluster(String name, String host, int port) {
         if (name == null || name.isBlank()) return null;
         String cleanName = name.trim();
         if (io.jettra.store.JettraStoreServer.getActiveInstance() != null) {
             return io.jettra.store.JettraStoreServer.getActiveInstance().getOrCreateDatabase(cleanName, null);
         }
-        syncDatabaseFromPrimary(null, 0, cleanName);
+        syncDatabaseFromPrimary(host, port, cleanName);
         return getDatabase(cleanName, null);
     }
 
@@ -660,35 +664,65 @@ public final class JettraClient implements AutoCloseable {
     }
 
     private void sendRemoteClusterMutation(io.jettra.store.cluster.JettraRaftFrame frame) {
-        if (frame == null || config == null || config.getClusterEndpoints().isEmpty()) {
+        if (frame == null || config == null) {
             return;
         }
-        String ep = config.getClusterEndpoints().get(0);
-        String host = "127.0.0.1";
-        int grpcPort = 50001;
-        int idx = ep.lastIndexOf(':');
-        if (idx > 0) {
-            host = ep.substring(0, idx).trim();
-            try { grpcPort = Integer.parseInt(ep.substring(idx + 1).trim()); } catch (Exception ignored) {}
-        } else if (!ep.isBlank()) {
-            host = ep.trim();
+        List<String> targets = new ArrayList<>();
+        if (ringEngine != null) {
+            for (ClusterNode peer : ringEngine.getPeers()) {
+                if (peer.getRole() == ClusterNode.Role.PRIMARY && peer.getIp() != null && peer.getPort() > 0) {
+                    String ep = peer.getIp().trim() + ":" + peer.getPort();
+                    if (!targets.contains(ep)) targets.add(ep);
+                }
+            }
         }
-        try {
-            sendClusterFrame(host, grpcPort, frame, 600, 1500);
-        } catch (Exception ignored) {}
+        if (config.getClusterEndpoints() != null) {
+            for (String ep : config.getClusterEndpoints()) {
+                if (ep != null && !ep.isBlank() && !targets.contains(ep.trim())) {
+                    targets.add(ep.trim());
+                }
+            }
+        }
+        for (String ep : targets) {
+            String host = "127.0.0.1";
+            int grpcPort = 50001;
+            int idx = ep.lastIndexOf(':');
+            if (idx > 0) {
+                host = ep.substring(0, idx).trim();
+                try { grpcPort = Integer.parseInt(ep.substring(idx + 1).trim()); } catch (Exception ignored) {}
+            } else if (!ep.isBlank()) {
+                host = ep.trim();
+            }
+            try {
+                var resp = sendClusterFrame(host, grpcPort, frame, 800, 2000);
+                if (resp != null && resp.frameType() == io.jettra.store.cluster.JettraRaftFrame.TYPE_ACK) {
+                    return;
+                }
+            } catch (Exception ignored) {}
+        }
     }
 
     public void replicateCreateIndex(String dbName, String colName, String indexName, String field, String type, boolean unique) {
-        if (!config.isClusterMultinodeActive()) return;
         if (io.jettra.store.JettraStoreServer.getActiveInstance() != null) {
+            if (!config.isClusterMultinodeActive()) return;
             io.jettra.store.JettraStoreServer.getActiveInstance().replicateCreateIndex(dbName, colName, indexName, field, type, unique);
+            return;
+        }
+        if (hasRemoteClusterEndpoints()) {
+            sendRemoteClusterMutation(io.jettra.store.cluster.JettraRaftFrame.createIndex(
+                    1L, 0L, "jettra-client", dbName, colName, indexName, field, type, unique));
         }
     }
 
     public void replicateDropIndex(String dbName, String indexName) {
-        if (!config.isClusterMultinodeActive()) return;
         if (io.jettra.store.JettraStoreServer.getActiveInstance() != null) {
+            if (!config.isClusterMultinodeActive()) return;
             io.jettra.store.JettraStoreServer.getActiveInstance().replicateDropIndex(dbName, indexName);
+            return;
+        }
+        if (hasRemoteClusterEndpoints()) {
+            sendRemoteClusterMutation(io.jettra.store.cluster.JettraRaftFrame.dropIndex(
+                    1L, 0L, "jettra-client", dbName, indexName));
         }
     }
 
@@ -1738,7 +1772,9 @@ public final class JettraClient implements AutoCloseable {
     public JettraIndexManager.IndexInfo createIndex(String databaseName, String collection, String indexName, String field, String type, boolean unique) {
         JettraDatabase db = getDatabase(databaseName);
         DocumentEngine docEngine = db.getDocumentEngine(collection);
-        return db.getIndexManager().createIndex(collection, indexName, field, type, unique, docEngine);
+        JettraIndexManager.IndexInfo info = db.getIndexManager().createIndex(collection, indexName, field, type, unique, docEngine);
+        replicateCreateIndex(databaseName, collection, indexName, field, type, unique);
+        return info;
     }
 
     public JettraIndexManager.IndexInfo createIndex(String collection, String indexName, String field, String type, boolean unique) {
@@ -1746,7 +1782,11 @@ public final class JettraClient implements AutoCloseable {
     }
 
     public boolean dropIndex(String databaseName, String indexName) {
-        return getDatabase(databaseName).getIndexManager().dropIndex(indexName);
+        boolean ok = getDatabase(databaseName).getIndexManager().dropIndex(indexName);
+        if (ok) {
+            replicateDropIndex(databaseName, indexName);
+        }
+        return ok;
     }
 
     public boolean dropIndex(String indexName) {
@@ -1770,22 +1810,34 @@ public final class JettraClient implements AutoCloseable {
     // =========================================================================
 
     public boolean replicateCreateEngine(String databaseName, String engineName, String engineType) {
+        return replicateCreateEngine(databaseName, engineName, engineType, new byte[0]);
+    }
+
+    public boolean replicateCreateEngine(String databaseName, String engineName, String engineType, byte[] metadataPayload) {
         JettraDatabase db = getDatabase(databaseName);
-        switch (engineType.toUpperCase()) {
+        String upperType = engineType != null ? engineType.toUpperCase() : "DOCUMENT";
+        switch (upperType) {
             case "DOCUMENT" -> db.getDocumentEngine(engineName);
-            case "KEYVALUE" -> db.getKeyValueEngine(engineName);
+            case "KEYVALUE", "KEY_VALUE" -> db.getKeyValueEngine(engineName);
             case "VECTOR" -> db.getVectorEngine(engineName, 128);
             case "GRAPH" -> db.getGraphEngine(engineName);
-            case "TIMESERIES" -> db.getTimeSeriesEngine(engineName);
+            case "TIMESERIES", "TIME_SERIES" -> db.getTimeSeriesEngine(engineName);
             case "GEOSPATIAL" -> db.getGeospatialEngine(engineName);
             case "COLUMNAR" -> db.getColumnarEngine(engineName);
             default -> db.getDocumentEngine(engineName);
         }
 
+        byte[] payload = (metadataPayload != null) ? metadataPayload : new byte[0];
+        if (io.jettra.store.JettraStoreServer.getActiveInstance() == null && hasRemoteClusterEndpoints()) {
+            sendRemoteClusterMutation(io.jettra.store.cluster.JettraRaftFrame.createEngine(
+                    1L, 0L, "jettra-client", databaseName, engineName, upperType, payload));
+            return true;
+        }
+
         var peers = ringEngine.getPeers();
         if (!peers.isEmpty()) {
             try (var replClient = new io.jettra.store.cluster.JettraClusterReplicationClient(ringEngine.getNodeId(), peers)) {
-                return replClient.broadcastCreateEngine(databaseName, engineName, engineType.toUpperCase(), new byte[0]);
+                return replClient.broadcastCreateEngine(databaseName, engineName, upperType, payload);
             } catch (Exception ignored) {}
         }
         return true;
@@ -2620,7 +2672,10 @@ public final class JettraClient implements AutoCloseable {
             List<io.jettra.store.core.JettraBucketSchema.AttributeRule> attributes) {
         var meta = getDatabase(databaseName).createBucket(engineType, bucketName, structureType, attributes);
         try {
-            replicateCreateEngine(databaseName, bucketName, engineType);
+            byte[] metaPayload = io.jettra.store.core.JettraBucketSchema
+                    .toBucketsCatalogJson(List.of(meta))
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            replicateCreateEngine(databaseName, bucketName, engineType, metaPayload);
         } catch (Exception ignored) {}
         return meta;
     }
@@ -2787,39 +2842,44 @@ public final class JettraClient implements AutoCloseable {
                     }
 
                     JettraStoreConfig scfg = JettraStoreConfig.load();
-                    Path metaFile = io.jettra.store.core.JettraDatabase.resolveMetaFile(cleanDb, scfg);
-                    if (metaFile == null) {
-                        String storageBase = (scfg != null && scfg.getStoragePath() != null && !scfg.getStoragePath().isBlank())
-                                ? scfg.getStoragePath()
-                                : "./data/jettra";
-                        metaFile = Path.of(storageBase, cleanDb + "_meta.json");
-                    }
-                    if (metaFile.getParent() != null) {
-                        Files.createDirectories(metaFile.getParent());
+                    JettraDatabase syncedDb = new JettraDatabase(cleanDb, scfg, ringEngine);
+                    if (syncedDb.loadFromSnapshotBytes(resp.payload())) {
+                        databases.put(cleanDb, syncedDb);
                     }
 
-                    boolean remoteHasContent = !remoteText.contains("\"buckets\": []")
-                            || remoteText.contains("\"memTableUsedBytes\"")
-                            || remoteText.contains("\"documentEngines\"")
-                            || remoteText.contains("\"keyValueEngines\"")
-                            || remoteText.contains("\"vectorEngines\"");
-
-                    boolean shouldApplyRemote = !Files.exists(metaFile)
-                            || remoteHasContent
-                            || resp.payload().length >= Files.size(metaFile);
-
-                    if (shouldApplyRemote) {
-                        Path tmp = metaFile.resolveSibling(metaFile.getFileName() + ".tmp");
-                        Files.write(tmp, resp.payload());
-                        try {
-                            Files.move(tmp, metaFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                        } catch (Exception atomicEx) {
-                            Files.move(tmp, metaFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    // Persistir snapshot en disco local solo si existe ruta escribible (best-effort)
+                    try {
+                        Path metaFile = io.jettra.store.core.JettraDatabase.resolveMetaFile(cleanDb, scfg);
+                        if (metaFile == null) {
+                            String storageBase = (scfg != null && scfg.getStoragePath() != null && !scfg.getStoragePath().isBlank())
+                                    ? scfg.getStoragePath()
+                                    : Path.of(System.getProperty("user.home"), "jettra", "data").toString();
+                            metaFile = Path.of(storageBase, cleanDb + "_meta.json");
                         }
-                        databases.remove(cleanDb);
-                        return true;
-                    }
+                        if (metaFile.getParent() != null) {
+                            Files.createDirectories(metaFile.getParent());
+                        }
+                        boolean remoteHasContent = !remoteText.contains("\"buckets\": []")
+                                || remoteText.contains("\"memTableUsedBytes\"")
+                                || remoteText.contains("\"documentEngines\"")
+                                || remoteText.contains("\"keyValueEngines\"")
+                                || remoteText.contains("\"vectorEngines\"");
+                        boolean shouldApplyRemote = !Files.exists(metaFile)
+                                || remoteHasContent
+                                || resp.payload().length >= Files.size(metaFile);
+
+                        if (shouldApplyRemote && (metaFile.getParent() == null || Files.isWritable(metaFile.getParent()))) {
+                            Path tmp = metaFile.resolveSibling(metaFile.getFileName() + ".tmp");
+                            Files.write(tmp, resp.payload());
+                            try {
+                                Files.move(tmp, metaFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                            } catch (Exception atomicEx) {
+                                Files.move(tmp, metaFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                            }
+                        }
+                    } catch (Exception ignoredDisk) {}
+                    return true;
                 } catch (Exception e) {
                     System.err.println("[JettraStoreDriver] Error aplicando snapshot remoto de '" + cleanDb + "': " + e.getMessage());
                 }

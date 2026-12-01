@@ -368,8 +368,10 @@ docker push <usuario>/jettrastoreexplorer:latest
 
 El gestor web **JettraStore Explorer** integra en la ruta **`/migrator`** una herramienta visual completa para migrar bases de datos relacionales **PostgreSQL** hacia el ecosistema multimodelo **JettraStore**, preservando la fidelidad absoluta de tipos críticos y generando automáticamente un proyecto backend moderno en **Java 25+** empaquetado en formato `.zip`.
 
-### 1. Parámetros de Conexión y Opciones de Migración en `/migrator`
-En la vista **`/migrator`** (accesible desde el menú lateral en el grupo **🗄️ Catálogo y Motores** y en la barra de pestañas superiores):
+### 1. Organización por Pestañas, Parámetros de Conexión y Opciones en `/migrator`
+La vista **`/migrator`** (accesible desde el menú lateral en el grupo **🗄️ Catálogo y Motores** y en la barra de pestañas superiores) se organiza en **dos pestañas**:
+1. **📄 Migrar desde Script SQL de PostgreSQL (.sql)** *(activa de forma predeterminada)*: permite subir un archivo `.sql` o pegar contenido SQL, elegir base destino y motor (`Motor Destino JettraStore`), analizar (`🔍 Analizar Script SQL`), crear la base en JettraStore (`🚀 Analizar y Crear Base de Datos en JettraStore`) o reiniciar el flujo con **`🧹 Limpiar`**. *(La opción `Simular Script (Dry-Run)` fue retirada del flujo `.sql` para simplificar la migración directa).*
+2. **🔌 Parámetros de Conexión PostgreSQL y Destino JettraStore** *(colapsada inicialmente; se despliega al hacer clic en su pestaña)*: para conectarse directamente por JDBC a un servidor PostgreSQL en vivo:
 - **Servidor Host PostgreSQL:** Dirección IP o hostname del servidor PostgreSQL (por defecto `127.0.0.1`).
 - **Puerto:** Puerto TCP de PostgreSQL (por defecto `5432`).
 - **Base de Datos Origen:** Nombre de la base de datos PostgreSQL a introspeccionar.

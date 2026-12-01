@@ -1590,7 +1590,9 @@ public class JettraStoreShellTest {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             try {
                 // 1. Validación sin argumentos
-                assertTrue(shell.executeCommand("IMPORT SQL").contains("[ERROR] Uso: IMPORT SQL"));
+                String emptyImportOut = shell.executeCommand("IMPORT SQL");
+                assertTrue(emptyImportOut.contains("[ERROR] Uso:") && emptyImportOut.contains("IMPORT SQL"),
+                        emptyImportOut);
 
                 // 2. Dry-run no debe escribir en disco/memoria
                 String dryOut = shell.executeCommand("IMPORT SQL \"" + sqlFile.toAbsolutePath() + "\" DB " + targetDb + " --dry-run");
@@ -1622,6 +1624,81 @@ public class JettraStoreShellTest {
             }
         } finally {
             Files.deleteIfExists(sqlFile);
+        }
+    }
+
+    @Test
+    @DisplayName("RF-54: Comando 'import <ruta.sql> ENGINE <MOTOR> <base-datos>', USE/STATS remotos y MemTable no vacía")
+    public void testImportCommandWithEngineSyntaxAndRemoteStatsRf54() throws Exception {
+        String dbName = "rf54_import_" + System.nanoTime();
+        Path isolatedStorage = Files.createTempDirectory("jettra_rf54_shell_isolated_");
+        Path sqlFile = Files.createTempFile("rf54_facturas_", ".sql");
+        String prevStorage = System.getProperty("jettra.storage.path");
+        String sqlScript = """
+                CREATE TABLE cuentas_kv (
+                    id INT PRIMARY KEY,
+                    clave VARCHAR(60) NOT NULL,
+                    valor NUMERIC(10,2)
+                );
+                CREATE INDEX idx_cuentas_clave ON cuentas_kv (clave);
+                INSERT INTO cuentas_kv (id, clave, valor) VALUES (1, 'usd', 100.00), (2, 'eur', 200.50);
+                """;
+        Files.writeString(sqlFile, sqlScript, java.nio.charset.StandardCharsets.UTF_8);
+
+        try {
+            // 1. Verificar sintaxis: import <ruta-archivo.sql> ENGINE <MOTOR> <base-datos> [--dry-run]
+            try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                JettraStoreShellApp shell = new JettraStoreShellApp(client);
+
+                // Dry-run con la sintaxis sin palabra 'SQL' y sin 'DB'
+                String dryOut = shell.executeCommand("import \"" + sqlFile.toAbsolutePath() + "\" ENGINE KEY_VALUE " + dbName + " --dry-run");
+                assertFalse(dryOut.contains("Comando desconocido"), "No debe reportar comando desconocido: " + dryOut);
+                assertTrue(dryOut.contains("SIMULACIÓN (--dry-run)") && dryOut.contains("KEY_VALUE"), dryOut);
+
+                // Ejecución real import <ruta.sql> ENGINE KEY_VALUE <base-datos>
+                String importOut = shell.executeCommand("import \"" + sqlFile.toAbsolutePath() + "\" ENGINE KEY_VALUE " + dbName);
+                assertFalse(importOut.contains("Comando desconocido"), importOut);
+                assertTrue(importOut.contains("RESUMEN: 1 bucket(s) migrado(s) | 2 registro(s) importado(s)"), importOut);
+
+                // Autocompletado con IMPORT sin 'SQL'
+                java.util.List<String> impComp = shell.autocomplete("IMP");
+                assertTrue(impComp.contains("IMPORT "), impComp.toString());
+                java.util.List<String> engComp = shell.autocomplete("import " + sqlFile + " ENGINE KEY");
+                assertTrue(engComp.stream().anyMatch(c -> c.endsWith("KEY_VALUE")), engComp.toString());
+            }
+
+            // 2. Nuevo Shell conectado por CONNECT <host> <port> con almacenamiento aislado / diferente al servidor
+            System.setProperty("jettra.storage.path", isolatedStorage.toAbsolutePath().toString());
+            try (JettraClient initialDummy = JettraClient.connect("127.0.0.1", 59999, "admin", "admin-jettra")) {
+                JettraStoreShellApp remoteShell = new JettraStoreShellApp(initialDummy);
+                String connOut = remoteShell.executeCommand("CONNECT 127.0.0.1 " + sharedGrpcPort);
+                assertTrue(connOut.contains("[CONNECTED]"), connOut);
+
+                String useOut = remoteShell.executeCommand("USE " + dbName);
+                assertTrue(useOut.contains("Conmutado a base de datos activa"), useOut);
+
+                String statsOut = remoteShell.executeCommand("STATS");
+                assertTrue(statsOut.contains("- Buckets Totales:     1"), "Debe reportar 1 bucket: " + statsOut);
+                assertTrue(statsOut.contains("- Registros Totales:   2"), "Debe reportar 2 registros: " + statsOut);
+                assertTrue(statsOut.contains("cuentas_kv (2)"), "Debe mostrar cuentas_kv bajo Clave-Valor: " + statsOut);
+                assertFalse(statsOut.contains("MemTable Utilizada:  0,00 KB") || statsOut.contains("MemTable Utilizada:  0.00 KB"),
+                        "MemTable no debe quedar en 0 KB cuando existen registros: " + statsOut);
+            }
+        } finally {
+            if (prevStorage == null) {
+                System.clearProperty("jettra.storage.path");
+            } else {
+                System.setProperty("jettra.storage.path", prevStorage);
+            }
+            try (JettraClient cleanupClient = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                cleanupClient.dropDatabase(dbName);
+            } catch (Exception ignored) {}
+            Files.deleteIfExists(sqlFile);
+            try (var walk = Files.walk(isolatedStorage)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                });
+            }
         }
     }
 }
