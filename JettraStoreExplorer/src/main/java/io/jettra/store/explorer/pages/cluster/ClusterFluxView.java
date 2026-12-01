@@ -10,6 +10,7 @@ import io.jettra.flux.widgets.Form;
 import io.jettra.flux.widgets.Header;
 import io.jettra.flux.widgets.JettraButton;
 import io.jettra.flux.widgets.Link;
+import io.jettra.flux.widgets.Modal;
 import io.jettra.flux.widgets.Paragraph;
 import io.jettra.flux.widgets.RawScript;
 import io.jettra.flux.widgets.Row;
@@ -279,7 +280,7 @@ public class ClusterFluxView extends FluxView {
                 nodeStatRow("Rendimiento QPS:", String.format(java.util.Locale.US, "%,d ops/s (%s)", displayQps, latencyText), "node-qps-", node.getId(), "#38bdf8")
         ).modifier(new Modifier().style("width: 100%; font-size: 0.82rem; margin-bottom: 1rem;"));
 
-        // Acciones sobre el nodo: Apagar / Encender en tiempo real vía LifecycleManager + Explorar + Expulsar
+        // Acciones sobre el nodo: Apagar / Encender en tiempo real vía LifecycleManager + Expulsar (solo si INACTIVE)
         String jsSafeId = node.getId().replace("'", "\\'");
         String jsSafeName = node.getName().replace("'", "\\'");
         JettraButton lifecycleBtn = isActive
@@ -295,29 +296,21 @@ public class ClusterFluxView extends FluxView {
                 ? "shutdownNode('" + jsSafeId + "', '" + jsSafeName + "', " + isPrimary + ")"
                 : "startNode('" + jsSafeId + "', '" + jsSafeName + "', " + isPrimary + ")"));
 
-        Link exploreBtn = Link.of("/explorer?node=" + node.getId(), "Ver Datos");
-        exploreBtn.modifier(new Modifier().cssClass("app-btn-secondary"));
-
         List<Widget> actionWidgets = new ArrayList<>();
         actionWidgets.add(lifecycleBtn);
-        actionWidgets.add(exploreBtn);
 
         if (!"node-01".equalsIgnoreCase(node.getId())) {
-            if (isActive) {
-                JettraButton blockedRemoveBtn = JettraButton.of("Expulsar (Detener primero)").severity(JettraButton.Severity.SECONDARY);
-                blockedRemoveBtn.modifier(new Modifier()
-                    .cssClass("app-btn-secondary")
-                    .style("opacity: 0.6; cursor: not-allowed;")
-                    .attribute("title", "No se puede remover un nodo activo (RUNNING). Primero debe detener el nodo y luego removerlo.")
-                    .attribute("onclick", "alert('Operación bloqueada: El nodo " + jsSafeId + " está ACTIVO (RUNNING). Primero debe detenerlo con el botón Apagar Nodo y luego removerlo del clúster.'); return false;"));
-                actionWidgets.add(blockedRemoveBtn);
-            } else {
-                Link deleteBtn = Link.of("/cluster?action=remove_node&nodeId=" + node.getId(), "Expulsar");
-                deleteBtn.modifier(new Modifier()
-                    .cssClass("app-btn-danger")
-                    .attribute("onclick", "return confirm('¿Está seguro de remover el nodo detenido " + jsSafeId + " del clúster? Los demás nodos activos seguirán operando sin interrupciones.');"));
-                actionWidgets.add(deleteBtn);
-            }
+            // El botón Expulsar solo se muestra cuando el nodo está INACTIVO (no se puede expulsar un nodo activo)
+            JettraButton removeBtn = JettraButton.of("Expulsar").severity(JettraButton.Severity.DANGER);
+            removeBtn.id("node-remove-btn-" + node.getId());
+            removeBtn.modifier(new Modifier()
+                .attribute("id", "node-remove-btn-" + node.getId())
+                .attribute("data-node-remove-btn", node.getId())
+                .attribute("data-node-name", node.getName())
+                .cssClass("app-btn-danger")
+                .style(isActive ? "display: none;" : "display: inline-flex;")
+                .attribute("onclick", "openRemoveNodeModal('" + jsSafeId + "', '" + jsSafeName + "')"));
+            actionWidgets.add(removeBtn);
         }
 
         Row actionsRow = Row.of(actionWidgets.toArray(new Widget[0]));
@@ -458,6 +451,9 @@ public class ClusterFluxView extends FluxView {
                     + '</div></div>'
                     + '<div style="display: flex; gap: 0.5rem; align-items: center; border-top: 1px solid var(--border-color); padding-top: 0.85rem; justify-content: flex-end;">'
                     + '<button type="button" id="node-lifecycle-btn-' + node.id + '" data-node-lifecycle-btn="' + node.id + '" data-node-name="' + (node.name || node.id) + '" class="' + (isActive ? 'app-btn-warning' : 'app-btn-primary') + '">' + (isActive ? 'Apagar Nodo' : 'Actualizar Nodo') + '</button>'
+                    + (String(node.id).toLowerCase() !== 'node-01'
+                        ? '<button type="button" id="node-remove-btn-' + node.id + '" data-node-remove-btn="' + node.id + '" data-node-name="' + (node.name || node.id) + '" class="app-btn-danger" style="' + (isActive ? 'display: none;' : 'display: inline-flex;') + '">Expulsar</button>'
+                        : '')
                     + '</div>';
                 grid.appendChild(card);
             }
@@ -501,7 +497,7 @@ public class ClusterFluxView extends FluxView {
                     card.style.borderTop = '4px solid ' + (isActive ? (isPrimary ? '#ffd700' : '#10b981') : '#ef4444');
                 }
 
-                // 5. Tarjeta: Botón de Ciclo de Vida (Apagar / Encender)
+                // 5. Tarjeta: Botón de Ciclo de Vida (Apagar / Encender) y Botón Expulsar (solo si INACTIVE)
                 const btn = getNodeElement('node-lifecycle-btn', nodeId);
                 if (btn) {
                     btn.textContent = isActive ? 'Apagar Nodo' : 'Actualizar Nodo';
@@ -514,6 +510,14 @@ public class ClusterFluxView extends FluxView {
                         } else {
                             startNode(nodeId, safeName, isPrimary);
                         }
+                    };
+                }
+                const removeBtn = getNodeElement('node-remove-btn', nodeId);
+                if (removeBtn) {
+                    const safeRemoveName = removeBtn.getAttribute('data-node-name') || nodeId;
+                    removeBtn.style.display = isActive ? 'none' : 'inline-flex';
+                    removeBtn.onclick = function() {
+                        openRemoveNodeModal(nodeId, safeRemoveName);
                     };
                 }
 
@@ -709,7 +713,77 @@ public class ClusterFluxView extends FluxView {
             // 3. Disparo de sincronización inmediata al renderizar la vista
             setTimeout(pollClusterLiveStatus, 100);
 
-            async function shutdownNode(nodeId, nodeName, isPrimary) {
+            let pendingShutdownNode = null;
+            let pendingRemoveNode = null;
+
+            function shutdownNode(nodeId, nodeName, isPrimary) {
+                pendingShutdownNode = { nodeId: nodeId, nodeName: nodeName || nodeId, isPrimary: !!isPrimary };
+                const promptEl = document.getElementById('shutdownModalPrompt');
+                const detailsEl = document.getElementById('shutdownModalDetails');
+                if (promptEl) {
+                    promptEl.textContent = '¿Desea apagar el nodo "' + pendingShutdownNode.nodeName + '" (' + nodeId + ')?';
+                }
+                if (detailsEl) {
+                    detailsEl.textContent = pendingShutdownNode.isPrimary
+                        ? 'Este nodo tiene rol PRIMARY. Al apagarlo se disparará failover Raft automático hacia el siguiente nodo elegible y el nodo pasará a estado INACTIVE / OFFLINE.'
+                        : 'El nodo dejará de recibir replicación y pasará a estado INACTIVE / OFFLINE. Una vez detenido podrá expulsarlo del clúster si lo desea.';
+                }
+                const modal = document.getElementById('shutdownNodeModal');
+                if (modal) {
+                    modal.style.display = 'flex';
+                }
+            }
+
+            function closeShutdownNodeModal() {
+                const modal = document.getElementById('shutdownNodeModal');
+                if (modal) modal.style.display = 'none';
+                pendingShutdownNode = null;
+            }
+
+            async function confirmShutdownNode() {
+                if (!pendingShutdownNode) return;
+                const target = pendingShutdownNode;
+                closeShutdownNodeModal();
+                await executeShutdownNode(target.nodeId, target.nodeName, target.isPrimary);
+            }
+
+            function openRemoveNodeModal(nodeId, nodeName) {
+                pendingRemoveNode = { nodeId: nodeId, nodeName: nodeName || nodeId };
+                const promptEl = document.getElementById('removeModalPrompt');
+                const detailsEl = document.getElementById('removeModalDetails');
+                if (promptEl) {
+                    promptEl.textContent = '¿Está seguro de expulsar el nodo inactivo "' + pendingRemoveNode.nodeName + '" (' + nodeId + ') del clúster?';
+                }
+                if (detailsEl) {
+                    detailsEl.textContent = 'Esta acción removerá permanentemente el nodo detenido de cluster-state.config. Los demás nodos activos continuarán operando sin interrupciones.';
+                }
+                const modal = document.getElementById('removeNodeModal');
+                if (modal) {
+                    modal.style.display = 'flex';
+                }
+            }
+
+            function closeRemoveNodeModal() {
+                const modal = document.getElementById('removeNodeModal');
+                if (modal) modal.style.display = 'none';
+                pendingRemoveNode = null;
+            }
+
+            function confirmRemoveNode() {
+                if (!pendingRemoveNode) return;
+                const targetId = pendingRemoveNode.nodeId;
+                closeRemoveNodeModal();
+                window.location.href = '/cluster?action=remove_node&nodeId=' + encodeURIComponent(targetId);
+            }
+
+            window.addEventListener('click', function(e) {
+                const shutdownModal = document.getElementById('shutdownNodeModal');
+                if (shutdownModal && e.target === shutdownModal) closeShutdownNodeModal();
+                const removeModal = document.getElementById('removeNodeModal');
+                if (removeModal && e.target === removeModal) closeRemoveNodeModal();
+            });
+
+            async function executeShutdownNode(nodeId, nodeName, isPrimary) {
                 const btn = getNodeElement('node-lifecycle-btn', nodeId);
                 if (btn) {
                     btn.setAttribute('data-node-name', nodeName);
@@ -764,7 +838,89 @@ public class ClusterFluxView extends FluxView {
                 }
             }
             """);
-        return Div.of(toast, script);
+        Modal shutdownModal = buildShutdownConfirmationModal();
+        Modal removeModal = buildRemoveConfirmationModal();
+        return Div.of(toast, shutdownModal, removeModal, script);
+    }
+
+    private Modal buildShutdownConfirmationModal() {
+        Header modalTitle = Header.of(3, "⚠️ Confirmar Apagado de Nodo");
+        modalTitle.modifier(new Modifier().style("margin: 0 0 0.75rem 0; font-size: 1.15rem; color: #f59e0b;"));
+
+        Paragraph modalPrompt = Paragraph.of("¿Desea apagar el nodo seleccionado?");
+        modalPrompt.modifier(new Modifier()
+            .attribute("id", "shutdownModalPrompt")
+            .style("margin: 0 0 0.75rem 0; font-size: 0.95rem; color: var(--text-main); font-weight: 600;"));
+
+        Widget detailsBox = Div.of(Text.of(""));
+        detailsBox.modifier(new Modifier()
+            .attribute("id", "shutdownModalDetails")
+            .style("background: rgba(15, 23, 42, 0.85); border: 1px solid #334155; border-radius: 8px; padding: 0.85rem; margin-bottom: 1.25rem; font-size: 0.84rem; color: #cbd5e1; line-height: 1.55;"));
+
+        JettraButton cancelBtn = JettraButton.of("Cancelar")
+            .severity(JettraButton.Severity.SECONDARY)
+            .type(JettraButton.Type.OUTLINED);
+        cancelBtn.modifier(new Modifier()
+            .attribute("id", "cancelShutdownNodeBtn")
+            .cssClass("app-btn-secondary")
+            .attribute("onclick", "closeShutdownNodeModal()"));
+
+        JettraButton confirmBtn = JettraButton.of("Confirmar Apagado")
+            .severity(JettraButton.Severity.WARNING)
+            .type(JettraButton.Type.SOLID);
+        confirmBtn.modifier(new Modifier()
+            .attribute("id", "confirmShutdownNodeBtn")
+            .cssClass("app-btn-warning")
+            .style("font-weight: 700;")
+            .attribute("onclick", "confirmShutdownNode()"));
+
+        Row actionsRow = Row.of(cancelBtn, confirmBtn);
+        actionsRow.modifier(new Modifier().style("display: flex; justify-content: flex-end; gap: 0.75rem;"));
+
+        Modal modal = Modal.of(modalTitle, modalPrompt, detailsBox, actionsRow).open(false);
+        modal.id("shutdownNodeModal");
+        modal.modifier(new Modifier().attribute("id", "shutdownNodeModal").style("z-index: 3100 !important;"));
+        return modal;
+    }
+
+    private Modal buildRemoveConfirmationModal() {
+        Header modalTitle = Header.of(3, "🗑️ Confirmar Expulsión de Nodo");
+        modalTitle.modifier(new Modifier().style("margin: 0 0 0.75rem 0; font-size: 1.15rem; color: #ef4444;"));
+
+        Paragraph modalPrompt = Paragraph.of("¿Está seguro de expulsar el nodo inactivo del clúster?");
+        modalPrompt.modifier(new Modifier()
+            .attribute("id", "removeModalPrompt")
+            .style("margin: 0 0 0.75rem 0; font-size: 0.95rem; color: var(--text-main); font-weight: 600;"));
+
+        Widget detailsBox = Div.of(Text.of(""));
+        detailsBox.modifier(new Modifier()
+            .attribute("id", "removeModalDetails")
+            .style("background: rgba(15, 23, 42, 0.85); border: 1px solid #7f1d1d; border-radius: 8px; padding: 0.85rem; margin-bottom: 1.25rem; font-size: 0.84rem; color: #fecaca; line-height: 1.55;"));
+
+        JettraButton cancelBtn = JettraButton.of("Cancelar")
+            .severity(JettraButton.Severity.SECONDARY)
+            .type(JettraButton.Type.OUTLINED);
+        cancelBtn.modifier(new Modifier()
+            .attribute("id", "cancelRemoveNodeBtn")
+            .cssClass("app-btn-secondary")
+            .attribute("onclick", "closeRemoveNodeModal()"));
+
+        JettraButton confirmBtn = JettraButton.of("Confirmar Expulsión")
+            .severity(JettraButton.Severity.DANGER)
+            .type(JettraButton.Type.SOLID);
+        confirmBtn.modifier(new Modifier()
+            .attribute("id", "confirmRemoveNodeBtn")
+            .cssClass("app-btn-danger")
+            .style("font-weight: 700;")
+            .attribute("onclick", "confirmRemoveNode()"));
+
+        Row actionsRow = Row.of(cancelBtn, confirmBtn);
+        actionsRow.modifier(new Modifier().style("display: flex; justify-content: flex-end; gap: 0.75rem;"));
+
+        Modal modal = Modal.of(modalTitle, modalPrompt, detailsBox, actionsRow).open(false);
+        modal.id("removeNodeModal");
+        modal.modifier(new Modifier().attribute("id", "removeNodeModal").style("z-index: 3100 !important;"));
+        return modal;
     }
 
     private String escapeHtml(String s) {

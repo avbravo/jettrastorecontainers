@@ -375,4 +375,43 @@ public class ClusterStateExplorerTest {
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g2, 2000));
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r2, 2000));
     }
+
+    @Test
+    @DisplayName("ClusterFluxView omite botón Ver Datos y usa diálogos JettraFlux Modal para Apagar y Expulsar nodos inactivos")
+    public void testClusterFluxViewRemovesVerDatosAndUsesJettraFluxModals() throws Exception {
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        var originalNodes = new java.util.ArrayList<>(plugin.getServerNodes());
+        try {
+            var activeNode2 = new io.jettra.store.explorer.model.ServerNodeInfo(
+                    "node-02", "node-02", "SECONDARY", "127.0.0.1", 50002,
+                    10.0f, 256, 2048, 512, 1000, 0, 10000, 0.5f, 4, true);
+            var inactiveNode3 = new io.jettra.store.explorer.model.ServerNodeInfo(
+                    "node-03", "node-03", "SECONDARY", "127.0.0.1", 50003,
+                    10.0f, 256, 2048, 512, 1000, 0, 10000, 0.5f, 4, false);
+            plugin.restoreServerNodes(java.util.List.of(activeNode2, inactiveNode3));
+
+            io.jettra.server.flux.FluxRenderer renderer = new io.jettra.server.flux.FluxRenderer();
+            String html = renderer.render(new io.jettra.store.explorer.pages.cluster.ClusterFluxView().build(), "Cluster");
+
+            JettraAssert.assertFalse(html.contains("Ver Datos"), "El botón 'Ver Datos' debe haberse eliminado de /cluster");
+            JettraAssert.assertFalse(html.contains("Expulsar (Detener primero)"), "No debe renderizarse el botón bloqueado con alert()");
+            JettraAssert.assertTrue(html.contains("shutdownNodeModal"), "Debe existir el diálogo JettraFlux Modal de confirmación de apagado");
+            JettraAssert.assertTrue(html.contains("removeNodeModal"), "Debe existir el diálogo JettraFlux Modal de confirmación de expulsión");
+            JettraAssert.assertTrue(html.contains("Confirmar Apagado"), "El modal de apagado debe contener el botón Confirmar Apagado");
+            JettraAssert.assertTrue(html.contains("Confirmar Expulsión"), "El modal de expulsión debe contener el botón Confirmar Expulsión");
+            JettraAssert.assertTrue(html.contains("openRemoveNodeModal('node-02'") && html.contains("openRemoveNodeModal('node-03'"),
+                    "Los nodos no-PRIMARY deben invocar el modal JettraFlux openRemoveNodeModal");
+            JettraAssert.assertTrue(html.contains("node-remove-btn-node-02") && html.contains("node-remove-btn-node-03"),
+                    "Cada nodo elegible debe incluir su botón Expulsar controlable dinámicamente");
+            // Verificar que el bloque <script> no contiene comillas mal escapadas que rompan el parseo JS
+            JettraAssert.assertFalse(html.contains("openRemoveNodeModal(''"),
+                    "El JavaScript renderizado no debe tener comillas rotas en openRemoveNodeModal");
+            JettraAssert.assertTrue(html.contains("function shutdownNode(")
+                    && html.contains("function openRemoveNodeModal(")
+                    && html.contains("function pollClusterLiveStatus("),
+                    "El script de /cluster debe declarar shutdownNode, openRemoveNodeModal y pollClusterLiveStatus");
+        } finally {
+            plugin.restoreServerNodes(originalNodes);
+        }
+    }
 }
