@@ -1824,6 +1824,9 @@ public final class JettraClient implements AutoCloseable {
         JettraDatabase db = getDatabase(databaseName);
         DocumentEngine docEngine = db.getDocumentEngine(collection);
         JettraIndexManager.IndexInfo info = db.getIndexManager().createIndex(collection, indexName, field, type, unique, docEngine);
+        if (db.isPersistentDiskMode()) {
+            db.saveToDisk();
+        }
         replicateCreateIndex(databaseName, collection, indexName, field, type, unique);
         return info;
     }
@@ -1833,8 +1836,12 @@ public final class JettraClient implements AutoCloseable {
     }
 
     public boolean dropIndex(String databaseName, String indexName) {
-        boolean ok = getDatabase(databaseName).getIndexManager().dropIndex(indexName);
+        JettraDatabase db = getDatabase(databaseName);
+        boolean ok = db.getIndexManager().dropIndex(indexName);
         if (ok) {
+            if (db.isPersistentDiskMode()) {
+                db.saveToDisk();
+            }
             replicateDropIndex(databaseName, indexName);
         }
         return ok;
@@ -3146,6 +3153,14 @@ public final class JettraClient implements AutoCloseable {
 
     public Set<String> findIdsByBucketIndex(String databaseName, String bucketName, String field, Object value) {
         return getDatabase(databaseName).getIndexManager().findDocIds(bucketName, field, value);
+    }
+
+    public io.jettra.store.core.JettraBucketPageStore.BucketPageStats getBucketPageStats(String databaseName, String bucketName) {
+        return getDatabase(databaseName).getBucketPageStats(bucketName);
+    }
+
+    public List<io.jettra.store.core.JettraBucketPageStore.BucketPageStats> listBucketPageStats(String databaseName) {
+        return getDatabase(databaseName).listBucketPageStats();
     }
 
     // =========================================================================

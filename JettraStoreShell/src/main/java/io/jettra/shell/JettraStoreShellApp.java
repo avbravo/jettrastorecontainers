@@ -2956,23 +2956,32 @@ public final class JettraStoreShellApp implements AutoCloseable {
             return "[ERROR] Uso: DESCRIBE BUCKET <nombre>";
         }
         String dbName = resolveActiveDb();
-        var meta = getSyncedDatabase(dbName).findBucketMetadata(bucketName);
-        if (meta == null) {
+        JettraDatabase db = getSyncedDatabase(dbName);
+        var meta = db.findBucketMetadata(bucketName);
+        String resolvedName = meta != null ? meta.bucketName() : db.resolveDocumentBucketName(bucketName);
+        boolean existsInEngines = meta != null || db.getAllBucketNames().stream()
+                .anyMatch(n -> n != null && n.equalsIgnoreCase(resolvedName));
+        if (!existsInEngines) {
             return String.format(
                     "[INFO] Bucket '%s' en DB '%s' no tiene metadatos explícitos (opera con estructura NONE por defecto).",
                     bucketName, dbName);
         }
+        String engineLabel = meta != null ? meta.engineType() : db.getEngineType(resolvedName);
+        String structLabel = meta != null ? meta.structureType().name() : "NONE";
+        var pageStats = db.getBucketPageStats(resolvedName);
         StringBuilder sb = new StringBuilder();
         sb.append(String.format("Bucket: %s | DB: %s | Engine: %s | Estructura: %s%n",
-                meta.bucketName(), meta.databaseName(), meta.engineType(), meta.structureType()));
-        if (meta.structureType() == io.jettra.store.core.JettraBucketSchema.StructureType.DEFINED) {
+                resolvedName, dbName, engineLabel, structLabel));
+        sb.append(String.format("Almacenamiento: %s | Directorio: %s | Páginas .jettra: %d (%s)%n",
+                db.getStorageMode().getCode(), pageStats.directoryPath(), pageStats.pageCount(), pageStats.getFormattedSize()));
+        if (meta != null && meta.structureType() == io.jettra.store.core.JettraBucketSchema.StructureType.DEFINED) {
             sb.append("Atributos definidos:\n");
             for (var a : meta.attributes()) {
                 sb.append(String.format("  - %s (%s) | reglas: [%s] | %s%n",
                         a.atribute_name(), a.type_atribute(), a.jettra_rules(), a.description()));
             }
         }
-        var idxs = client.listBucketIndexes(dbName, meta.bucketName());
+        var idxs = client.listBucketIndexes(dbName, resolvedName);
         sb.append(String.format("Índices del bucket (%d):%n", idxs.size()));
         for (var idx : idxs) {
             sb.append(String.format("  - %s ON (%s) [%s%s] entradas=%d%n",
@@ -3817,8 +3826,16 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
         }
 
+        int totalPages = 0;
+        long totalPageBytes = 0L;
+        for (var ps : db.listBucketPageStats()) {
+            totalPages += ps.pageCount();
+            totalPageBytes += ps.totalPageBytes();
+        }
+
         return String.format("""
                 === ESTADÍSTICAS DE BASE DE DATOS: '%s' ===
+                - Modo Almacenamiento: %s
                 - Buckets Totales:     %d
                 - Registros Totales:   %d
                 - Documentos:          %s
@@ -3829,9 +3846,12 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 - Geoespacial (GIS):   %s
                 - Columnar (OLAP):     %s
                 - Java Records:        %s
+                - Páginas .jettra:     %d página(s) (%.2f KB)
                 - Índices Secundarios: %d
                 - MemTable Utilizada:  %.2f KB
-                """, currentDatabase, db.getAllBucketNames().size(),
+                """, currentDatabase,
+                db.getStorageMode().getCode(),
+                db.getAllBucketNames().size(),
                 Math.max(totalRecords, db.getAllRecordCount()),
                 formatEngineBucketList(docNames, docCount),
                 formatEngineBucketList(kvNames, name -> Math.max(db.getKeyValueEngine(name).size(), docCount.applyAsLong(name))),
@@ -3845,6 +3865,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     long rCount = rec != null ? rec.count() : 0L;
                     return Math.max(rCount, docCount.applyAsLong(name));
                 }),
+                totalPages, (totalPageBytes / 1024.0),
                 db.getIndexManager().listIndexes(null).size(),
                 (db.getEffectiveMemTableUsedBytes() / 1024.0));
     }
@@ -5752,7 +5773,19 @@ public final class JettraStoreShellApp implements AutoCloseable {
     }
 
     // --- Control de Buckets / Units, Conteo y Visualización de Registros ---
-    private record BucketInventoryRow(String engine, String unitType, String name, long count, String status) {
+    private record BucketInventoryRow(String engine, String unitType, String name, long count, String pagesInfo, String status) {
+    }
+
+    private String formatBucketPagesSummary(JettraDatabase db, String bucketName) {
+        try {
+            var ps = db.getBucketPageStats(bucketName);
+            if (!db.isPersistentDiskMode() && ps.pageCount() == 0) {
+                return "0 pág (JVM-RAM)";
+            }
+            return ps.pageCount() + " pág (" + ps.getFormattedSize() + ")";
+        } catch (Exception ignored) {
+            return "0 pág";
+        }
     }
 
     private List<BucketInventoryRow> collectBucketInventory(JettraDatabase db) {
@@ -5785,49 +5818,57 @@ public final class JettraStoreShellApp implements AutoCloseable {
         List<BucketInventoryRow> rows = new ArrayList<>();
         for (String bucket : docNames) {
             var de = db.getDocumentEngineIfPresent(bucket);
-            rows.add(new BucketInventoryRow("DOCUMENT", "Bucket", bucket, de != null ? de.count() : 0L, "ACTIVE (In-Memory)"));
+            rows.add(new BucketInventoryRow("DOCUMENT", "Bucket", bucket, de != null ? de.count() : 0L,
+                    formatBucketPagesSummary(db, bucket), "ACTIVE (In-Memory)"));
         }
         for (String col : vecNames) {
             var vEng = db.getVectorEngine(col, 3);
             var de = db.getDocumentEngineIfPresent(col);
             long count = Math.max(vEng.size(), de != null ? de.count() : 0L);
-            rows.add(new BucketInventoryRow("VECTOR", "Vector Index [" + vEng.getDimensions() + "d]", col, count, "INDEXED (HNSW)"));
+            rows.add(new BucketInventoryRow("VECTOR", "Vector Index [" + vEng.getDimensions() + "d]", col, count,
+                    formatBucketPagesSummary(db, col), "INDEXED (HNSW)"));
         }
         for (String col : graphNames) {
             var gEng = db.getGraphEngine(col);
             var de = db.getDocumentEngineIfPresent(col);
             long count = Math.max(gEng.size(), de != null ? de.count() : 0L);
-            rows.add(new BucketInventoryRow("GRAPH", "Property Graph", col, count, "TOPOLOGY (In-Memory)"));
+            rows.add(new BucketInventoryRow("GRAPH", "Property Graph", col, count,
+                    formatBucketPagesSummary(db, col), "TOPOLOGY (In-Memory)"));
         }
         for (String col : tsNames) {
             var ts = db.getTimeSeriesEngine(col);
             var de = db.getDocumentEngineIfPresent(col);
             long count = Math.max(ts.size(), de != null ? de.count() : 0L);
-            rows.add(new BucketInventoryRow("TIMESERIES", "Metric Series", col, count, "APPEND-ONLY (Delta)"));
+            rows.add(new BucketInventoryRow("TIMESERIES", "Metric Series", col, count,
+                    formatBucketPagesSummary(db, col), "APPEND-ONLY (Delta)"));
         }
         for (String col : kvNames) {
             var kv = db.getKeyValueEngine(col);
             var de = db.getDocumentEngineIfPresent(col);
             long count = Math.max(kv.size(), de != null ? de.count() : 0L);
-            rows.add(new BucketInventoryRow("KEYVALUE", "KV Store", col, count, "HASH-MAP (Persistent)"));
+            rows.add(new BucketInventoryRow("KEYVALUE", "KV Store", col, count,
+                    formatBucketPagesSummary(db, col), "HASH-MAP (Persistent)"));
         }
         for (String col : geoNames) {
             var geo = db.getGeospatialEngine(col);
             var de = db.getDocumentEngineIfPresent(col);
             long count = Math.max(geo.size(), de != null ? de.count() : 0L);
-            rows.add(new BucketInventoryRow("GEOSPATIAL", "Spatial Layer", col, count, "R-TREE (Spatial)"));
+            rows.add(new BucketInventoryRow("GEOSPATIAL", "Spatial Layer", col, count,
+                    formatBucketPagesSummary(db, col), "R-TREE (Spatial)"));
         }
         for (String col : colNames) {
             var colEng = db.getColumnarEngine(col);
             var de = db.getDocumentEngineIfPresent(col);
             long count = Math.max(colEng.size(), de != null ? de.count() : 0L);
-            rows.add(new BucketInventoryRow("COLUMNAR", "Column Family", col, count, "ARROW/SLOT (Compressed)"));
+            rows.add(new BucketInventoryRow("COLUMNAR", "Column Family", col, count,
+                    formatBucketPagesSummary(db, col), "ARROW/SLOT (Compressed)"));
         }
         for (String col : recNames) {
             var recEng = db.getRecordsEngine(col);
             var de = db.getDocumentEngineIfPresent(col);
             long count = Math.max(recEng != null ? recEng.count() : 0L, de != null ? de.count() : 0L);
-            rows.add(new BucketInventoryRow("RECORDS", "Typed Java Record", col, count, "TYPED-HEAP (Zero-Copy)"));
+            rows.add(new BucketInventoryRow("RECORDS", "Typed Java Record", col, count,
+                    formatBucketPagesSummary(db, col), "TYPED-HEAP (Zero-Copy)"));
         }
         return rows;
     }
@@ -5866,19 +5907,19 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         StringBuilder sb = new StringBuilder();
-        sb.append("==============================================================================================\n");
+        sb.append("==============================================================================================================\n");
         sb.append(String.format(
                 "                BUCKETS / UNITS EN BASE DE DATOS: '%s'                                        \n",
                 currentDatabase));
-        sb.append("==============================================================================================\n");
-        sb.append("+-------------+----------------------+--------------------+-----------+----------------------+\n");
-        sb.append("| Motor       | Tipo de Unidad       | Nombre de Unidad   | Registros | Estado               |\n");
-        sb.append("+-------------+----------------------+--------------------+-----------+----------------------+\n");
+        sb.append("==============================================================================================================\n");
+        sb.append("+-------------+----------------------+--------------------+-----------+-------------------+----------------------+\n");
+        sb.append("| Motor       | Tipo de Unidad       | Nombre de Unidad   | Registros | Páginas (.jettra) | Estado               |\n");
+        sb.append("+-------------+----------------------+--------------------+-----------+-------------------+----------------------+\n");
         for (BucketInventoryRow r : rows) {
-            sb.append(String.format("| %-11s | %-20s | %-18s | %-9d | %-20s |\n",
-                    r.engine(), r.unitType(), r.name(), r.count(), r.status()));
+            sb.append(String.format("| %-11s | %-20s | %-18s | %-9d | %-17s | %-20s |\n",
+                    r.engine(), r.unitType(), r.name(), r.count(), r.pagesInfo(), r.status()));
         }
-        sb.append("+-------------+----------------------+--------------------+-----------+----------------------+\n");
+        sb.append("+-------------+----------------------+--------------------+-----------+-------------------+----------------------+\n");
         sb.append(String.format("Total: %d bucket(s)/unit(s) registrados en la base de datos '%s'.\n", rows.size(),
                 currentDatabase));
         return sb.toString();

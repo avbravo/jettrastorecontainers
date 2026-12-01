@@ -3260,3 +3260,12 @@ Cuando **JettraStoreShell** se conecta a un servidor o clúster remoto (`CONNECT
 3. **Unificación de motores en `Bucket`s:** Tanto `SHOW BUCKETS`, `SHOW RECORDS`, `COUNT` como `STATS` muestran los `Bucket`s declarados en `bucketSchemas` junto con los registros reales de todos los motores (`DOCUMENT`, `KEY_VALUE`, `VECTOR`, `GRAPH`, `TIMESERIES`, `GEOSPATIAL`, `COLUMNAR`, `JAVA_RECORD`).
 4. **Replicación completa de mutaciones desde la CLI:** Las operaciones `CREATE BUCKET ... TYPE|ENGINE ...`, `DROP BUCKET` (`TYPE_DROP_ENGINE`), `INSERT INTO`, `UPDATE`, `DELETE` y sentencias `SQL` mutantes se persisten en disco y se replican al servidor activo (tanto en clúster `PRIMARY -> SECONDARY` como en servidor remoto independiente).
 
+
+---
+
+## Inspección de Páginas `.jettra`, Directorios de `Bucket` e Índices Sincronizados (RF-59)
+
+1. **`STATS` / `DB STATS`:** Muestra el modo de almacenamiento activo (`Modo Almacenamiento`) y el total consolidado de páginas `.jettra` y tamaño (`Páginas .jettra: <N> página(s) (<KB>)`).
+2. **`SHOW BUCKETS`:** Incorpora la columna **`Páginas (.jettra)`** indicando por cada `Bucket` y motor la cantidad de páginas `.jettra` en disco (o `0 pág (JVM-RAM)` en modo volátil).
+3. **`DESCRIBE BUCKET <nombre>`:** Detalla el directorio físico del `Bucket` en disco (`Directorio`), la cantidad y tamaño de sus páginas `.jettra` y sus índices persistidos con conteo real de entradas.
+4. **Cobertura `JettraTestRunner`:** `BucketPageAndIndexShellTest` verifica los comandos `STATS`, `SHOW BUCKETS`, `DESCRIBE BUCKET` y `SHOW INDEXES` frente a un servidor `JettraStoreServer` en ejecución.

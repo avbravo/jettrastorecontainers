@@ -3010,28 +3010,48 @@ public class JettraStorePlugin {
                     recordInfos.add(new EngineRecordInfo(recId, engType, bName, summary, detailsJson, ts, version));
                 }
 
-                Set<String> syncedRecordIds = new HashSet<>();
+                List<EngineRecordInfo> syncedList = new ArrayList<>();
+                Map<String, EngineRecordInfo> syncedById = new LinkedHashMap<>();
                 for (EngineRecordInfo ri : recordInfos) {
-                    syncedRecordIds.add(ri.getId().trim().toLowerCase(Locale.ROOT));
+                    syncedById.put(ri.getId().trim().toLowerCase(Locale.ROOT), ri);
                 }
+                Set<String> syncedRecordIds = new HashSet<>();
                 if (prev != null && !prev.getSampleRecords().isEmpty()) {
                     for (EngineRecordInfo prevRec : prev.getSampleRecords()) {
-                        if (prevRec != null && prevRec.getId() != null
-                                && syncedRecordIds.add(prevRec.getId().trim().toLowerCase(Locale.ROOT))) {
-                            recordInfos.add(prevRec);
+                        if (prevRec == null || prevRec.getId() == null) continue;
+                        String rk = prevRec.getId().trim().toLowerCase(Locale.ROOT);
+                        if (syncedRecordIds.add(rk)) {
+                            EngineRecordInfo fresh = syncedById.get(rk);
+                            syncedList.add(fresh != null ? fresh : prevRec);
                         }
                     }
                     if (totalBytes == 0L) {
                         totalBytes = prev.getTotalBytes();
                     }
                 }
+                for (EngineRecordInfo ri : recordInfos) {
+                    String rk = ri.getId().trim().toLowerCase(Locale.ROOT);
+                    if (syncedRecordIds.add(rk)) {
+                        syncedList.add(ri);
+                    }
+                }
+
+                boolean isStreamedCatalogBucket = prev != null
+                        && prev.getTotalObjects() > Math.max(25, prev.getSampleRecords().size());
+                long effectiveTotalObjects = isStreamedCatalogBucket
+                        ? Math.max(syncedList.size(), prev.getTotalObjects())
+                        : (prev != null && rawRecords.isEmpty()
+                                ? Math.max(syncedList.size(), prev.getTotalObjects())
+                                : syncedList.size());
 
                 EngineBucketInfo bucketInfo = new EngineBucketInfo(
                         cleanDb, bName, engType,
-                        Math.max(recordInfos.size(),
-                                prev != null && rawRecords.isEmpty() ? prev.getTotalObjects() : recordInfos.size()),
+                        effectiveTotalObjects,
                         totalBytes,
                         "Bucket persistido en " + cleanDb + " [" + engType + " • " + structType + "]");
+                try {
+                    refreshBucketPageMetrics(cleanDb, bucketInfo);
+                } catch (Exception ignored) {}
                 bucketInfo.setStructureType(structType);
                 if (bm.attributes() != null && !bm.attributes().isEmpty()) {
                     bucketInfo.setAttributes(bm.attributes());
@@ -3040,7 +3060,7 @@ public class JettraStorePlugin {
                     bucketInfo.setStructureType("DEFINED");
                     bucketInfo.setAttributes(prev.getAttributes());
                 }
-                bucketInfo.getSampleRecords().addAll(recordInfos);
+                bucketInfo.getSampleRecords().addAll(syncedList);
 
                 // Sincronizar índices reales asociados a este Bucket (fusionando índices
                 // existentes sin duplicar)
@@ -4346,6 +4366,24 @@ public class JettraStorePlugin {
                 || r.getDetails().toLowerCase().contains(lower);
     }
 
+    private void refreshBucketPageMetrics(String dbName, EngineBucketInfo bucket) {
+        if (dbName == null || bucket == null || bucket.getBucketName() == null) {
+            return;
+        }
+        try {
+            var pageStats = getDriverClient().getBucketPageStats(dbName, bucket.getBucketName());
+            if (pageStats != null) {
+                bucket.setPageCount(pageStats.pageCount());
+                bucket.setPageBytes(pageStats.totalPageBytes());
+                bucket.setBucketDirectoryPath(pageStats.directoryPath());
+                bucket.setPageFiles(pageStats.pageFiles());
+                if (bucket.getTotalBytes() == 0L && pageStats.totalPageBytes() > 0L) {
+                    bucket.setTotalBytes(pageStats.totalPageBytes());
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
     // --- Operaciones CRUD Registros ---
     public synchronized String addRecord(String dbName, String bucketName, String id, String summary, String details) {
         EngineBucketInfo bucket = getBucket(dbName, bucketName);
@@ -4369,6 +4407,7 @@ public class JettraStorePlugin {
                 sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putRecord(1L, 0L, "jettra-explorer",
                         dbName, bucketName, effectiveId, docBytes));
             }
+            refreshBucketPageMetrics(dbName, bucket);
             logPoliceIncident("MemTable Purge Dog", "Nuevo registro '" + effectiveId + "' insertado en " + bucketName,
                     "OK",
                     "Escritura en WAL y MemTable");
@@ -4446,6 +4485,7 @@ public class JettraStorePlugin {
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putDocument(1L, 0L, "jettra-explorer",
                         dbName, bucketName, id, docBytes));
+                refreshBucketPageMetrics(dbName, bucket);
                 logPoliceIncident("MemTable Purge Dog",
                         "Registro '" + id + "' actualizado a versión v" + target.getVersion(), "OK",
                         "Mutación aplicada en Direct Memory");
@@ -4495,6 +4535,7 @@ public class JettraStorePlugin {
                     sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.deleteRecord(1L, 0L, "jettra-explorer",
                             dbName, bucketName, id));
                 }
+                refreshBucketPageMetrics(dbName, bucket);
             }
             logPoliceIncident("MemTable Purge Dog", "Tombstone generado para registro '" + id + "' en " + bucketName,
                     "WARN", "Marcado para compactación SSTable");

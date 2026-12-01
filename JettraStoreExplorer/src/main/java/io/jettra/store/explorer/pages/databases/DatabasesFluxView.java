@@ -898,7 +898,7 @@ public class DatabasesFluxView extends FluxView {
                     );
                     Widget statsCell = Div.of(
                             FluxUi.coloredSpan(String.format("%,d", b.getTotalObjects()), "font-weight:700; display:block; color:var(--text-main);"),
-                            FluxUi.coloredSpan(b.getFormattedSize(), "color:var(--text-muted); font-size:0.74rem; display:block;")
+                            FluxUi.coloredSpan(b.getFormattedSize() + " • " + b.getPageCount() + " pág .jettra", "color:var(--text-muted); font-size:0.74rem; display:block;")
                     );
                     Widget actionsCell = Div.of(bucketActions.toArray(new Widget[0]))
                             .modifier(new Modifier().style("display:flex; justify-content:flex-end; align-items:center; gap:0.35rem; white-space:nowrap;"));

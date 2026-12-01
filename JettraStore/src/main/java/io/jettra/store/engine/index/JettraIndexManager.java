@@ -5,6 +5,7 @@ import io.jettra.collections.set.UnifiedSet;
 import io.jettra.json.JettraJson;
 import io.jettra.json.JsonArray;
 import io.jettra.json.JsonObject;
+import io.jettra.store.core.JettraBucketPageStore;
 import io.jettra.store.core.JettraStoreConfig;
 import io.jettra.store.engine.models.DocumentEngine;
 
@@ -93,6 +94,11 @@ public final class JettraIndexManager {
         return null;
     }
 
+    private Path resolveDatabaseDirectory() {
+        String base = (config != null && config.getStoragePath() != null) ? config.getStoragePath() : ".";
+        return Path.of(base, databaseName);
+    }
+
     private Path resolveIndexesMetadataFile() {
         String base = (config != null && config.getStoragePath() != null) ? config.getStoragePath() : ".";
         return Path.of(base, databaseName + "_indexes.json");
@@ -104,7 +110,7 @@ public final class JettraIndexManager {
     }
 
     public synchronized void saveIndexesAndSequencesToDisk() {
-        if (!diskPersistenceEnabled) {
+        if (!diskPersistenceEnabled || (config != null && config.getStorageMode() != null && config.getStorageMode().isJvmRam())) {
             return;
         }
         try {
@@ -139,10 +145,95 @@ public final class JettraIndexManager {
             Path tmpSeq = seqFile.resolveSibling(seqFile.getFileName().toString() + ".tmp");
             Files.writeString(tmpSeq, seqSb.toString(), StandardCharsets.UTF_8);
             Files.move(tmpSeq, seqFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+
+            savePerBucketIndexesToDisk();
         } catch (Exception ignored) {}
     }
 
+    public synchronized void savePerBucketIndexesToDisk() {
+        if (!diskPersistenceEnabled || (config != null && config.getStorageMode() != null && config.getStorageMode().isJvmRam())) {
+            return;
+        }
+        try {
+            Path dbDir = resolveDatabaseDirectory();
+            Map<String, List<IndexInfo>> byBucket = new LinkedHashMap<>();
+            for (IndexInfo info : indexMetadata.values()) {
+                if (info != null && info.bucket() != null && !info.bucket().isBlank()) {
+                    byBucket.computeIfAbsent(info.bucket(), k -> new ArrayList<>()).add(info);
+                }
+            }
+            for (var entry : byBucket.entrySet()) {
+                JettraBucketPageStore.writeBucketIndexes(dbDir, entry.getKey(), entry.getValue(), this);
+            }
+            Path bucketsRoot = JettraBucketPageStore.resolveBucketsRoot(dbDir);
+            if (Files.isDirectory(bucketsRoot)) {
+                Set<String> activeSegments = new HashSet<>();
+                for (String b : byBucket.keySet()) {
+                    activeSegments.add(JettraBucketPageStore.sanitizeBucketSegment(b));
+                }
+                try (var stream = Files.list(bucketsRoot)) {
+                    for (Path child : stream.toList()) {
+                        if (Files.isDirectory(child) && !activeSegments.contains(child.getFileName().toString())) {
+                            String seg = child.getFileName().toString();
+                            Files.deleteIfExists(child.resolve(seg + ".idx.jettra"));
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public synchronized void loadPerBucketIndexesFromDisk() {
+        if (!diskPersistenceEnabled || (config != null && config.getStorageMode() != null && config.getStorageMode().isJvmRam())) {
+            return;
+        }
+        try {
+            Path bucketsRoot = JettraBucketPageStore.resolveBucketsRoot(resolveDatabaseDirectory());
+            if (!Files.isDirectory(bucketsRoot)) {
+                return;
+            }
+            try (var stream = Files.list(bucketsRoot)) {
+                for (Path bucketDir : stream.toList()) {
+                    if (!Files.isDirectory(bucketDir)) continue;
+                    try {
+                        for (var snap : JettraBucketPageStore.readBucketIndexes(bucketDir)) {
+                            registerRestoredIndexMetadata(
+                                    snap.name(), snap.bucket(), snap.field(), snap.type(),
+                                    snap.unique(), snap.entriesCount(), snap.createdAt(), snap.sequenceValue());
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void registerRestoredIndexMetadata(
+            String name,
+            String bucket,
+            String field,
+            String type,
+            boolean unique,
+            long entriesCount,
+            long createdAt,
+            long sequenceValue) {
+        if (name == null || bucket == null || field == null) return;
+        String normType = type != null ? type.toUpperCase(Locale.ROOT) : "BTREE";
+        IndexInfo info = new IndexInfo(name, bucket, field, normType, unique || isAutoIncrementType(normType), entriesCount, createdAt);
+        indexMetadata.putIfAbsent(name, info);
+        indexData.computeIfAbsent(name, k -> UnifiedMap.newMap(64));
+        if (isNumericType(normType)) {
+            numericIndexData.computeIfAbsent(name, k -> new TreeMap<>());
+        }
+        if (isAutoIncrementType(normType)) {
+            autoIncrementSequences.computeIfAbsent(sequenceKey(bucket, field), k -> new AtomicLong(0))
+                    .accumulateAndGet(sequenceValue, Math::max);
+        }
+    }
+
     public final synchronized void loadIndexesAndSequencesFromDisk() {
+        if (!diskPersistenceEnabled || (config != null && config.getStorageMode() != null && config.getStorageMode().isJvmRam())) {
+            return;
+        }
         try {
             Path seqFile = resolveSequencesFile();
             if (Files.exists(seqFile)) {
@@ -176,22 +267,13 @@ public final class JettraIndexManager {
                                 boolean unique = Boolean.TRUE.equals(o.get("unique"));
                                 long entries = o.get("entriesCount") instanceof Number n ? n.longValue() : 0L;
                                 long created = o.get("createdAt") instanceof Number n ? n.longValue() : System.currentTimeMillis();
-                                if (name != null && col != null && field != null) {
-                                    IndexInfo info = new IndexInfo(name, col, field, type.toUpperCase(Locale.ROOT), unique, entries, created);
-                                    indexMetadata.putIfAbsent(name, info);
-                                    indexData.computeIfAbsent(name, k -> UnifiedMap.newMap(64));
-                                    if (isNumericType(type)) {
-                                        numericIndexData.computeIfAbsent(name, k -> new TreeMap<>());
-                                    }
-                                    if (isAutoIncrementType(type)) {
-                                        autoIncrementSequences.computeIfAbsent(sequenceKey(col, field), k -> new AtomicLong(0));
-                                    }
-                                }
+                                registerRestoredIndexMetadata(name, col, field, type, unique, entries, created, 0L);
                             }
                         }
                     }
                 }
             }
+            loadPerBucketIndexesFromDisk();
         } catch (Exception ignored) {}
     }
 
@@ -517,23 +599,29 @@ public final class JettraIndexManager {
                             }
                         }
                     }
+                    boolean addedEntry = false;
                     UnifiedMap<Object, Object> inverted = indexData.computeIfAbsent(info.name(), k -> new UnifiedMap<>(256));
                     synchronized (inverted) {
                         Object existing = inverted.get(val);
                         if (existing == null) {
                             inverted.put(val, id);
+                            addedEntry = true;
                         } else if (existing instanceof String firstId) {
                             if (!firstId.equals(id)) {
                                 UnifiedSet<String> set = new UnifiedSet<>(4);
                                 set.add(firstId);
                                 set.add(id);
                                 inverted.put(val, set);
+                                addedEntry = true;
                             }
                         } else if (existing instanceof UnifiedSet<?> rawSet) {
                             @SuppressWarnings("unchecked")
                             UnifiedSet<String> set = (UnifiedSet<String>) rawSet;
-                            set.add(id);
+                            addedEntry = set.add(id);
                         }
+                    }
+                    if (addedEntry) {
+                        adjustEntriesCount(info.name(), 1L);
                     }
                 }
             }
@@ -565,6 +653,7 @@ public final class JettraIndexManager {
                         }
                     }
                 }
+                long removedCount = 0L;
                 UnifiedMap<Object, Object> inverted = indexData.get(info.name());
                 if (inverted != null) {
                     synchronized (inverted) {
@@ -575,11 +664,14 @@ public final class JettraIndexManager {
                                 if (existing instanceof String singleId) {
                                     if (singleId.equals(id)) {
                                         inverted.remove(val);
+                                        removedCount = 1L;
                                     }
                                 } else if (existing instanceof UnifiedSet<?> rawSet) {
                                     @SuppressWarnings("unchecked")
                                     UnifiedSet<String> set = (UnifiedSet<String>) rawSet;
-                                    set.remove(id);
+                                    if (set.remove(id)) {
+                                        removedCount = 1L;
+                                    }
                                     if (set.isEmpty()) {
                                         inverted.remove(val);
                                     }
@@ -592,11 +684,14 @@ public final class JettraIndexManager {
                                 if (v instanceof String singleId) {
                                     if (singleId.equals(id)) {
                                         keysToRemove.add(entry.getKey());
+                                        removedCount++;
                                     }
                                 } else if (v instanceof UnifiedSet<?> rawSet) {
                                     @SuppressWarnings("unchecked")
                                     UnifiedSet<String> set = (UnifiedSet<String>) rawSet;
-                                    set.remove(id);
+                                    if (set.remove(id)) {
+                                        removedCount++;
+                                    }
                                     if (set.isEmpty()) {
                                         keysToRemove.add(entry.getKey());
                                     }
@@ -608,7 +703,41 @@ public final class JettraIndexManager {
                         }
                     }
                 }
+                if (removedCount > 0L) {
+                    adjustEntriesCount(info.name(), -removedCount);
+                }
             }
+        }
+    }
+
+    private void adjustEntriesCount(String indexName, long delta) {
+        indexMetadata.computeIfPresent(indexName, (k, old) -> new IndexInfo(
+                old.name(), old.bucket(), old.field(), old.type(), old.unique(),
+                Math.max(0L, old.entriesCount() + delta), old.createdAt()));
+    }
+
+    public boolean needsPopulation(String indexName) {
+        UnifiedMap<Object, Object> data = indexData.get(indexName);
+        return data == null || data.isEmpty();
+    }
+
+    public synchronized void removeBucketIndexes(String bucketName) {
+        if (bucketName == null || bucketName.isBlank()) return;
+        String target = bucketName.trim();
+        List<String> toRemove = new ArrayList<>();
+        for (IndexInfo info : indexMetadata.values()) {
+            if (info.bucket().equalsIgnoreCase(target)) {
+                toRemove.add(info.name());
+            }
+        }
+        for (String name : toRemove) {
+            indexMetadata.remove(name);
+            indexData.remove(name);
+            numericIndexData.remove(name);
+        }
+        autoIncrementSequences.keySet().removeIf(k -> k.startsWith(target.toLowerCase(Locale.ROOT) + ":"));
+        if (!toRemove.isEmpty()) {
+            saveIndexesAndSequencesToDisk();
         }
     }
 

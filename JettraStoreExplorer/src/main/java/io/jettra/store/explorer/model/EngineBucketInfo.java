@@ -13,6 +13,10 @@ public class EngineBucketInfo implements Serializable {
     private String engineType; // DOCUMENT, RELATIONAL, KEY_VALUE, GRAPH, VECTOR, TIMESERIES, GEOSPATIAL, COLUMNAR
     private long totalObjects;
     private long totalBytes;
+    private int pageCount;
+    private long pageBytes;
+    private String bucketDirectoryPath = "";
+    private List<String> pageFiles = new ArrayList<>();
     private String description;
     private String structureType = "NONE"; // NONE o DEFINED
     private List<io.jettra.store.core.JettraBucketSchema.AttributeRule> attributes = new ArrayList<>();
@@ -43,6 +47,19 @@ public class EngineBucketInfo implements Serializable {
     public long getTotalObjects() { return totalObjects; }
     public void setTotalObjects(long o) { this.totalObjects = o; }
     public long getTotalBytes() { return totalBytes; }
+    public void setTotalBytes(long totalBytes) { this.totalBytes = Math.max(0L, totalBytes); }
+    public int getPageCount() { return pageCount; }
+    public void setPageCount(int pageCount) { this.pageCount = Math.max(0, pageCount); }
+    public long getPageBytes() { return pageBytes; }
+    public void setPageBytes(long pageBytes) { this.pageBytes = Math.max(0L, pageBytes); }
+    public String getBucketDirectoryPath() { return bucketDirectoryPath != null ? bucketDirectoryPath : ""; }
+    public void setBucketDirectoryPath(String bucketDirectoryPath) {
+        this.bucketDirectoryPath = bucketDirectoryPath != null ? bucketDirectoryPath.trim() : "";
+    }
+    public List<String> getPageFiles() { return pageFiles; }
+    public void setPageFiles(List<String> pageFiles) {
+        this.pageFiles = pageFiles != null ? new ArrayList<>(pageFiles) : new ArrayList<>();
+    }
     public String getDescription() { return description; }
     public void setDescription(String description) {
         this.description = description != null ? description.trim() : "";

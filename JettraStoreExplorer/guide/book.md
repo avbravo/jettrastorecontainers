@@ -860,3 +860,13 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
 3. **Protección de ruta y sesión en `/query`:**
    - Si el usuario ya se encuentra dentro de `/query` y el `PRIMARY` deja de estar disponible o entra en transición, tanto el servidor (`GET /query`, `POST /query`, `QueryConsoleFluxView`) como el cliente reactivo bloquean la ejecución de consultas SQL, deshabilitan el botón de envío y muestran la alerta `#queryPrimaryBlockedAlert` sin producir errores no controlados.
 
+
+---
+
+## Visualización de Páginas `.jettra`, Directorios de `Bucket` e Índices (RF-59)
+
+1. **Modelo `EngineBucketInfo` y sincronización (`JettraStorePlugin`):** Cada `Bucket` sincronizado conserva el conteo de páginas `.jettra` (`pageCount`), tamaño total (`pageBytes`), listado de archivos `page_*.jettra` (`pageFiles`) y ruta del directorio físico (`bucketDirectoryPath`), actualizándose también después de operaciones CRUD e indexación.
+2. **Vistas `/databases` y `/explorer`:**
+   - La tabla de `Bucket`s por motor en `/databases` (`DatabasesFluxView`) muestra `<N> pág .jettra` debajo de la capacidad y conteo de objetos de cada bucket.
+   - La cabecera contextual de `/explorer` (`RecordExplorerFluxView`) muestra el badge de páginas `.jettra` y el directorio físico del `Bucket` junto a su estructura, registros e índices activos.
+3. **Cobertura `JettraTestRunner`:** `BucketPageAndIndexExplorerTest` valida la sincronización de `EngineBucketInfo`, la presencia de índices persistidos y el renderizado HTML de páginas `.jettra` en `DatabasesFluxView` y `RecordExplorerFluxView`.

@@ -1555,3 +1555,11 @@ En el modelo de arranque desacoplado de **JettraStore**:
 * **Replicación remota en servidor independiente y multinodo:** Las operaciones `createDatabase`, `dropDatabase`, `createBucket`, `dropBucket` (`TYPE_DROP_ENGINE`), `deleteDocument` y sentencias `sql(...)` con `INSERT`/`UPDATE`/`DELETE` propagan los cambios hacia los endpoints remotos configurados.
 
 
+
+---
+
+## Métricas de Directorios de `Bucket`, Páginas `.jettra` y Sincronización de Índices (RF-59)
+
+* **`JettraClient.getBucketPageStats(databaseName, bucketName)` y `listBucketPageStats(databaseName)`:** Exponen desde el almacenamiento local o desde instantáneas Raft remotas (`bucketPageStats` en `JettraDatabase`) la ruta real del directorio del `Bucket`, la cantidad de páginas `.jettra`, el total de bytes persistidos, los nombres de página (`page_000001.jettra`, ...) y el estado de verificación CRC32.
+* **Sincronización tras creación/eliminación de índices y reinicios:** `JettraClient.createIndex(...)` y `dropIndex(...)` persisten los metadatos y archivos `.idx.jettra` por bucket cuando el modo de almacenamiento es persistente (`OFF-HEAP` / `DISK-MEMORY`), garantizando que tras un reinicio del servidor `findIdsByBucketIndex` y `findIdsByNumericRange` operen con índices sincronizados.
+* **Cobertura `JettraTestRunner`:** `BucketPageAndIndexDriverTest` verifica la persistencia de páginas `.jettra`, el reporte de `BucketPageStats` y la consulta indexada tras reinicio completo del servidor `JettraStoreServer`.

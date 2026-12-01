@@ -635,11 +635,16 @@ public class RecordExplorerFluxView extends FluxView {
                 FluxUi.pillBadge("🗄️ " + currentDb, "#00d4ff")
         ).modifier(new Modifier().style("display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;"));
 
-        Widget metricsRow = Div.of(
-                FluxUi.pillBadge(structureLabel, isDefined ? "#10b981" : "#94a3b8"),
-                FluxUi.pillBadge("📄 " + String.format("%,d", totalRecords) + " registro(s)", "#38bdf8"),
-                FluxUi.pillBadge("⚡ " + bucketInfo.getIndexes().size() + " índice(s)", "#c084fc")
-        ).modifier(new Modifier().style("display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; margin-top: 0.45rem;"));
+        List<Widget> metricBadges = new ArrayList<>();
+        metricBadges.add(FluxUi.pillBadge(structureLabel, isDefined ? "#10b981" : "#94a3b8"));
+        metricBadges.add(FluxUi.pillBadge("📄 " + String.format("%,d", totalRecords) + " registro(s)", "#38bdf8"));
+        metricBadges.add(FluxUi.pillBadge("💾 " + bucketInfo.getPageCount() + " pág .jettra", "#10b981"));
+        metricBadges.add(FluxUi.pillBadge("⚡ " + bucketInfo.getIndexes().size() + " índice(s)", "#c084fc"));
+        if (!bucketInfo.getBucketDirectoryPath().isBlank()) {
+            metricBadges.add(FluxUi.pillBadge("📁 " + bucketInfo.getBucketDirectoryPath(), "#64748b"));
+        }
+        Widget metricsRow = Div.of(metricBadges.toArray(new Widget[0]))
+                .modifier(new Modifier().style("display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; margin-top: 0.45rem;"));
 
         List<Widget> cardChildren = new ArrayList<>();
         cardChildren.add(titleRow);

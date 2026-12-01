@@ -3695,3 +3695,19 @@ cd /jettra/data
   * `JettraClusterTransportServer` valida que una trama `TYPE_CREATE_ENGINE` sin payload no sobrescriba una definición `BucketMetadata` (`DEFINED`) previamente registrada.
   * La trama `JettraRaftFrame.TYPE_DROP_ENGINE` (`0x1C`) elimina el `Bucket` del catálogo y motores en el servidor `PRIMARY` y propaga la operación a los nodos `SECONDARY`.
 
+
+---
+
+### 7.9 Almacenamiento por Directorios de `Bucket`, Páginas `.jettra` e Índices Persistidos (RF-59)
+
+Para garantizar persistencia binaria consistente y trazable por cada `Bucket` e índice:
+
+1. **Directorios de `Bucket` y páginas binarias `.jettra` (`JettraBucketPageStore`):**
+   - En los modos persistentes **`OFF-HEAP`** y **`DISK-MEMORY`**, cada `Bucket` se persiste dentro de `<jettra.storage.path>/<db>/buckets/<bucket>/` como un directorio propio con páginas numeradas **`page_000001.jettra`**, **`page_000002.jettra`**, etc.
+   - Cada página `.jettra` incluye encabezado binario (`magic=JTRP`, versión de formato, número de página, tipo de motor, nombre del bucket, conteo de registros, tamaño de payload) y verificación de integridad **CRC32** al leer.
+   - En modo **`JVM-RAM`**, todas las operaciones de `Bucket`s, registros e índices permanecen estrictamente en memoria sin escribir archivos ni directorios en disco.
+2. **Persistencia y sincronización de índices (`.idx.jettra`):**
+   - `JettraIndexManager` persiste los índices secundarios (`BTREE`, `HASH`, `SPARSE`, `NUMERIC`, `AUTO_INCREMENT`) y sus secuencias tanto en `<storagePath>/<db>_indexes.json` / `_sequences.json` como por bucket en `<dbDir>/buckets/<bucket>/<bucket>.idx.jettra` (con checksum CRC32), manteniendo actualizado el conteo vivo `entriesCount` en cada inserción/eliminación.
+   - Al abrir o recuperar una base de datos (`JettraDatabase.loadBucketRecordsFromDiskIfNeeded()` + `synchronizeLoadedIndexesWithEngines()`), `JettraStore` recupera los registros desde las páginas `.jettra` verificadas y reconstruye/sincroniza las estructuras de índice en memoria y las secuencias `AUTO_INCREMENT`.
+3. **Verificación automatizada (`JettraTestRunner`):**
+   - `BucketDirectoryPageAndIndexTest` valida creación de directorios de bucket, particionamiento en múltiples páginas `.jettra`, detección de corrupción CRC32, recuperación completa tras reinicio sin JSON heredados y ausencia de escritura en disco bajo `JVM-RAM`.
