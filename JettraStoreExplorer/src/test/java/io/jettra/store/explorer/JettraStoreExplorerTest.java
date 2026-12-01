@@ -3787,4 +3787,203 @@ public class JettraStoreExplorerTest {
                         plugin.deleteDatabase(targetDb);
                 }
         }
+
+        @Test
+        @DisplayName("RF-53: Botón Limpiar, lista completa de motores y override de motor por tabla en /migrator")
+        public void testMigratorClearFullEngineListAndPerTableOverrides() throws Exception {
+                ensureSharedServer();
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                String targetDb = "rf53_override_" + System.nanoTime();
+                try {
+                        // 1. Verificar botón Limpiar y lista completa de motores en GET /migrator
+                        HttpResponse<String> initialRes = get("/migrator");
+                        JettraAssert.assertEquals(200, initialRes.statusCode());
+                        String initialHtml = initialRes.body();
+                        JettraAssert.assertTrue(initialHtml.contains("Limpiar") && initialHtml.contains("value=\"clear\""),
+                                        "Debe mostrar el botón Limpiar en /migrator");
+                        for (String engine : java.util.List.of(
+                                        "DOCUMENT", "KEY_VALUE", "VECTOR", "GRAPH",
+                                        "TIME_SERIES", "GEOSPATIAL", "COLUMNAR", "OBJECT", "JAVA_RECORD")) {
+                                JettraAssert.assertTrue(initialHtml.contains("<option value=\"" + engine + "\""),
+                                                "El selector Motor Destino JettraStore debe incluir '" + engine + "'");
+                        }
+
+                        // 2. Analizar script SQL con motor global KEY_VALUE -> preselecciona KEY_VALUE por tabla
+                        String sqlScript = """
+                                        CREATE TABLE cuentas (
+                                            id SERIAL PRIMARY KEY,
+                                            titular VARCHAR(80) NOT NULL,
+                                            saldo NUMERIC(12,2)
+                                        );
+                                        CREATE TABLE metricas (
+                                            id SERIAL PRIMARY KEY,
+                                            indicador VARCHAR(40) NOT NULL,
+                                            valor NUMERIC(10,2)
+                                        );
+                                        CREATE TABLE eventos (
+                                            id SERIAL PRIMARY KEY,
+                                            detalle VARCHAR(120)
+                                        );
+                                        INSERT INTO cuentas (id, titular, saldo) VALUES (1, 'Ana', 500.25);
+                                        INSERT INTO metricas (id, indicador, valor) VALUES (10, 'cpu', 42.50);
+                                        INSERT INTO eventos (id, detalle) VALUES (100, 'login_ok');
+                                        """;
+                        java.util.Map<String, String> analyzeFields = new java.util.LinkedHashMap<>();
+                        analyzeFields.put("action", "analyze_sql");
+                        analyzeFields.put("targetDatabase", targetDb);
+                        analyzeFields.put("targetEngine", "KEY_VALUE");
+                        analyzeFields.put("backendPackageName", "io.jettra.rf53");
+                        analyzeFields.put("generateBackend", "false");
+
+                        HttpResponse<String> analyzeRes = postMultipart("/migrator", analyzeFields,
+                                        "sql_file", "rf53_demo.sql",
+                                        sqlScript.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        JettraAssert.assertEquals(302, analyzeRes.statusCode());
+
+                        String analyzedHtml = get("/migrator").body();
+                        JettraAssert.assertTrue(analyzedHtml.contains("Estructura y Mapeo de Tablas"),
+                                        "Debe desplegar la sección de Estructura y Mapeo de Tablas");
+                        JettraAssert.assertTrue(analyzedHtml.contains("name=\"tableEngine_cuentas\"")
+                                        && analyzedHtml.contains("name=\"tableEngine_metricas\"")
+                                        && analyzedHtml.contains("name=\"tableEngine_eventos\""),
+                                        "Cada tabla debe incluir su selector selectOne de motor");
+                        JettraAssert.assertTrue(analyzedHtml.contains("data-table-engine-select=\"true\""),
+                                        "Los selectores por tabla deben tener atributo de identificación");
+
+                        // Verificar vista directa con preselección de KEY_VALUE e override individual
+                        io.jettra.driver.migrator.PostgresConnectionConfig overrideCfg = new io.jettra.driver.migrator.PostgresConnectionConfig();
+                        overrideCfg.setTargetDatabase(targetDb);
+                        overrideCfg.setTargetEngine("KEY_VALUE");
+                        overrideCfg.setTableEngineOverride("metricas", "TIME_SERIES");
+                        io.jettra.driver.migrator.PostgresIntrospectionResult introObj = new io.jettra.driver.migrator.JettraPostgresMigrator()
+                                        .introspectSqlScript(sqlScript, overrideCfg);
+                        String renderedOverride = new io.jettra.server.flux.FluxRenderer().render(
+                                        new io.jettra.store.explorer.pages.migrator.MigratorFluxView(
+                                                        overrideCfg, introObj, null, null, false, false).build(),
+                                        "Migrador");
+                        int cuentasSelectIdx = renderedOverride.indexOf("name=\"tableEngine_cuentas\"");
+                        int metricasSelectIdx = renderedOverride.indexOf("name=\"tableEngine_metricas\"");
+                        JettraAssert.assertTrue(cuentasSelectIdx > 0 && metricasSelectIdx > cuentasSelectIdx);
+                        String cuentasSelectHtml = renderedOverride.substring(cuentasSelectIdx,
+                                        renderedOverride.indexOf("</select>", cuentasSelectIdx));
+                        String metricasSelectHtml = renderedOverride.substring(metricasSelectIdx,
+                                        renderedOverride.indexOf("</select>", metricasSelectIdx));
+                        JettraAssert.assertTrue(cuentasSelectHtml.contains("value=\"KEY_VALUE\" selected"),
+                                        "Tabla sin override debe preseleccionar el motor global KEY_VALUE");
+                        JettraAssert.assertTrue(metricasSelectHtml.contains("value=\"TIME_SERIES\" selected"),
+                                        "Tabla con override individual debe seleccionar TIME_SERIES");
+
+                        // 3. Pulsar Limpiar -> borra contenido SQL, adjunto, mapeo de tablas y mensajes previos
+                        HttpResponse<String> clearRes = postForm("/migrator", "action=clear");
+                        JettraAssert.assertEquals(302, clearRes.statusCode());
+                        String clearedHtml = get("/migrator").body();
+                        JettraAssert.assertFalse(clearedHtml.contains("Estructura y Mapeo de Tablas"),
+                                        "Limpiar debe ocultar/limpiar Estructura y Mapeo de Tablas");
+                        JettraAssert.assertFalse(clearedHtml.contains("Script cargado en memoria:"),
+                                        "Limpiar debe remover el indicador de archivo .sql adjunto");
+                        JettraAssert.assertFalse(clearedHtml.contains("CREATE TABLE cuentas"),
+                                        "Limpiar debe vaciar el área Contenido SQL");
+
+                        // 4. Re-analizar y migrar aplicando override por tabla hacia JettraStore
+                        analyzeFields.put("targetEngine", "DOCUMENT");
+                        JettraAssert.assertEquals(302, postMultipart("/migrator", analyzeFields,
+                                        "sql_file", "rf53_demo.sql",
+                                        sqlScript.getBytes(java.nio.charset.StandardCharsets.UTF_8)).statusCode());
+
+                        HttpResponse<String> migrateRes = postForm("/migrator",
+                                        "action=migrate_sql&targetDatabase=" + targetDb
+                                                        + "&targetEngine=DOCUMENT"
+                                                        + "&tableEngine_cuentas=KEY_VALUE"
+                                                        + "&tableEngine_metricas=TIME_SERIES"
+                                                        + "&tableEngine_eventos=JAVA_RECORD"
+                                                        + "&generateBackend=false");
+                        JettraAssert.assertEquals(302, migrateRes.statusCode());
+
+                        var driverDb = plugin.getDriverClient().getDatabase(targetDb);
+                        var metaCuentas = driverDb.findBucketMetadata("cuentas");
+                        var metaMetricas = driverDb.findBucketMetadata("metricas");
+                        var metaEventos = driverDb.findBucketMetadata("eventos");
+                        JettraAssert.assertTrue(metaCuentas != null && "KEY_VALUE".equals(metaCuentas.engineType()),
+                                        "Bucket 'cuentas' debe haberse creado en KEY_VALUE");
+                        JettraAssert.assertTrue(metaMetricas != null && "TIMESERIES".equals(metaMetricas.engineType()),
+                                        "Bucket 'metricas' debe haberse creado en TIMESERIES");
+                        JettraAssert.assertTrue(metaEventos != null && "JAVA_RECORD".equals(metaEventos.engineType()),
+                                        "Bucket 'eventos' debe haberse creado en JAVA_RECORD");
+                        JettraAssert.assertEquals(1, plugin.getDriverClient().findAllBucketRecords(targetDb, "cuentas").size());
+                        JettraAssert.assertEquals(1, plugin.getDriverClient().findAllBucketRecords(targetDb, "metricas").size());
+                        JettraAssert.assertEquals(1, plugin.getDriverClient().findAllBucketRecords(targetDb, "eventos").size());
+                } finally {
+                        plugin.deleteDatabase(targetDb);
+                }
+        }
+
+        @Test
+        @DisplayName("RF-53: Progreso en vivo (/api/migrator/start y /status) y opción Detener Migración (/api/migrator/stop)")
+        public void testMigratorAsyncProgressAndStopCancellation() throws Exception {
+                ensureSharedServer();
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                String targetDb = "rf53_stop_" + System.nanoTime();
+                try {
+                        // 1. Verificar que el botón Detener Migración está presente en la vista
+                        String pageHtml = get("/migrator").body();
+                        JettraAssert.assertTrue(pageHtml.contains("Detener Migración")
+                                        && pageHtml.contains("id=\"btn-stop-migration\""),
+                                        "La vista /migrator debe incluir el botón Detener Migración");
+
+                        // 2. Generar un script SQL con varias tablas y filas para observar progreso/detención
+                        StringBuilder bigSql = new StringBuilder();
+                        for (int t = 1; t <= 4; t++) {
+                                bigSql.append("CREATE TABLE lote_").append(t)
+                                                .append(" (id INT PRIMARY KEY, codigo VARCHAR(40), monto NUMERIC(10,2));\n");
+                                bigSql.append("INSERT INTO lote_").append(t).append(" (id, codigo, monto) VALUES ");
+                                for (int r = 1; r <= 40; r++) {
+                                        if (r > 1) bigSql.append(", ");
+                                        bigSql.append("(").append(r).append(", 'COD-").append(t).append("-").append(r)
+                                                        .append("', ").append(r * 10).append(".50)");
+                                }
+                                bigSql.append(";\n");
+                        }
+
+                        // 3. Iniciar migración asíncrona vía /api/migrator/start y solicitar detención vía /api/migrator/stop
+                        java.util.Map<String, String> startFields = new java.util.LinkedHashMap<>();
+                        startFields.put("action", "migrate_sql");
+                        startFields.put("targetDatabase", targetDb);
+                        startFields.put("targetEngine", "DOCUMENT");
+                        startFields.put("generateBackend", "false");
+                        startFields.put("sql_content", bigSql.toString());
+
+                        HttpResponse<String> startRes = postMultipart("/api/migrator/start", startFields,
+                                        "sql_file", "lotes.sql",
+                                        bigSql.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        JettraAssert.assertEquals(200, startRes.statusCode(),
+                                        "POST /api/migrator/start debe responder 200 JSON: " + startRes.body());
+                        JettraAssert.assertTrue(startRes.body().contains("\"running\":")
+                                        && startRes.body().contains("\"percentComplete\":"),
+                                        "Respuesta de inicio debe incluir métricas de progreso JSON");
+
+                        HttpResponse<String> stopRes = postForm("/api/migrator/stop", "");
+                        JettraAssert.assertEquals(200, stopRes.statusCode(),
+                                        "POST /api/migrator/stop debe responder 200 OK");
+
+                        // Esperar a que el Virtual Thread finalice limpiamente
+                        String statusJson = "";
+                        for (int i = 0; i < 40; i++) {
+                                HttpResponse<String> stRes = get("/api/migrator/status");
+                                JettraAssert.assertEquals(200, stRes.statusCode());
+                                statusJson = stRes.body();
+                                if (statusJson.contains("\"completed\":true")) {
+                                        break;
+                                }
+                                Thread.sleep(50);
+                        }
+                        JettraAssert.assertTrue(statusJson.contains("\"completed\":true"),
+                                        "La migración debe concluir tras solicitar detención: " + statusJson);
+                        JettraAssert.assertTrue(statusJson.contains("\"tablesMigrated\":")
+                                        && statusJson.contains("\"recordsMigrated\":"),
+                                        "El endpoint /api/migrator/status debe exponer tablas y registros migrados");
+                } finally {
+                        postForm("/migrator", "action=clear");
+                        plugin.deleteDatabase(targetDb);
+                }
+        }
 }

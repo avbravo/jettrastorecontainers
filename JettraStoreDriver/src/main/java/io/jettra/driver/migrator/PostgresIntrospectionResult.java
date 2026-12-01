@@ -16,6 +16,7 @@ public class PostgresIntrospectionResult implements Serializable {
     private List<String> availableDatabases = new ArrayList<>();
     private List<String> availableSchemas = new ArrayList<>();
     private List<PostgresTableMeta> tables = new ArrayList<>();
+    private List<String> warnings = new ArrayList<>();
     private long totalRows;
     private boolean success = true;
     private String errorMessage;
@@ -55,4 +56,8 @@ public class PostgresIntrospectionResult implements Serializable {
 
     public long getAnalysisTimeMs() { return analysisTimeMs; }
     public void setAnalysisTimeMs(long analysisTimeMs) { this.analysisTimeMs = analysisTimeMs; }
+
+    public List<String> getWarnings() { return warnings; }
+    public void setWarnings(List<String> warnings) { this.warnings = warnings != null ? warnings : new ArrayList<>(); }
+    public void addWarning(String warning) { if (warning != null && !warning.isBlank()) this.warnings.add(warning); }
 }

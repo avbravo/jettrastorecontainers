@@ -16,7 +16,9 @@ public class MigrationProgress implements Serializable {
     private long totalRecords = 0;
     private List<String> errors = new ArrayList<>();
     private List<String> logs = new ArrayList<>();
-    private boolean completed = false;
+    private volatile boolean running = false;
+    private volatile boolean completed = false;
+    private volatile boolean cancelled = false;
     private boolean hasErrors = false;
     private String message = "Iniciando migración...";
     private long elapsedMs = 0;
@@ -24,17 +26,25 @@ public class MigrationProgress implements Serializable {
 
     public MigrationProgress() {}
 
-    public void addLog(String log) {
+    public synchronized void addLog(String log) {
         this.logs.add(log);
         this.message = log;
     }
 
-    public void addError(String err) {
+    public synchronized void addError(String err) {
         this.errors.add(err);
         this.hasErrors = true;
     }
 
     public int getPercentComplete() {
+        if (completed && !cancelled) return 100;
+        if (totalRecords > 0 && recordsMigrated > 0) {
+            int recPct = (int) Math.round(((double) recordsMigrated / totalRecords) * 100);
+            if (totalTables > 0 && tablesMigrated < totalTables && recPct >= 100) {
+                return 99;
+            }
+            return Math.min(100, Math.max(0, recPct));
+        }
         if (totalTables <= 0) return 0;
         int pct = (int) Math.round(((double) tablesMigrated / totalTables) * 100);
         return Math.min(100, Math.max(0, pct));
@@ -58,11 +68,17 @@ public class MigrationProgress implements Serializable {
     public List<String> getErrors() { return errors; }
     public void setErrors(List<String> errors) { this.errors = errors; }
 
-    public List<String> getLogs() { return logs; }
-    public void setLogs(List<String> logs) { this.logs = logs; }
+    public synchronized List<String> getLogs() { return new ArrayList<>(logs); }
+    public synchronized void setLogs(List<String> logs) { this.logs = logs != null ? new ArrayList<>(logs) : new ArrayList<>(); }
+
+    public boolean isRunning() { return running; }
+    public void setRunning(boolean running) { this.running = running; }
 
     public boolean isCompleted() { return completed; }
     public void setCompleted(boolean completed) { this.completed = completed; }
+
+    public boolean isCancelled() { return cancelled; }
+    public void setCancelled(boolean cancelled) { this.cancelled = cancelled; }
 
     public boolean isHasErrors() { return hasErrors; }
     public void setHasErrors(boolean hasErrors) { this.hasErrors = hasErrors; }

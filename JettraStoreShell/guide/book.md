@@ -50,6 +50,7 @@
    - [15.14 Fase 13: Verificación con DB STATS, Conteo Global y Snapshot de Respaldo](#1514-fase-13-verificación-con-db-stats-conteo-global-y-snapshot-de-respaldo)
 16. [Respaldos Físicos en Caliente y Restauración (Backup & Restore)](#16-respaldos-físicos-en-caliente-y-restauración-backup--restore)
     - [16.5 Migración de PostgreSQL a JettraStore y Generación de Proyecto Backend (`migrate`) — RF-17](#165-migración-de-postgresql-a-jettrastore-y-generación-de-proyecto-backend-migrate--rf-17)
+      - [Importación Directa desde Script SQL (`.sql`) (`import sql`) — RF-52](#importación-y-migración-directa-desde-archivo-sql-import-sql--rf-52)
     - [16.6 Historial de Versiones y Restauración de Registros (`versions`, `restore version`) — RF-18](#166-historial-de-versiones-y-restauración-de-registros-versions-restore-version--rf-18)
 17. [Gestión del Modo de Almacenamiento: `JVM-RAM`, `DISK-MEMORY` y `OFF-HEAP`](#17-gestión-del-modo-de-almacenamiento-jvm-ram-disk-memory-y-off-heap)
 18. [Módulo de Analítica, Cálculos Cuantitativos y Álgebra Vectorial CLI](#18-módulo-de-analítica-cálculos-cuantitativos-y-álgebra-vectorial-cli)
@@ -2162,6 +2163,51 @@ jettra-shell> migrate --host=db.cloud.corp --port=5432 --db=facturacion --ssl --
   - `DATE` ➔ `java.time.LocalDate` en formato ISO-8601 (`YYYY-MM-DD`).
 - **Autoincrementables e Índices:** Las secuencias y columnas autoincrementables (`SERIAL`/`BIGSERIAL`) generan un índice **`AUTO_INCREMENT`** en el Bucket. Las columnas numéricas indexadas generan un índice **`NUMERIC`**, y el resto índices **`BTREE`** con soporte de unicidad.
 
+### Importación y Migración Directa desde Archivo SQL (`import sql`) — RF-52
+
+Cuando ya se cuenta con un respaldo lógico o script DDL/DML en formato `.sql` (sin requerir conexión JDBC activa a un servidor PostgreSQL), `JettraStoreShell` permite crear y poblar directamente una base de datos en `JettraStore` mediante **`import sql`**.
+
+#### Sintaxis
+```text
+import sql <ruta-archivo.sql> [DB <nombre-db>] [ENGINE <DOCUMENT|JAVA_RECORD>] [--dry-run] [--generate-backend] [--output-zip=<ruta.zip>]
+```
+*(También admite banderas equivalentes: `--file=<ruta.sql>`, `--db=<nombre>`, `INTO <nombre>`, `--engine=<motor>` y rutas entrecomilladas o con `~/`.)*
+
+#### Sentencias Soportadas y Reporte de Migración
+1. **Selección/Creación de Base:** `CREATE DATABASE ...` y `USE ...` (si no se especifica `DB <nombre-db>`, usa el nombre declarado en el script o, en su defecto, el nombre base del archivo `.sql`).
+2. **Creación de Buckets e Índices (`CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `ALTER TABLE ... PRIMARY KEY/UNIQUE`):** Traduce columnas, claves primarias, secuencias (`SERIAL` / `AUTO_INCREMENT`) e índices hacia Buckets de `JettraStore` con validación de esquema `DEFINED`.
+3. **Carga de Datos (`INSERT INTO ... VALUES ...` y `COPY ... FROM stdin`):** Convierte decimales con `BigDecimal`, preserva fechas ISO-8601 e inserta los registros en cada Bucket.
+4. **Advertencias y Transparencia:** Cualquier sentencia no soportada (por ejemplo `CREATE VIEW`, `CREATE TRIGGER`, `CREATE FUNCTION`) se omite de forma segura y se lista explícitamente en la sección **`ADVERTENCIAS / SENTENCIAS NO SOPORTADAS`** del resumen final.
+
+#### Ejemplo Completo con `import sql`
+```sql
+-- 1. Simular la importación antes de escribir datos (--dry-run)
+jettra-shell> IMPORT SQL ./scripts/facturacion.sql DB billing_sql_db --dry-run
+
+-- 2. Ejecutar la importación real en modo DOCUMENT (predeterminado)
+jettra-shell> IMPORT SQL ./scripts/facturacion.sql DB billing_sql_db
+==============================================================================================
+              IMPORTACIÓN Y MIGRACIÓN SQL -> JETTRASTORE (RF-52)
+==============================================================================================
+Archivo SQL     : /workspace/scripts/facturacion.sql
+Base Destino    : billing_sql_db
+Motor Destino   : DOCUMENT
+Modo            : ESCRITURA EN JETTRASTORE
+Buckets/Tablas  : 2 detectada(s)
+----------------------------------------------------------------------------------------------
+ESQUEMA Y BUCKETS DETECTADOS:
+  • clientes               | columnas: 3   | índices: 1  | registros script: 2
+  • facturas               | columnas: 3   | índices: 0  | registros script: 1
+----------------------------------------------------------------------------------------------
+RESUMEN: 2 bucket(s) migrado(s) | 3 registro(s) importado(s) | 0 advertencia(s) | Tiempo: 18 ms
+==============================================================================================
+
+-- 3. Inspeccionar inmediatamente los buckets y registros migrados
+jettra-shell> STATS
+jettra-shell> SHOW BUCKETS
+jettra-shell> SHOW RECORDS clientes
+```
+
 ---
 
 ## 17. Gestión del Modo de Almacenamiento: `JVM-RAM`, `DISK-MEMORY` y `OFF-HEAP`
@@ -2334,24 +2380,26 @@ Al escribir un prefijo o comando parcial en el prompt y presionar la tecla **`[T
    SHOW NODES           -- Lista la topología de nodos del clúster
    SHOW MULTINODE
    ```
-3. **Autocompletado Contextual:** Al ingresar un comando con subargumentos (`USE `, `DROP DATABASE `, `SHOW RECORDS `, `COUNT `, `CONNECT `), el motor sugiere dinámicamente los nombres de bases de datos, buckets activos y perfiles guardados.
+3. **Autocompletado Contextual:** Al ingresar un comando con subargumentos (`USE `, `DROP DATABASE `, `SHOW RECORDS `, `COUNT `, `CONNECT `, `IMPORT SQL `), el motor sugiere dinámicamente los nombres de bases de datos sincronizadas, buckets activos, perfiles guardados e incluso **rutas de archivos `.sql` y directorios locales** al completar `IMPORT SQL <prefijo-ruta>` con `[TAB]`.
 
-* **Comandos equivalentes en línea:**
+* **Comandos equivalentes y ejemplos rápidos:**
   ```bash
-  COMPLETE SH            # Lista sugerencias para prefijo SH
-  TAB LOAD               # Lista sugerencias para comando LOAD
-  COMPLETE USE           # Sugiere bases de datos disponibles
+  COMPLETE SH                  # Lista sugerencias para prefijo SH
+  TAB IMP                      # Sugiere IMPORT SQL <ruta-archivo.sql> ...
+  TAB ST                       # Sugiere STATS, STATUS, START NODE, STOP NODE, STORAGE_MODE
+  COMPLETE USE                 # Sugiere bases de datos disponibles en el clúster
+  IMPORT SQL ./datos/[TAB]     # Autocompleta subdirectorios y archivos .sql locales
   ```
 
 ---
 
 ### 19.2 Navegación por Historial con Flechas `[↑]` y `[↓]`
 
-El shell registra automáticamente cada comando ejecutado durante la sesión:
+El shell registra automáticamente cada comando ejecutado durante la sesión, omitiendo duplicados consecutivos triviales (`HISTORY_IGNORE_DUPS` + deduplicación interna):
 
 * **Flecha Arriba (`↑`):** Desplaza la línea de comandos hacia atrás en el historial, recuperando los comandos previos secuencialmente desde el más reciente hasta el más antiguo.
-* **Flecha Abajo (`↓`):** Desplaza la línea de comandos hacia adelante en el historial hacia los comandos más nuevos.
-* **Actualización Limpia del Búfer:** Gracias al mapeo explícito de secuencias de escape ANSI (`\033[A` para arriba, `\033[B` para abajo, `\033[C` para derecha, `\033[D` para izquierda, `Home`, `End` y `Delete`), el prompt se redibuja limpiamente sin dejar residuos como `[A` o `[B`.
+* **Flecha Abajo (`↓`):** Desplaza la línea de comandos hacia adelante en el historial hacia los comandos más nuevos (y limpia la línea actual al retornar al final).
+* **Actualización Limpia del Búfer en Terminal y Docker (`-it`):** Gracias al mapeo explícito de secuencias de escape ANSI (`\033[A` / `\033OA` para arriba, `\033[B` / `\033OB` para abajo, `\033[C` para derecha, `\033[D` para izquierda, `Home`, `End` y `Delete`), tanto el historial como el autocompletado `[TAB]` funcionan limpiamente en sesiones locales y contenedores Docker ejecutados con `stdin_open: true` / `tty: true` o `docker exec -it`, sin dejar residuos como `[A` o `[B`.
 * **Persistencia Dual Automática:**
   * Archivo de historial cronológico plano: `~/.jettra/history.log`.
   * Archivo de historial estructurado de terminal: `~/.jettra/.jline_history`.
@@ -2391,27 +2439,28 @@ El shell registra automáticamente cada comando ejecutado durante la sesión:
 
 ---
 
-## 20. Estadísticas Multimodelo Completas (DB STATS con 8 Motores Especializados y Java Records)
+## 20. Estadísticas Multimodelo Completas (`STATS` / `DB STATS` con 8 Motores Especializados y Sincronización Remota)
 
-El comando `DB STATS` audita e inspecciona la totalidad de los 8 motores multimodelo soportados en JettraStore, garantizando visibilidad transparente tanto de motores tradicionales como de motores analíticos y de alta velocidad:
+Los comandos `STATS` y `DB STATS` auditan e inspeccionan la totalidad de los 8 motores multimodelo soportados en `JettraStore`, sincronizando previamente los metadatos y buckets desde el nodo `PRIMARY` (o `SECONDARY` disponible) vía `JettraStoreDriver` (`refreshDatabaseFromCluster`) incluso cuando `JettraStoreShell` se ejecuta en un contenedor o directorio `jettra.storage.path` separado del servidor:
 
-### 20.1 Salida Completa de `DB STATS`
-Al invocar `db stats` sobre una base de datos multimodal (por ejemplo `example_factura_db` u `orders_billing_db`), el reporte muestra detalladamente las unidades de cada motor:
+### 20.1 Salida Completa de `STATS` / `DB STATS`
+Al invocar `stats` o `db stats` sobre una base de datos multimodal poblada (por ejemplo `example_factura_db` u `orders_billing_db`), el reporte muestra el total de buckets, total de registros, conteo por cada bucket, índices secundarios y memoria MemTable real del nodo servidor:
 
 ```text
-jettra-shell [admin@127.0.0.1:50001/example_factura_db]> db stats
+jettra-shell [admin@127.0.0.1:50001/example_factura_db]> stats
 === ESTADÍSTICAS DE BASE DE DATOS: 'example_factura_db' ===
-- Colecciones Totales: 10
-- Documentos:          [detalles_factura, facturas, clientes]
-- Clave-Valor (KV):    [cache_folios]
-- Vectores:            [factura_embeddings]
-- Grafos:              [red_comercial]
-- Series Temporales:   [volumen_facturacion]
-- Geoespacial (GIS):   [sucursales_fiscales]
-- Columnar (OLAP):     [analitica_fiscal]
-- Java Records:        [auditoria_records]
+- Buckets Totales:     10
+- Registros Totales:   18
+- Documentos:          [detalles_factura (5), facturas (3), clientes (4)]
+- Clave-Valor (KV):    [cache_folios (2)]
+- Vectores:            [factura_embeddings (1)]
+- Grafos:              [red_comercial (1)]
+- Series Temporales:   [volumen_facturacion (1)]
+- Geoespacial (GIS):   [sucursales_fiscales (0)]
+- Columnar (OLAP):     [analitica_fiscal (0)]
+- Java Records:        [auditoria_records (1)]
 - Índices Secundarios: 2
-- MemTable Utilizada:  0.00 KB
+- MemTable Utilizada:  14.25 KB
 ```
 
 ### 20.2 Motores Multimodelo Soportados y Representados

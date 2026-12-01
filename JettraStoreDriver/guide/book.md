@@ -1144,7 +1144,8 @@ boolean removed = client.removeClusterPeer("node-04");
 // 5. Replicación cluster-wide de motores multimodelo
 boolean engineReplicated = client.replicateCreateEngine("facturacion_db", "telemetria", "TIMESERIES");
 
-// 6. Diagnóstico y estado de salud del clúster
+// 6. Diagnóstico, sincronización remota de metadatos/buckets y salud del clúster
+JettraDatabase refreshedDb = client.refreshDatabaseFromCluster("example_factura_db");
 boolean isHealthy = client.checkClusterHealth();
 String healthJson = client.admin().getClusterHealth("192.168.1.101", 9091);
 String statusJson = client.admin().getClusterStatus("192.168.1.101", 9091);

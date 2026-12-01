@@ -376,11 +376,12 @@ En la vista **`/migrator`** (accesible desde el menú lateral en el grupo **🗄
 - **Esquema:** Esquema relacional a procesar (por defecto `public`).
 - **Usuario y Contraseña:** Credenciales de autenticación en PostgreSQL.
 - **Base de Datos Destino JettraStore:** Nombre de la base de datos a crear o poblar en el clúster JettraStore (por ejemplo `migrated_db`).
-- **Motor Destino JettraStore:** Motor de destino para los Buckets (`DOCUMENT` o `JAVA_RECORD`).
+- **Motor Destino JettraStore:** Catálogo completo de motores soportados por JettraStore (`DOCUMENT`, `KEY_VALUE`, `VECTOR`, `GRAPH`, `TIME_SERIES`, `GEOSPATIAL`, `COLUMNAR`, `OBJECT`, `JAVA_RECORD`), tanto para scripts `.sql` como para conexión directa PostgreSQL.
 - **Paquete Java Backend:** Paquete base para el código generado (por defecto `com.example.jettra.backend`).
-- **Opciones de Red y Artefacto:**
+- **Opciones de Red, Limpieza y Artefacto:**
   - `🔒 Conexión SSL`: Activa negociación TLS/SSL con el servidor PostgreSQL.
   - `📦 Generar Proyecto Backend (.zip)`: Empaqueta la arquitectura backend completa en un archivo descargable.
+  - `🧹 Limpiar`: Restablece por completo el área **Contenido SQL**, desvincula cualquier archivo `.sql` adjunto, vacía la sección **🗂️ Estructura y Mapeo de Tablas**, limpia mensajes o errores previos y deja lista la vista para cargar otro script.
 
 ### 2. Flujo de Trabajo
 1. **🔌 Conectar y Listar BDs (Descubrimiento Dinámico de Bases de Datos y Esquemas):**
@@ -388,15 +389,14 @@ En la vista **`/migrator`** (accesible desde el menú lateral en el grupo **🗄
    - JettraStore Explorer se conecta a la instancia de PostgreSQL, consulta el catálogo del servidor (`pg_database`, `information_schema.schemata`) y obtiene la lista completa de todas las bases de datos disponibles y los esquemas del servidor.
    - La interfaz actualiza reactivamente los selectores desplegables (**Base de Datos Origen** y **Esquema**) y despliega un panel visual con distintivos interactivos de las bases de datos detectadas.
    - El usuario **selecciona la base de datos y esquema que desea migrar** directamente desde el menú desplegable interactivo. Al seleccionarla, el campo de base de datos destino en JettraStore se ajusta automáticamente con el nombre seleccionado.
-2. **🔍 Analizar Esquema (Introspección):**
-   - Conecta a la base de datos y esquema seleccionados mediante el driver JDBC oficial (`org.postgresql:postgresql`) y consulta el catálogo relacional (`DatabaseMetaData`, `information_schema`).
-   - Detecta tablas, claves primarias, columnas, restricciones de nulidad, secuencias e índices (`BTREE`, `NUMERIC`, `AUTO_INCREMENT`).
-   - Muestra tarjetas resumen con métricas globales (tablas, columnas, índices, registros estimados) y tablas desglosadas con su equivalente a **Java Record** y **Bucket JettraStore**.
-3. **🚀 Iniciar Migración Completa:**
-   - Asegura la creación de la base de datos destino en JettraStore mediante `JettraClient.createDatabase(targetDb)`.
-   - Crea cada **Bucket** con estructura definida (`JettraBucketSchema.StructureType.DEFINED`) y sus reglas de atributos (`AttributeRule`).
-   - Replica los índices detectados llamando a `createBucketIndex(...)` o `createAutoIncrementIndex(...)`.
-   - Lee datos por streaming (`ResultSet.TYPE_FORWARD_ONLY` con tamaño de lote configurable) y transfiere las filas conservando la integridad.
+2. **🔍 Analizar Esquema / Script SQL (`🗂️ Estructura y Mapeo de Tablas`):**
+   - Conecta mediante JDBC oficial (`org.postgresql:postgresql`) o analiza el script `.sql` cargado (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`, `INSERT INTO`, `COPY ... FROM stdin`).
+   - Muestra tarjetas desglosadas por tabla con columnas, tipos Java (`BigDecimal`, ISO-8601), reglas `JettraRules` e índices (`BTREE`, `NUMERIC`, `AUTO_INCREMENT`).
+   - **Override de motor por tabla (`selectOne`):** Cada tarjeta de tabla incluye un selector de motor preseleccionado automáticamente con el valor de **Motor Destino JettraStore**. El usuario puede cambiar el motor de cualquier tabla individualmente (por ejemplo `cuentas -> KEY_VALUE`, `metricas -> TIME_SERIES`) sin alterar el motor por defecto de las demás.
+3. **🚀 Iniciar Migración / Progreso en Vivo y Detención (`⏹️ Detener Migración`):**
+   - Asegura la creación de la base de datos destino mediante `JettraClient.createDatabase(targetDb)`.
+   - Crea cada **Bucket** respetando el motor seleccionado para su tabla (`DOCUMENT`, `KEY_VALUE`, `VECTOR`, `GRAPH`, `TIME_SERIES`, `GEOSPATIAL`, `COLUMNAR`, `OBJECT`, `JAVA_RECORD`) con estructura `DEFINED` y sus índices equivalentes.
+   - Ejecuta la migración mostrando **progreso en tiempo real** (`/api/migrator/start` y `/api/migrator/status`: barra de porcentaje `%`, tablas migradas, registros transferidos, bucket actual, tiempo transcurrido y consola de logs) e incluye el botón **`⏹️ Detener Migración`** (`/api/migrator/stop` o `action=stop_migration`) para cancelar cooperativamente el proceso en curso de forma segura.
    - Si está habilitado, empaqueta el backend en memoria y muestra el botón `📦 Descargar Proyecto Backend (.zip)`.
 4. **🧪 Simulación (Dry-Run):**
    - Ejecuta la introspección y genera el proyecto backend sin insertar registros ni mutar el almacenamiento de JettraStore.

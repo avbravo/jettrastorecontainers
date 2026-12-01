@@ -287,7 +287,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe instalar la base de datos de ejemplo con INSTALL SAMPLES, mostrar show samples y ejecutar JettraQL y JettraSQL")
     public void testInstallAllSamplesAndQueries() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
 
             // 1. INSTALL SAMPLES debe instalar la única base de datos de ejemplo con máximo
@@ -326,7 +326,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe administrar índices: creación, listado, reconstrucción y eliminación")
     public void testIndexManagement() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             shell.executeCommand("CREATE DATABASE idx_test_db");
             shell.executeCommand("USE idx_test_db");
@@ -356,7 +356,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe administrar usuarios y roles RBAC por base de datos")
     public void testUserAndRoleManagement() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
 
             // 1. Listar usuarios
@@ -390,7 +390,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe procesar registros referenciados y operaciones CRUD")
     public void testReferencedRecordsAndCrud() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             shell.executeCommand("CREATE DATABASE ref_test_db");
             shell.executeCommand("USE ref_test_db");
@@ -428,7 +428,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe ejecutar comando BACKUP DATABASE y RESTORE DATABASE desde el shell")
     public void testShellBackupRestore() throws IOException {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             shell.executeCommand("INSTALL SAMPLES");
 
@@ -448,7 +448,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe listar buckets/units, mostrar registros multimodelo y contar registros con show buckets, show records y count")
     public void testShowBucketsShowRecordsAndCount() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             shell.executeCommand("INSTALL SAMPLES");
 
@@ -500,7 +500,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe cargar la base de datos example_factura_db como única muestra multimodelo con máximo 500 registros")
     public void testLoadFacturaSampleDatabaseMax500Records() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
 
             String samples = shell.executeCommand("SHOW SAMPLES");
@@ -540,7 +540,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe eliminar fisicamente la base de datos con DROP DATABASE y DROP DB")
     public void testDropDatabaseCommand() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
 
             // 1. Crear BD 'drop_test_db' y verificar existencia
@@ -623,7 +623,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("select * from clientes debe ejecutarse de forma streaming acotada sin OutOfMemoryError")
     public void testSelectClientesQueryStreamingAndLimit() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             shell.executeCommand("INSTALL SAMPLES");
             shell.executeCommand("use example_factura_db");
@@ -649,7 +649,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe gestionar paginación interactiva con FIRST, PREV, NEXT, LAST y PAGE_SIZE")
     public void testInteractivePaginationCommands() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             shell.executeCommand("INSTALL SAMPLES FACTURA");
             shell.executeCommand("use example_factura_db");
@@ -737,7 +737,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe gestionar historial persistente, expansión bang (!n, !!, !prefix) y autocompletado")
     public void testHistoryAndAutocomplete() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
 
             // 1. Limpiar historial inicial
@@ -803,7 +803,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe gestionar comandos de modo multinodo MULTINODE, MULTINODE ON y MULTINODE OFF en Shell")
     public void testClusterMultinodeShellCommands() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
 
             // 1. Consultar estado multinodo
@@ -1355,7 +1355,7 @@ public class JettraStoreShellTest {
     @DisplayName("RF-18: Comandos de historial de versiones, inspección y restauración en JettraStoreShell")
     public void testVersionHistoryAndRestoreCommandsInShell() {
         String dbName = "rf18_shell_ver_" + System.nanoTime();
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             try {
                 // 1. Verificar ayuda de comandos de versiones
@@ -1418,6 +1418,210 @@ public class JettraStoreShellTest {
             } finally {
                 try { shell.executeCommand("DROP DATABASE " + dbName); } catch (Exception ignored) {}
             }
+        }
+    }
+
+    @Test
+    @DisplayName("RF-52: Sincronización de stats, buckets, índices y registros desde almacenamiento remoto")
+    public void testStatsAndBucketReadsFromIsolatedClientStorage() throws Exception {
+        String dbName = "rf52_stats_" + System.nanoTime();
+        Path isolatedClientDir = Files.createTempDirectory("jettra_shell_isolated_client_");
+        String prevStorage = System.getProperty("jettra.storage.path");
+        try {
+            // 1. Poblar base de datos directamente en el servidor compartido
+            try (JettraClient seedClient = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                JettraStoreShellApp seedShell = new JettraStoreShellApp(seedClient);
+                String r1 = seedShell.executeCommand("CREATE DATABASE " + dbName);
+                assertTrue(r1.contains("[SUCCESS]"), "CREATE DATABASE: " + r1);
+                String r2 = seedShell.executeCommand("USE " + dbName);
+                assertTrue(r2.contains("Conmutado a base de datos activa"), "USE: " + r2);
+                String r3 = seedShell.executeCommand("CREATE BUCKET facturas TYPE DOCUMENT");
+                assertTrue(r3.contains("[SUCCESS]"), "CREATE BUCKET facturas: " + r3);
+                String r4 = seedShell.executeCommand("CREATE BUCKET configuracion TYPE KEY_VALUE");
+                assertTrue(r4.contains("[SUCCESS]"), "CREATE BUCKET configuracion: " + r4);
+                String r5 = seedShell.executeCommand("CREATE BUCKET auditoria TYPE JAVA_RECORD");
+                assertTrue(r5.contains("[SUCCESS]"), "CREATE BUCKET auditoria: " + r5);
+                String r6 = seedShell.executeCommand("CREATE BUCKET INDEX idx_facturas_total ON facturas (total) TYPE NUMERIC");
+                assertTrue(r6.contains("[SUCCESS]"), "CREATE BUCKET INDEX: " + r6);
+
+                String r7 = seedShell.executeCommand("INSERT INTO facturas ID f1 JSON {\"cliente\":\"Acme\",\"total\":450.75}");
+                assertTrue(r7.contains("[SUCCESS]"), "INSERT f1: " + r7);
+                String r8 = seedShell.executeCommand("INSERT INTO facturas ID f2 JSON {\"cliente\":\"Beta\",\"total\":99.25}");
+                assertTrue(r8.contains("[SUCCESS]"), "INSERT f2: " + r8);
+                String r9 = seedShell.executeCommand("KV PUT configuracion moneda USD");
+                assertTrue(r9.contains("[SUCCESS]"), "KV PUT: " + r9);
+                String r10 = seedShell.executeCommand("INSERT BUCKET auditoria ID a1 {\"evento\":\"EMISION\"}");
+                assertTrue(r10.contains("[SUCCESS]"), "INSERT BUCKET: " + r10);
+            }
+
+            // 2. Simular un shell en otro contenedor/directorio sin copias locales en jettra.storage.path
+            System.setProperty("jettra.storage.path", isolatedClientDir.toAbsolutePath().toString());
+            try (JettraClient remoteClient = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                JettraStoreShellApp remoteShell = new JettraStoreShellApp(remoteClient);
+                String useOut = remoteShell.executeCommand("USE " + dbName);
+                assertTrue(useOut.contains("Conmutado a base de datos activa"), "USE debe activar BD remota: " + useOut);
+
+                String statsOut = remoteShell.executeCommand("STATS");
+                assertTrue(statsOut.contains("Buckets Totales:"), "Debe mostrar etiqueta Buckets Totales: " + statsOut);
+                assertFalse(statsOut.contains("Colecciones Totales: 0"), "No debe reportar 0 buckets: " + statsOut);
+                assertTrue(statsOut.contains("facturas (2)"), "Debe listar bucket facturas con 2 registros: " + statsOut);
+                assertTrue(statsOut.contains("configuracion (1)"), "Debe listar bucket KV con 1 registro: " + statsOut);
+                assertTrue(statsOut.contains("auditoria (1)"), "Debe listar bucket JAVA_RECORD con 1 registro: " + statsOut);
+                assertTrue(statsOut.contains("Índices Secundarios: 1"), "Debe reflejar 1 índice secundario: " + statsOut);
+
+                String bucketsOut = remoteShell.executeCommand("SHOW BUCKETS");
+                assertTrue(bucketsOut.contains("facturas") && bucketsOut.contains("| 2"), bucketsOut);
+                assertTrue(bucketsOut.contains("configuracion") && bucketsOut.contains("| 1"), bucketsOut);
+
+                String recordsOut = remoteShell.executeCommand("SHOW RECORDS facturas");
+                assertTrue(recordsOut.contains("Acme") && recordsOut.contains("450.75"),
+                        "SHOW RECORDS debe retornar documentos sincronizados: " + recordsOut);
+                assertTrue(remoteShell.executeCommand("COUNT ALL").contains("4 registro(s)"),
+                        "COUNT ALL debe contar los 4 registros totales");
+            }
+        } finally {
+            if (prevStorage == null) {
+                System.clearProperty("jettra.storage.path");
+            } else {
+                System.setProperty("jettra.storage.path", prevStorage);
+            }
+            try (JettraClient cleanupClient = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+                new JettraStoreShellApp(cleanupClient).executeCommand("DROP DATABASE " + dbName);
+            } catch (Exception ignored) {}
+            try {
+                try (var walk = Files.walk(isolatedClientDir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                        try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                    });
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    @Test
+    @DisplayName("RF-52: Historial interactivo sin duplicados consecutivos y autocompletado TAB contextual")
+    public void testHistoryDeduplicationAndTabCompletionRf52() throws Exception {
+        Path tempSqlDir = Files.createTempDirectory("jettra_shell_tab_sql_");
+        Path sampleSql = tempSqlDir.resolve("ventas_demo.sql");
+        Files.writeString(sampleSql, "-- demo sql\n", java.nio.charset.StandardCharsets.UTF_8);
+
+        Path isolatedHistoryFile = Files.createTempFile("jettra_jline_rf52_hist_", ".txt");
+        try (org.jline.terminal.Terminal terminal = org.jline.terminal.TerminalBuilder.builder()
+                .dumb(true).build();
+             JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
+
+            JettraStoreShellApp shell = new JettraStoreShellApp(client);
+            org.jline.reader.LineReader lineReader = org.jline.reader.LineReaderBuilder.builder()
+                    .terminal(terminal)
+                    .variable(org.jline.reader.LineReader.HISTORY_FILE, isolatedHistoryFile)
+                    .option(org.jline.reader.LineReader.Option.HISTORY_IGNORE_DUPS, true)
+                    .option(org.jline.reader.LineReader.Option.HISTORY_REDUCE_BLANKS, true)
+                    .build();
+            shell.setActiveLineReader(lineReader);
+            shell.executeCommand("HISTORY CLEAR");
+
+            // 1. Historial evita duplicados consecutivos pero conserva repeticiones separadas
+            shell.executeCommand("STATS");
+            shell.executeCommand("STATS");
+            shell.executeCommand("SHOW BUCKETS");
+            shell.executeCommand("STATS");
+
+            assertEquals(3, shell.getCommandHistory().size(), "Debe omitir el duplicado consecutivo de STATS");
+            assertEquals("STATS", shell.getCommandHistory().get(0));
+            assertEquals("SHOW BUCKETS", shell.getCommandHistory().get(1));
+            assertEquals("STATS", shell.getCommandHistory().get(2));
+
+            org.jline.reader.History hist = lineReader.getHistory();
+            hist.last();
+            assertTrue(hist.previous());
+            assertEquals("STATS", hist.current());
+            assertTrue(hist.previous());
+            assertEquals("SHOW BUCKETS", hist.current());
+            assertTrue(hist.next());
+            assertEquals("STATS", hist.current());
+
+            // 2. Autocompletado TAB para STATS, IMPORT SQL y rutas .sql
+            java.util.List<String> statMatches = shell.autocomplete("ST");
+            assertTrue(statMatches.contains("STATS"), "Debe autocompletar STATS: " + statMatches);
+
+            java.util.List<String> importMatches = shell.autocomplete("IMP");
+            assertTrue(importMatches.stream().anyMatch(m -> m.startsWith("IMPORT SQL")),
+                    "Debe autocompletar IMPORT SQL: " + importMatches);
+
+            java.util.List<String> pathMatches = shell.autocomplete("IMPORT SQL " + tempSqlDir + "/ven");
+            assertTrue(pathMatches.stream().anyMatch(m -> m.endsWith("ventas_demo.sql")),
+                    "Debe sugerir archivos .sql en el directorio: " + pathMatches);
+
+            String tabCmd = shell.executeCommand("TAB ST");
+            assertTrue(tabCmd.contains("STATS"), "Comando TAB debe mostrar STATS: " + tabCmd);
+        } finally {
+            Files.deleteIfExists(sampleSql);
+            Files.deleteIfExists(tempSqlDir);
+            Files.deleteIfExists(isolatedHistoryFile);
+        }
+    }
+
+    @Test
+    @DisplayName("RF-52: Comando IMPORT SQL migra archivo .sql con DDL, índices, registros y advertencias")
+    public void testImportSqlCommandCreatesDatabaseBucketsIndexesAndRecords() throws Exception {
+        String targetDb = "rf52_import_" + System.nanoTime();
+        Path sqlFile = Files.createTempFile("jettra_import_rf52_", ".sql");
+        String sqlScript = """
+                CREATE DATABASE ignored_source_db;
+                USE ignored_source_db;
+                CREATE TABLE clientes (
+                    id INT PRIMARY KEY AUTO_INCREMENT,
+                    nombre VARCHAR(100) NOT NULL,
+                    email VARCHAR(120)
+                );
+                CREATE UNIQUE INDEX idx_clientes_email ON clientes (email);
+                CREATE TABLE pedidos (
+                    id INT PRIMARY KEY,
+                    cliente_id INT,
+                    total DECIMAL(10,2)
+                );
+                INSERT INTO clientes (id, nombre, email) VALUES (1, 'Ana', 'ana@jettra.io'), (2, 'Luis', 'luis@jettra.io');
+                INSERT INTO pedidos (id, cliente_id, total) VALUES (10, 1, 125.50);
+                CREATE VIEW v_clientes AS SELECT * FROM clientes;
+                """;
+        Files.writeString(sqlFile, sqlScript, java.nio.charset.StandardCharsets.UTF_8);
+
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
+            JettraStoreShellApp shell = new JettraStoreShellApp(client);
+            try {
+                // 1. Validación sin argumentos
+                assertTrue(shell.executeCommand("IMPORT SQL").contains("[ERROR] Uso: IMPORT SQL"));
+
+                // 2. Dry-run no debe escribir en disco/memoria
+                String dryOut = shell.executeCommand("IMPORT SQL \"" + sqlFile.toAbsolutePath() + "\" DB " + targetDb + " --dry-run");
+                assertTrue(dryOut.contains("SIMULACIÓN (--dry-run)"), dryOut);
+                assertFalse(shell.executeCommand("SHOW DATABASES").contains(targetDb),
+                        "Dry-run no debe crear la base de datos destino");
+
+                // 3. Importación real con resumen y advertencias
+                String importOut = shell.executeCommand("IMPORT SQL \"" + sqlFile.toAbsolutePath() + "\" DB " + targetDb);
+                assertTrue(importOut.contains("RESUMEN: 2 bucket(s) migrado(s) | 3 registro(s) importado(s)"),
+                        "Resumen de IMPORT SQL incorrecto:\n" + importOut);
+                assertTrue(importOut.contains("ADVERTENCIAS / SENTENCIAS NO SOPORTADAS")
+                        && importOut.contains("CREATE VIEW"),
+                        "Debe reportar sentencia no soportada (CREATE VIEW):\n" + importOut);
+
+                // 4. Verificar consulta posterior sobre buckets, índices y registros
+                String statsOut = shell.executeCommand("STATS");
+                assertTrue(statsOut.contains(targetDb), statsOut);
+                assertTrue(statsOut.contains("clientes (2)"), statsOut);
+                assertTrue(statsOut.contains("pedidos (1)"), statsOut);
+
+                String idxOut = shell.executeCommand("SHOW BUCKET INDEXES clientes");
+                assertTrue(idxOut.contains("idx_clientes_email"), idxOut);
+
+                String recsOut = shell.executeCommand("SHOW RECORDS clientes");
+                assertTrue(recsOut.contains("ana@jettra.io") && recsOut.contains("luis@jettra.io"), recsOut);
+            } finally {
+                try { shell.executeCommand("DROP DATABASE " + targetDb); } catch (Exception ignored) {}
+            }
+        } finally {
+            Files.deleteIfExists(sqlFile);
         }
     }
 }

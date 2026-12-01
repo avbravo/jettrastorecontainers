@@ -1751,8 +1751,10 @@ public final class JettraStoreServer implements AutoCloseable {
                 }
             }
             if (metaFile != null && Files.exists(metaFile)) {
-                if (Files.size(metaFile) <= 16 * 1024 * 1024) {
+                if (Files.size(metaFile) <= 32 * 1024 * 1024) {
                     return Files.readAllBytes(metaFile);
+                } else if (db != null) {
+                    return db.serializeSummarySnapshotBytes(200);
                 } else {
                     return ("{\"databaseName\":\"" + dbName + "\",\"large\":true}").getBytes(StandardCharsets.UTF_8);
                 }

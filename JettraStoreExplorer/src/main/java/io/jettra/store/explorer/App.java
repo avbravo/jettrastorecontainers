@@ -470,9 +470,12 @@ public class App {
         server.get("/query", (req, resp) -> handleQueryGet(req, resp, server));
         server.post("/query", (req, resp) -> handleQueryPost(req, resp, server));
 
-        // 7. Migrador PostgreSQL a JettraStore y Generador Backend (/migrator) (RF-17)
+        // 7. Migrador PostgreSQL a JettraStore y Generador Backend (/migrator) (RF-17 / RF-53)
         server.get("/migrator", (req, resp) -> handleMigratorGet(req, resp, server));
         server.post("/migrator", (req, resp) -> handleMigratorPost(req, resp, server));
+        server.post("/api/migrator/start", (req, resp) -> handleMigratorStartApi(req, resp));
+        server.get("/api/migrator/status", (req, resp) -> handleMigratorStatusApi(req, resp));
+        server.post("/api/migrator/stop", (req, resp) -> handleMigratorStopApi(req, resp));
         server.get("/api/migrator/download", (req, resp) -> handleMigratorDownloadGet(req, resp, server));
         server.get("/api/migrator/download-zip", (req, resp) -> handleMigratorDownloadGet(req, resp, server));
 
@@ -2058,7 +2061,7 @@ public class App {
         return ACTIVE_SESSIONS.size();
     }
 
-    // --- Migrador PostgreSQL a JettraStore y Generador Backend (RF-17) ---
+    // --- Migrador PostgreSQL a JettraStore y Generador Backend (RF-17 / RF-53) ---
     private static volatile PostgresConnectionConfig lastMigratorConfig = new PostgresConnectionConfig();
     private static volatile List<String> lastDiscoveredDatabases = new ArrayList<>();
     private static volatile List<String> lastDiscoveredSchemas = new ArrayList<>();
@@ -2067,6 +2070,8 @@ public class App {
     private static volatile byte[] lastMigratorZipBytes;
     private static volatile String lastSqlScriptName;
     private static volatile String lastSqlScriptContent;
+    private static final java.util.concurrent.atomic.AtomicBoolean migratorCancelFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile Thread activeMigratorThread;
 
     private static void handleMigratorGet(HttpRequest req, HttpResponse resp, JettraServer server) {
         if (!requireAuth(req, resp)) return;
@@ -2090,12 +2095,7 @@ public class App {
         renderTemplate(resp, server, user, "Migrador PostgreSQL - JettraStore Explorer", "migrator", view);
     }
 
-    private static void handleMigratorPost(HttpRequest req, HttpResponse resp, JettraServer server) {
-        if (!requireAuth(req, resp)) return;
-        MultipartFormParser.ParsedForm parsed = MultipartFormParser.parse(req);
-        Map<String, String> form = parsed.fields();
-        String action = form.getOrDefault("action", "analyze").trim();
-
+    private static PostgresConnectionConfig buildMigratorConfigFromForm(Map<String, String> form, String action) {
         PostgresConnectionConfig cfg = new PostgresConnectionConfig();
         cfg.setHost(form.getOrDefault("host", "127.0.0.1"));
         try {
@@ -2106,62 +2106,282 @@ public class App {
         cfg.setPassword(form.getOrDefault("password", ""));
         cfg.setSchema(form.getOrDefault("schema", "public"));
         String targetDb = form.getOrDefault("targetDatabase", "");
-        if (targetDb.isBlank() || "migrated_db".equals(targetDb)) {
-            if (!"analyze_sql".equalsIgnoreCase(action) && !"migrate_sql".equalsIgnoreCase(action) && !"dry_run_sql".equalsIgnoreCase(action)) {
-                targetDb = cfg.getDatabase();
-            }
+        boolean isSqlAction = "analyze_sql".equalsIgnoreCase(action)
+                || "migrate_sql".equalsIgnoreCase(action)
+                || "dry_run_sql".equalsIgnoreCase(action);
+        if ((targetDb.isBlank() || "migrated_db".equals(targetDb)) && !isSqlAction) {
+            targetDb = cfg.getDatabase();
         }
         cfg.setTargetDatabase(targetDb);
         cfg.setTargetEngine(form.getOrDefault("targetEngine", "DOCUMENT"));
         cfg.setBackendPackageName(form.getOrDefault("backendPackageName", "com.example.jettra.backend"));
         cfg.setSsl("true".equalsIgnoreCase(form.get("ssl")) || "on".equalsIgnoreCase(form.get("ssl")));
         cfg.setGenerateBackend(!"false".equalsIgnoreCase(form.get("generateBackend")));
+
+        for (Map.Entry<String, String> entry : form.entrySet()) {
+            String key = entry.getKey();
+            if (key != null && key.startsWith("tableEngine_") && entry.getValue() != null && !entry.getValue().isBlank()) {
+                String tableName = key.substring("tableEngine_".length()).trim();
+                cfg.setTableEngineOverride(tableName, entry.getValue().trim());
+            }
+        }
+        return cfg;
+    }
+
+    private static void clearMigratorState() {
+        migratorCancelFlag.set(true);
+        PostgresConnectionConfig cleanCfg = new PostgresConnectionConfig();
+        cleanCfg.setTargetDatabase("");
+        lastMigratorConfig = cleanCfg;
+        lastDiscoveredDatabases = new ArrayList<>();
+        lastDiscoveredSchemas = new ArrayList<>();
+        lastIntrospectionResult = null;
+        lastMigrationProgress = null;
+        lastMigratorZipBytes = null;
+        lastSqlScriptName = null;
+        lastSqlScriptContent = null;
+    }
+
+    private static String resolveSqlScriptTextAndAutoDb(
+            MultipartFormParser.ParsedForm parsed,
+            Map<String, String> form,
+            PostgresConnectionConfig cfg,
+            JettraPostgresMigrator migrator) {
+        MultipartFormParser.UploadedFile uploadedSql = parsed.files().get("sql_file");
+        String sqlText = form.get("sql_content");
+        String scriptName = lastSqlScriptName;
+
+        if (uploadedSql != null && uploadedSql.bytes() != null && uploadedSql.bytes().length > 0) {
+            sqlText = new String(uploadedSql.bytes(), StandardCharsets.UTF_8);
+            scriptName = (uploadedSql.fileName() != null && !uploadedSql.fileName().isBlank())
+                    ? uploadedSql.fileName()
+                    : "script.sql";
+        } else if (sqlText == null || sqlText.isBlank()) {
+            sqlText = lastSqlScriptContent;
+        } else if (scriptName == null || scriptName.isBlank()) {
+            scriptName = "script_manual.sql";
+        }
+
+        if (sqlText == null || sqlText.isBlank()) {
+            return null;
+        }
+
+        lastSqlScriptContent = sqlText;
+        lastSqlScriptName = (scriptName != null && !scriptName.isBlank()) ? scriptName : "script.sql";
+
+        var parsedScript = migrator.parseSqlScript(sqlText, cfg);
+        PostgresIntrospectionResult intro = parsedScript.introspection();
+        if (cfg.getTargetDatabase() == null || cfg.getTargetDatabase().isBlank()) {
+            String autoDb = intro.getDatabase();
+            if ((autoDb == null || autoDb.isBlank() || "migrated_db".equals(autoDb)
+                    || "jettra_migrated_db".equals(autoDb)) && lastSqlScriptName != null) {
+                int dot = lastSqlScriptName.lastIndexOf('.');
+                autoDb = (dot > 0 ? lastSqlScriptName.substring(0, dot) : lastSqlScriptName)
+                        .toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
+            }
+            if (autoDb == null || autoDb.isBlank()) autoDb = "migrated_sql_db";
+            cfg.setTargetDatabase(autoDb);
+            intro.setDatabase(autoDb);
+        }
+        lastMigratorConfig = cfg;
+        lastIntrospectionResult = intro;
+        return sqlText;
+    }
+
+    private static MigrationProgress executeMigrationJob(
+            PostgresConnectionConfig cfg,
+            String sqlText,
+            boolean isSqlMode,
+            JettraPostgresMigrator migrator) {
+        migratorCancelFlag.set(false);
+        MigrationProgress initial = new MigrationProgress();
+        initial.setRunning(true);
+        if (lastIntrospectionResult != null) {
+            initial.setTotalTables(lastIntrospectionResult.getTables().size());
+            initial.setTotalRecords(lastIntrospectionResult.getTotalRows());
+        }
+        lastMigrationProgress = initial;
+
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        JettraClient client = plugin != null ? plugin.getDriverClient() : null;
+        MigrationProgress prog = isSqlMode
+                ? migrator.migrateFromSqlScript(sqlText, cfg, client, p -> lastMigrationProgress = p, migratorCancelFlag)
+                : migrator.migrate(cfg, client, p -> lastMigrationProgress = p, migratorCancelFlag);
+        lastMigrationProgress = prog;
+        if (prog.getGeneratedZipBytes() != null) {
+            lastMigratorZipBytes = prog.getGeneratedZipBytes();
+        }
+        if (!cfg.isDryRun() && plugin != null && !prog.isHasErrors() && prog.getTablesMigrated() > 0) {
+            plugin.registerMigratedDatabaseInCatalog(cfg.getTargetDatabase());
+        }
+        return prog;
+    }
+
+    private static String buildMigratorStatusJson(MigrationProgress p) {
+        if (p == null) {
+            return "{\"active\":false,\"running\":false,\"completed\":false,\"cancelled\":false,\"hasErrors\":false,"
+                    + "\"currentTable\":\"\",\"tablesMigrated\":0,\"totalTables\":0,\"recordsMigrated\":0,"
+                    + "\"totalRecords\":0,\"percentComplete\":0,\"elapsedMs\":0,\"message\":\"\",\"canDownloadZip\":false,\"logs\":[]}";
+        }
+        StringBuilder logsJson = new StringBuilder("[");
+        List<String> logs = p.getLogs();
+        for (int i = 0; i < logs.size(); i++) {
+            if (i > 0) logsJson.append(',');
+            logsJson.append('"').append(escapeJson(logs.get(i))).append('"');
+        }
+        logsJson.append(']');
+        boolean canDownload = lastMigratorZipBytes != null && lastMigratorZipBytes.length > 0;
+        return "{\"active\":true"
+                + ",\"running\":" + p.isRunning()
+                + ",\"completed\":" + p.isCompleted()
+                + ",\"cancelled\":" + p.isCancelled()
+                + ",\"hasErrors\":" + p.isHasErrors()
+                + ",\"currentTable\":\"" + escapeJson(p.getCurrentTable() != null ? p.getCurrentTable() : "") + "\""
+                + ",\"tablesMigrated\":" + p.getTablesMigrated()
+                + ",\"totalTables\":" + p.getTotalTables()
+                + ",\"recordsMigrated\":" + p.getRecordsMigrated()
+                + ",\"totalRecords\":" + p.getTotalRecords()
+                + ",\"percentComplete\":" + p.getPercentComplete()
+                + ",\"elapsedMs\":" + p.getElapsedMs()
+                + ",\"message\":\"" + escapeJson(p.getMessage() != null ? p.getMessage() : "") + "\""
+                + ",\"canDownloadZip\":" + canDownload
+                + ",\"logs\":" + logsJson
+                + "}";
+    }
+
+    private static void handleMigratorStatusApi(HttpRequest req, HttpResponse resp) {
+        if (getLoggedUser(req) == null) {
+            resp.status(HttpStatus.UNAUTHORIZED)
+                    .contentType("application/json; charset=UTF-8")
+                    .header("Cache-Control", "no-store")
+                    .body("{\"error\":\"unauthorized\"}");
+            return;
+        }
+        resp.contentType("application/json; charset=UTF-8")
+                .header("Cache-Control", "no-store, no-cache, must-revalidate")
+                .body(buildMigratorStatusJson(lastMigrationProgress));
+    }
+
+    private static void handleMigratorStopApi(HttpRequest req, HttpResponse resp) {
+        if (getLoggedUser(req) == null) {
+            resp.status(HttpStatus.UNAUTHORIZED)
+                    .contentType("application/json; charset=UTF-8")
+                    .header("Cache-Control", "no-store")
+                    .body("{\"error\":\"unauthorized\"}");
+            return;
+        }
+        migratorCancelFlag.set(true);
+        MigrationProgress cur = lastMigrationProgress;
+        if (cur != null && cur.isRunning()) {
+            cur.setCancelled(true);
+            cur.addLog("[WARN] Solicitud de detención recibida...");
+        }
+        resp.contentType("application/json; charset=UTF-8")
+                .header("Cache-Control", "no-store")
+                .body(buildMigratorStatusJson(lastMigrationProgress));
+    }
+
+    private static void handleMigratorStartApi(HttpRequest req, HttpResponse resp) {
+        if (getLoggedUser(req) == null) {
+            resp.status(HttpStatus.UNAUTHORIZED)
+                    .contentType("application/json; charset=UTF-8")
+                    .header("Cache-Control", "no-store")
+                    .body("{\"error\":\"unauthorized\"}");
+            return;
+        }
+        MultipartFormParser.ParsedForm parsed = MultipartFormParser.parse(req);
+        Map<String, String> form = parsed.fields();
+        String action = form.getOrDefault("action", "migrate_sql").trim();
+        PostgresConnectionConfig cfg = buildMigratorConfigFromForm(form, action);
+        boolean isSqlMode = "migrate_sql".equalsIgnoreCase(action) || "dry_run_sql".equalsIgnoreCase(action);
+        boolean isDry = "dry_run_sql".equalsIgnoreCase(action) || "dry-run".equalsIgnoreCase(action);
+        cfg.setDryRun(isDry);
+        lastMigratorConfig = cfg;
+
+        JettraPostgresMigrator migrator = new JettraPostgresMigrator();
+        String sqlText = null;
+        if (isSqlMode) {
+            sqlText = resolveSqlScriptTextAndAutoDb(parsed, form, cfg, migrator);
+            if (sqlText == null) {
+                MigrationProgress errProg = new MigrationProgress();
+                errProg.setCompleted(true);
+                errProg.addError("Debe cargar un archivo .sql o pegar un script SQL válido.");
+                lastMigrationProgress = errProg;
+                resp.status(HttpStatus.BAD_REQUEST)
+                        .contentType("application/json; charset=UTF-8")
+                        .body(buildMigratorStatusJson(errProg));
+                return;
+            }
+            if (lastIntrospectionResult != null && !lastIntrospectionResult.isSuccess()) {
+                MigrationProgress errProg = new MigrationProgress();
+                errProg.setCompleted(true);
+                errProg.addError("No se pudo analizar el script SQL: " + lastIntrospectionResult.getErrorMessage());
+                lastMigrationProgress = errProg;
+                resp.status(HttpStatus.BAD_REQUEST)
+                        .contentType("application/json; charset=UTF-8")
+                        .body(buildMigratorStatusJson(errProg));
+                return;
+            }
+        }
+
+        migratorCancelFlag.set(false);
+        MigrationProgress startProg = new MigrationProgress();
+        startProg.setRunning(true);
+        if (lastIntrospectionResult != null) {
+            startProg.setTotalTables(lastIntrospectionResult.getTables().size());
+            startProg.setTotalRecords(lastIntrospectionResult.getTotalRows());
+        }
+        startProg.addLog("Iniciando tarea de migración en segundo plano...");
+        lastMigrationProgress = startProg;
+
+        final String finalSqlText = sqlText;
+        activeMigratorThread = Thread.ofVirtual().name("jettra-migrator-job").start(() -> {
+            executeMigrationJob(cfg, finalSqlText, isSqlMode, migrator);
+        });
+
+        resp.contentType("application/json; charset=UTF-8")
+                .header("Cache-Control", "no-store")
+                .body(buildMigratorStatusJson(lastMigrationProgress));
+    }
+
+    private static void handleMigratorPost(HttpRequest req, HttpResponse resp, JettraServer server) {
+        if (!requireAuth(req, resp)) return;
+        MultipartFormParser.ParsedForm parsed = MultipartFormParser.parse(req);
+        Map<String, String> form = parsed.fields();
+        String action = form.getOrDefault("action", "analyze").trim();
+
+        if ("clear".equalsIgnoreCase(action) || "clear_sql".equalsIgnoreCase(action)) {
+            clearMigratorState();
+            redirect(resp, "/migrator");
+            return;
+        }
+
+        if ("stop_migration".equalsIgnoreCase(action) || "stop".equalsIgnoreCase(action) || "cancel".equalsIgnoreCase(action)) {
+            migratorCancelFlag.set(true);
+            if (lastMigrationProgress != null && lastMigrationProgress.isRunning()) {
+                lastMigrationProgress.setCancelled(true);
+                lastMigrationProgress.addLog("[WARN] Solicitud de detención enviada desde consola web.");
+            }
+            redirect(resp, "/migrator?msg=" + java.net.URLEncoder.encode(
+                    "Detención de migración solicitada.", StandardCharsets.UTF_8));
+            return;
+        }
+
+        PostgresConnectionConfig cfg = buildMigratorConfigFromForm(form, action);
         lastMigratorConfig = cfg;
 
         JettraPostgresMigrator migrator = new JettraPostgresMigrator();
 
         if ("analyze_sql".equalsIgnoreCase(action) || "migrate_sql".equalsIgnoreCase(action) || "dry_run_sql".equalsIgnoreCase(action)) {
             try {
-                MultipartFormParser.UploadedFile uploadedSql = parsed.files().get("sql_file");
-                String sqlText = form.get("sql_content");
-                String scriptName = lastSqlScriptName;
-
-                if (uploadedSql != null && uploadedSql.bytes() != null && uploadedSql.bytes().length > 0) {
-                    sqlText = new String(uploadedSql.bytes(), StandardCharsets.UTF_8);
-                    scriptName = (uploadedSql.fileName() != null && !uploadedSql.fileName().isBlank())
-                            ? uploadedSql.fileName()
-                            : "script.sql";
-                } else if (sqlText == null || sqlText.isBlank()) {
-                    sqlText = lastSqlScriptContent;
-                } else if (scriptName == null || scriptName.isBlank()) {
-                    scriptName = "script_manual.sql";
-                }
-
-                if (sqlText == null || sqlText.isBlank()) {
+                String sqlText = resolveSqlScriptTextAndAutoDb(parsed, form, cfg, migrator);
+                if (sqlText == null) {
                     redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
                             "Debe cargar un archivo .sql o pegar un script SQL de PostgreSQL para analizar.", StandardCharsets.UTF_8));
                     return;
                 }
 
-                lastSqlScriptContent = sqlText;
-                lastSqlScriptName = (scriptName != null && !scriptName.isBlank()) ? scriptName : "script.sql";
-
-                var parsedScript = migrator.parseSqlScript(sqlText, cfg);
-                PostgresIntrospectionResult intro = parsedScript.introspection();
-                if (cfg.getTargetDatabase() == null || cfg.getTargetDatabase().isBlank()) {
-                    String autoDb = intro.getDatabase();
-                    if ((autoDb == null || autoDb.isBlank() || "migrated_db".equals(autoDb)) && lastSqlScriptName != null) {
-                        int dot = lastSqlScriptName.lastIndexOf('.');
-                        autoDb = (dot > 0 ? lastSqlScriptName.substring(0, dot) : lastSqlScriptName)
-                                .toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
-                    }
-                    if (autoDb == null || autoDb.isBlank()) autoDb = "migrated_sql_db";
-                    cfg.setTargetDatabase(autoDb);
-                    intro.setDatabase(autoDb);
-                }
-                lastMigratorConfig = cfg;
-                lastIntrospectionResult = intro;
-
+                PostgresIntrospectionResult intro = lastIntrospectionResult;
                 if (!intro.isSuccess()) {
                     lastMigrationProgress = null;
                     redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
@@ -2180,17 +2400,12 @@ public class App {
 
                 boolean isDry = "dry_run_sql".equalsIgnoreCase(action);
                 cfg.setDryRun(isDry);
-                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
-                JettraClient client = plugin != null ? plugin.getDriverClient() : null;
-                MigrationProgress prog = migrator.migrateFromSqlScript(sqlText, cfg, client, null);
-                lastMigrationProgress = prog;
-                if (prog.getGeneratedZipBytes() != null) {
-                    lastMigratorZipBytes = prog.getGeneratedZipBytes();
-                }
-                if (!isDry && plugin != null && !prog.isHasErrors()) {
-                    plugin.registerMigratedDatabaseInCatalog(cfg.getTargetDatabase());
-                }
-                if (prog.isHasErrors()) {
+                MigrationProgress prog = executeMigrationJob(cfg, sqlText, true, migrator);
+                if (prog.isCancelled()) {
+                    redirect(resp, "/migrator?msg=" + java.net.URLEncoder.encode(
+                            "Migración detenida por el usuario (" + prog.getTablesMigrated() + "/" + prog.getTotalTables()
+                                    + " tablas, " + prog.getRecordsMigrated() + " registros).", StandardCharsets.UTF_8));
+                } else if (prog.isHasErrors()) {
                     redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
                             "Migración desde script SQL finalizada con advertencias o errores. Revise la consola.", StandardCharsets.UTF_8));
                 } else {
@@ -2231,7 +2446,6 @@ public class App {
             }
         } else if ("analyze".equalsIgnoreCase(action)) {
             try {
-                // Actualizar o descubrir esquemas y bases si aún no se habían cargado
                 if (lastDiscoveredDatabases.isEmpty()) {
                     try { lastDiscoveredDatabases = migrator.listDatabases(cfg); } catch (Exception ignored) {}
                 }
@@ -2261,17 +2475,11 @@ public class App {
             boolean isDry = "dry-run".equalsIgnoreCase(action);
             cfg.setDryRun(isDry);
             try {
-                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
-                JettraClient client = plugin != null ? plugin.getDriverClient() : null;
-                MigrationProgress prog = migrator.migrate(cfg, client, null);
-                lastMigrationProgress = prog;
-                if (prog.getGeneratedZipBytes() != null) {
-                    lastMigratorZipBytes = prog.getGeneratedZipBytes();
-                }
-                if (!isDry && plugin != null && !prog.isHasErrors()) {
-                    plugin.registerMigratedDatabaseInCatalog(cfg.getTargetDatabase());
-                }
-                if (prog.isHasErrors()) {
+                MigrationProgress prog = executeMigrationJob(cfg, null, false, migrator);
+                if (prog.isCancelled()) {
+                    redirect(resp, "/migrator?msg=" + java.net.URLEncoder.encode(
+                            "Migración detenida por el usuario (" + prog.getTablesMigrated() + "/" + prog.getTotalTables() + " tablas).", StandardCharsets.UTF_8));
+                } else if (prog.isHasErrors()) {
                     redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode("Migración finalizada con advertencias o errores. Revise la consola.", StandardCharsets.UTF_8));
                 } else {
                     String msg = isDry ? "Simulación completada con éxito. Proyecto backend generado." : "Migración completada con éxito. Buckets e Índices replicados en JettraStore.";

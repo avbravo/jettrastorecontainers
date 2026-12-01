@@ -21,6 +21,9 @@ public class PostgresSqlScriptParser {
     private static final Pattern CREATE_DB_PATTERN = Pattern.compile(
             "^CREATE\\s+DATABASE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?([^\s;(]+)",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern USE_DB_PATTERN = Pattern.compile(
+            "^USE\\s+([^\s;(]+)",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern CREATE_SCHEMA_PATTERN = Pattern.compile(
             "^CREATE\\s+SCHEMA\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?([^\s;(]+)",
             Pattern.CASE_INSENSITIVE);
@@ -102,6 +105,16 @@ public class PostgresSqlScriptParser {
             Matcher dbM = CREATE_DB_PATTERN.matcher(stmt);
             if (dbM.find()) {
                 String dbName = cleanIdentifier(dbM.group(1));
+                if (!dbName.isBlank()) {
+                    if (!databases.contains(dbName)) databases.add(dbName);
+                    result.setDatabase(dbName);
+                }
+                continue;
+            }
+
+            Matcher useM = USE_DB_PATTERN.matcher(stmt);
+            if (useM.find()) {
+                String dbName = cleanIdentifier(useM.group(1));
                 if (!dbName.isBlank()) {
                     if (!databases.contains(dbName)) databases.add(dbName);
                     result.setDatabase(dbName);
@@ -237,7 +250,22 @@ public class PostgresSqlScriptParser {
                             rows.add(row);
                         }
                     }
+                } else {
+                    result.addWarning("INSERT ignorado: tabla '" + ref.table() + "' no fue definida previamente en el script.");
                 }
+                continue;
+            }
+
+            // Registrar sentencias DDL/DML no soportadas (ignorando configuraciones benignas de pg_dump)
+            String upperStmt = stmt.toUpperCase(Locale.ROOT);
+            if (!upperStmt.startsWith("SET ") && !upperStmt.startsWith("SELECT PG_CATALOG.")
+                    && !upperStmt.startsWith("COMMENT ON ") && !upperStmt.startsWith("OWNER ")
+                    && !upperStmt.startsWith("GRANT ") && !upperStmt.startsWith("REVOKE ")
+                    && !upperStmt.startsWith("CREATE SEQUENCE") && !upperStmt.startsWith("ALTER SEQUENCE")
+                    && !upperStmt.startsWith("BEGIN") && !upperStmt.startsWith("COMMIT")
+                    && !upperStmt.startsWith("START TRANSACTION")) {
+                String preview = stmt.length() > 65 ? stmt.substring(0, 62) + "..." : stmt;
+                result.addWarning("Sentencia omitida/no soportada: " + preview.replaceAll("\\s+", " "));
             }
         }
 
@@ -364,7 +392,7 @@ public class PostgresSqlScriptParser {
         // Find where constraints start (NOT NULL, NULL, PRIMARY KEY, UNIQUE, DEFAULT, CHECK, REFERENCES, GENERATED, COLLATE)
         String upperRest = rest.toUpperCase(Locale.ROOT);
         int constraintStart = rest.length();
-        String[] keywords = {" NOT NULL", " NULL", " PRIMARY KEY", " UNIQUE", " DEFAULT ", " CHECK", " REFERENCES", " GENERATED", " COLLATE"};
+        String[] keywords = {" NOT NULL", " NULL", " PRIMARY KEY", " UNIQUE", " AUTO_INCREMENT", " DEFAULT ", " CHECK", " REFERENCES", " GENERATED", " COLLATE"};
         for (String kw : keywords) {
             int idx = indexOfKeywordOutsideParens(upperRest, kw);
             if (idx >= 0 && idx < constraintStart) {
@@ -393,6 +421,7 @@ public class PostgresSqlScriptParser {
         boolean isPk = upperConstraints.contains("PRIMARY KEY");
         boolean isNotNull = isPk || upperConstraints.contains("NOT NULL");
         boolean isAutoInc = baseType.toLowerCase(Locale.ROOT).contains("serial")
+                || upperConstraints.contains("AUTO_INCREMENT")
                 || upperConstraints.contains("AS IDENTITY")
                 || upperConstraints.contains("NEXTVAL(");
 

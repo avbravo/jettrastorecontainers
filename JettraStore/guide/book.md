@@ -3569,8 +3569,8 @@ El comando `show nodes` (en coordinación con `JettraClient.probeJettraNode` en 
 El ecosistema JettraStore integra capacidades de migración fluida desde motores relacionales **PostgreSQL**, permitiendo a las organizaciones modernizar sus esquemas hacia la arquitectura multimodelo de **JettraStore** (Buckets `DEFINED` o `NONE` con índices `BTREE`, `NUMERIC` y `AUTO_INCREMENT`) y generar automáticamente una arquitectura backend limpia en **Java 25+** con `JettraServer`, `JettraRules`, `JettraJWT` y `JettraStoreDriver`.
 
 #### 1. Disponibilidad en Herramientas
-- **Web UI (`JettraStoreExplorer`):** Ruta interactiva `/migrator` con formulario de conexión, inspección detallada de tablas/columnas, métricas en vivo, terminal de logs y descarga directa del `.zip` del proyecto backend.
-- **CLI (`JettraStoreShell`):** Comando interactivo `migrate` con banderas completas (`--host`, `--port`, `--db`, `--user`, `--password`, `--schema`, `--target-db`, `--target-engine`, `--package`, `--generate-backend`, `--output-zip`, `--dry-run`, `--ssl`).
+- **Web UI (`JettraStoreExplorer`):** Ruta interactiva `/migrator` con formulario de conexión, carga de script `.sql` con análisis/creación directa en `JettraStore`, inspección detallada de tablas/columnas, métricas en vivo y descarga directa del `.zip` del proyecto backend.
+- **CLI (`JettraStoreShell`):** Comandos interactivos **`migrate`** (conexión directa a PostgreSQL con banderas `--host`, `--port`, `--db`, `--target-db`, `--target-engine`, `--dry-run`, etc.) e **`import sql <ruta.sql> [DB <nombre>] [ENGINE <DOCUMENT|JAVA_RECORD>] [--dry-run]`** para importar scripts `.sql` con resumen de buckets/registros y reporte de advertencias (RF-52). Asimismo, `STATS`, `SHOW BUCKETS` y `SHOW RECORDS` sincronizan automáticamente el snapshot desde `PRIMARY`/`SECONDARY` mostrando **`Buckets Totales`**, conteos por bucket y uso real de `MemTable`.
 
 #### 2. Preservación Crítica de Tipos
 - **Decimales de Alta Precisión:** Las columnas `NUMERIC` y `DECIMAL` se leen y transfieren mediante `BigDecimal` sin conversión a tipos de punto flotante primitivos, preservando escala y precisión absoluta.

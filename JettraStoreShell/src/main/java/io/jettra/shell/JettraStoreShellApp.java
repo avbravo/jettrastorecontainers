@@ -582,6 +582,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 || trimmed.equalsIgnoreCase("HISTORY CLEAR")) {
             return;
         }
+        if (!commandHistory.isEmpty() && commandHistory.get(commandHistory.size() - 1).equals(trimmed)) {
+            return;
+        }
         commandHistory.add(trimmed);
         try {
             if (!Files.exists(CONFIG_DIR)) {
@@ -593,7 +596,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
         if (activeLineReader != null) {
             try {
-                activeLineReader.getHistory().add(trimmed);
+                var jlineHist = activeLineReader.getHistory();
+                String lastEntry = null;
+                if (jlineHist.size() > 0) {
+                    lastEntry = jlineHist.get(jlineHist.last());
+                }
+                if (!trimmed.equals(lastEntry)) {
+                    jlineHist.add(trimmed);
+                }
             } catch (Exception ignored) {
             }
         }
@@ -718,7 +728,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 // Bases de Datos
                 "SHOW DATABASES", "SHOW SAMPLES", "SHOW SAMPLE DATABASES",
                 "CREATE DATABASE ", "EDIT DATABASE ", "ALTER DATABASE ", "DROP DATABASE ", "USE ",
-                "DB STATS", "DB INFO",
+                "STATS", "DB STATS", "DB INFO",
+                "IMPORT SQL ", "MIGRATE --db=",
                 // Buckets & Índices
                 "SHOW BUCKETS", "SHOW TABLES", "SHOW UNITS", "SHOW RECORDS ", "COUNT ",
                 "CREATE BUCKET ", "DROP BUCKET ",
@@ -764,8 +775,44 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 "PAGE NEXT", "PAGE PREV", "PAGE FIRST", "PAGE LAST", "PAGE SIZE ",
                 "FIRST", "PREV", "NEXT", "LAST");
 
+        // 0. Sugerencias contextuales para archivos .sql en IMPORT SQL
+        if (pUpper.startsWith("IMPORT SQL ") || pTrimUpper.equals("IMPORT SQL") || pTrimUpper.equals("IMPORT")) {
+            if (pTrimUpper.equals("IMPORT")) {
+                candidates.add("IMPORT SQL ");
+            } else {
+                String after = prefix.length() >= 11 ? prefix.substring(11) : "";
+                String[] parts = after.split("\\s+", -1);
+                if (parts.length <= 1) {
+                    String pathPrefix = after.trim();
+                    candidates.addAll(suggestSqlFilePaths("IMPORT SQL ", pathPrefix));
+                } else {
+                    String lastTok = parts[parts.length - 1].toUpperCase();
+                    String prevTok = parts[parts.length - 2].toUpperCase();
+                    int lastSpace = prefix.lastIndexOf(' ');
+                    String verb = prefix.substring(0, lastSpace + 1);
+                    if ("DB".equals(prevTok) && client != null) {
+                        try {
+                            for (String d : client.listDatabases()) {
+                                if (lastTok.isEmpty() || d.toUpperCase().startsWith(lastTok)) {
+                                    candidates.add(verb + d);
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    } else if ("ENGINE".equals(prevTok)) {
+                        for (String eng : List.of("DOCUMENT", "JAVA_RECORD")) {
+                            if (lastTok.isEmpty() || eng.startsWith(lastTok)) candidates.add(verb + eng);
+                        }
+                    } else {
+                        for (String opt : List.of("DB ", "ENGINE ", "--dry-run")) {
+                            if (lastTok.isEmpty() || opt.startsWith(lastTok)) candidates.add(verb + opt);
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Sugerencias contextuales para Bases de Datos
-        if (pUpper.startsWith("USE ") || pTrimUpper.equals("USE")
+        else if (pUpper.startsWith("USE ") || pTrimUpper.equals("USE")
                 || pUpper.startsWith("DROP DATABASE ") || pTrimUpper.equals("DROP DATABASE")
                 || pUpper.startsWith("DROP DB ") || pTrimUpper.equals("DROP DB")
                 || pUpper.startsWith("BACKUP DATABASE ") || pTrimUpper.equals("BACKUP DATABASE")
@@ -850,8 +897,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             if (pTrimUpper.equals("COUNT") && (bucketPrefix.isEmpty() || "*".startsWith(bucketPrefix))) {
                 candidates.add(verb + "*");
             }
-            if (client != null && currentDatabase != null && !currentDatabase.isBlank()
-                    && client.isDatabaseLoaded(currentDatabase)) {
+            if (client != null && currentDatabase != null && !currentDatabase.isBlank()) {
                 try {
                     JettraDatabase db = client.getDatabase(currentDatabase);
                     if (db != null) {
@@ -1025,6 +1071,64 @@ public final class JettraStoreShellApp implements AutoCloseable {
         return new ArrayList<>(candidates);
     }
 
+    private List<String> suggestSqlFilePaths(String verb, String rawPrefix) {
+        List<String> out = new ArrayList<>();
+        try {
+            String unquoted = cleanQuotes(rawPrefix != null ? rawPrefix : "");
+            String expanded = unquoted.startsWith("~/")
+                    ? System.getProperty("user.home") + unquoted.substring(1)
+                    : ("~".equals(unquoted) ? System.getProperty("user.home") : unquoted);
+
+            Path searchDir;
+            String filePrefix;
+            String displayPrefix;
+            if (expanded.isBlank()) {
+                searchDir = Path.of(".").toAbsolutePath().normalize();
+                filePrefix = "";
+                displayPrefix = "";
+            } else {
+                Path candidate = Path.of(expanded);
+                if ((expanded.endsWith("/") || expanded.endsWith("\\")) && Files.isDirectory(candidate)) {
+                    searchDir = candidate;
+                    filePrefix = "";
+                    displayPrefix = unquoted;
+                } else {
+                    searchDir = candidate.getParent() != null ? candidate.getParent() : Path.of(".").toAbsolutePath().normalize();
+                    filePrefix = candidate.getFileName() != null ? candidate.getFileName().toString() : "";
+                    int lastSep = Math.max(unquoted.lastIndexOf('/'), unquoted.lastIndexOf('\\'));
+                    displayPrefix = lastSep >= 0 ? unquoted.substring(0, lastSep + 1) : "";
+                }
+            }
+
+            if (Files.isDirectory(searchDir)) {
+                try (var stream = Files.list(searchDir)) {
+                    stream.sorted().forEach(p -> {
+                        String name = p.getFileName().toString();
+                        boolean isDir = Files.isDirectory(p);
+                        if (!isDir && !name.toLowerCase(Locale.ROOT).endsWith(".sql")) {
+                            return;
+                        }
+                        if (filePrefix.isEmpty() || name.toLowerCase(Locale.ROOT).startsWith(filePrefix.toLowerCase(Locale.ROOT))) {
+                            out.add(verb + displayPrefix + name + (isDir ? "/" : ""));
+                        }
+                    });
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private JettraDatabase getSyncedDatabase(String dbName) {
+        if (client == null || dbName == null || dbName.isBlank()) {
+            return null;
+        }
+        try {
+            return client.refreshDatabaseFromCluster(dbName.trim());
+        } catch (Exception ignored) {
+            return client.getDatabase(dbName.trim());
+        }
+    }
+
     public String resolveCandidateGroup(String command) {
         if (command == null)
             return "Comandos";
@@ -1074,8 +1178,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
             return "Almacenamiento y Memoria";
         }
         if (u.startsWith("INSTALL SAMPLE") || u.startsWith("LOAD SAMPLE") || u.startsWith("BACKUP")
-                || u.startsWith("RESTORE")) {
-            return "Muestras y Respaldo";
+                || u.startsWith("RESTORE") || u.startsWith("IMPORT SQL") || u.startsWith("MIGRATE")) {
+            return "Muestras, Importación y Respaldo";
         }
         if (u.startsWith("PAGE") || u.equals("FIRST") || u.equals("PREV") || u.equals("NEXT") || u.equals("LAST")) {
             return "Paginación";
@@ -1353,7 +1457,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
 
         // Control de bases de datos y distribución
-        if (upper.equals("SHOW DATABASES") || upper.equals("SHOW DBS")
+        if (upper.startsWith("SHOW DATABASES") || upper.equals("SHOW DBS")
                 || upper.equals("LIST DATABASES") || upper.equals("LIST DBS")
                 || upper.equals("SHOW SAMPLES") || upper.equals("SHOW SAMPLE DBS")
                 || upper.equals("SHOW SAMPLE DATABASES") || upper.equals("SHOW DBS SAMPLES")
@@ -1363,6 +1467,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 || upper.startsWith("DROP DATABASE ") || upper.startsWith("DROP DB ")
                 || upper.startsWith("USE ")
                 || upper.equals("DB STATS") || upper.equals("DB INFO") || upper.equals("STATS")
+                || (upper.startsWith("IMPORT SQL") && !upper.contains("--DRY-RUN"))
                 || upper.startsWith("CLUSTER-DISTRIBUTED") || upper.startsWith("CLUSTER_DISTRIBUTED")
                 || upper.equals("8")) {
             return true;
@@ -1545,7 +1650,10 @@ public final class JettraStoreShellApp implements AutoCloseable {
             return handleListConnections();
         }
 
-        // 3.5. Migración de PostgreSQL a JettraStore y Generador de Backend (RF-17)
+        // 3.5. Migración de PostgreSQL a JettraStore y Generador de Backend (RF-17) & IMPORT SQL (RF-52)
+        if (upper.startsWith("IMPORT SQL") || upper.equals("IMPORT SQL") || upper.startsWith("IMPORT_SQL")) {
+            return handleImportSql(trimmed);
+        }
         if (upper.startsWith("MIGRATE") || upper.startsWith("POSTGRES MIGRATE") || upper.startsWith("PG MIGRATE")) {
             return handleMigrate(trimmed);
         }
@@ -2793,7 +2901,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             return "[ERROR] Uso: DESCRIBE BUCKET <nombre>";
         }
         String dbName = resolveActiveDb();
-        var meta = client.getDatabase(dbName).findBucketMetadata(bucketName);
+        var meta = getSyncedDatabase(dbName).findBucketMetadata(bucketName);
         if (meta == null) {
             return String.format(
                     "[INFO] Bucket '%s' en DB '%s' no tiene metadatos explícitos (opera con estructura NONE por defecto).",
@@ -3555,10 +3663,10 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     currentUser, dbName);
         }
 
-        JettraDatabase db = this.client.getDatabase(dbName);
+        JettraDatabase db = getSyncedDatabase(dbName);
         this.currentDatabase = dbName;
 
-        if (db.isDistributedRingActive() || client.getRingEngine().isRingActive()) {
+        if (db != null && (db.isDistributedRingActive() || client.getRingEngine().isRingActive())) {
             String peersDesc = client.getRingEngine().getPeers().stream()
                     .map(p -> p.getId() + ": " + p.getIp() + ":" + p.getPort())
                     .collect(java.util.stream.Collectors.joining(", "));
@@ -3583,10 +3691,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
         if (currentDatabase == null || currentDatabase.isBlank()) {
             return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
         }
-        JettraDatabase db = client.getDatabase(currentDatabase);
+        JettraDatabase db = getSyncedDatabase(currentDatabase);
+        if (db == null) {
+            return "[ERROR] No se pudo acceder a la base de datos '" + currentDatabase + "'.";
+        }
         return String.format("""
                 === ESTADÍSTICAS DE BASE DE DATOS: '%s' ===
-                - Colecciones Totales: %d
+                - Buckets Totales:     %d
+                - Registros Totales:   %d
                 - Documentos:          %s
                 - Clave-Valor (KV):    %s
                 - Vectores:            %s
@@ -3598,16 +3710,31 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 - Índices Secundarios: %d
                 - MemTable Utilizada:  %.2f KB
                 """, currentDatabase, db.getAllBucketNames().size(),
-                db.getDocumentEngineNames(),
-                db.getKeyValueEngineNames(),
-                db.getVectorEngineNames(),
-                db.getGraphEngineNames(),
-                db.getTimeSeriesEngineNames(),
-                db.getGeospatialEngineNames(),
-                db.getColumnarEngineNames(),
-                db.getRecordsEngineNames(),
+                db.getAllRecordCount(),
+                formatEngineBucketList(db.getDocumentEngineNames(), name -> db.getDocumentEngine(name).count()),
+                formatEngineBucketList(db.getKeyValueEngineNames(), name -> db.getKeyValueEngine(name).size()),
+                formatEngineBucketList(db.getVectorEngineNames(), name -> db.getVectorEngine(name, 3).size()),
+                formatEngineBucketList(db.getGraphEngineNames(), name -> db.getGraphEngine(name).size()),
+                formatEngineBucketList(db.getTimeSeriesEngineNames(), name -> db.getTimeSeriesEngine(name).size()),
+                formatEngineBucketList(db.getGeospatialEngineNames(), name -> db.getGeospatialEngine(name).size()),
+                formatEngineBucketList(db.getColumnarEngineNames(), name -> db.getColumnarEngine(name).size()),
+                formatEngineBucketList(db.getRecordsEngineNames(), name -> {
+                    var rec = db.getRecordsEngine(name);
+                    return rec != null ? rec.count() : 0L;
+                }),
                 db.getIndexManager().listIndexes(null).size(),
-                (db.getMemTable().getUsedBytes() / 1024.0));
+                (db.getEffectiveMemTableUsedBytes() / 1024.0));
+    }
+
+    private String formatEngineBucketList(Set<String> names, java.util.function.ToLongFunction<String> countFn) {
+        if (names == null || names.isEmpty()) return "[]";
+        List<String> formatted = new ArrayList<>();
+        for (String name : names) {
+            long c = 0L;
+            try { c = countFn.applyAsLong(name); } catch (Exception ignored) {}
+            formatted.add(name + " (" + c + ")");
+        }
+        return formatted.toString();
     }
 
     // --- 6. Administración de Índices ---
@@ -4086,6 +4213,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
             }
         } else {
+            getSyncedDatabase(currentDatabase);
             res = client.sql(currentDatabase, clean);
         }
         long elapsed = System.currentTimeMillis() - start;
@@ -4337,7 +4465,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
         }
 
-        JettraDatabase db = client.getDatabase(currentDatabase);
+        JettraDatabase db = getSyncedDatabase(currentDatabase);
         var docEngine = db.getDocumentEngine(colName);
         if (docEngine == null || docEngine.isEmpty()) {
             return String.format("[INFO] El bucket '%s' está vacío.", colName);
@@ -5212,6 +5340,222 @@ public final class JettraStoreShellApp implements AutoCloseable {
         }
     }
 
+    /**
+     * Importa y migra un script SQL (.sql) hacia JettraStore creando la base de datos,
+     * buckets, índices y registros correspondientes.
+     */
+    private String handleImportSql(String command) {
+        String rawArgs = command.trim().replaceFirst("(?i)^IMPORT\\s+SQL\\b", "").trim();
+        if (rawArgs.isBlank()) {
+            return "[ERROR] Uso: IMPORT SQL <ruta-archivo.sql> [DB <nombre-db>] [ENGINE <DOCUMENT|JAVA_RECORD>] [--dry-run] [--generate-backend] [--output-zip=<ruta.zip>]";
+        }
+
+        List<String> tokens = tokenizeCommandArgs(rawArgs);
+        String sqlFilePath = null;
+        String explicitDb = null;
+        String targetEngine = "DOCUMENT";
+        String outputZip = null;
+        boolean dryRun = false;
+        boolean generateBackend = false;
+
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            String lower = tok.toLowerCase(java.util.Locale.ROOT);
+            if ("--dry-run".equals(lower) || "-n".equals(lower)) {
+                dryRun = true;
+            } else if ("--generate-backend".equals(lower)) {
+                generateBackend = true;
+            } else if (lower.startsWith("--output-zip=")) {
+                outputZip = cleanQuotes(tok.substring("--output-zip=".length()).trim());
+                generateBackend = true;
+            } else if (lower.startsWith("--file=")) {
+                sqlFilePath = cleanQuotes(tok.substring("--file=".length()).trim());
+            } else if (lower.startsWith("--db=") || lower.startsWith("--target-db=")) {
+                explicitDb = cleanQuotes(tok.substring(tok.indexOf('=') + 1).trim());
+            } else if (lower.startsWith("--engine=") || lower.startsWith("--target-engine=")) {
+                targetEngine = cleanQuotes(tok.substring(tok.indexOf('=') + 1).trim()).toUpperCase(java.util.Locale.ROOT);
+            } else if (("db".equals(lower) || "into".equals(lower) || "--db".equals(lower) || "--target-db".equals(lower))
+                    && i + 1 < tokens.size()) {
+                explicitDb = cleanQuotes(tokens.get(++i));
+            } else if (("engine".equals(lower) || "--engine".equals(lower) || "--target-engine".equals(lower))
+                    && i + 1 < tokens.size()) {
+                targetEngine = cleanQuotes(tokens.get(++i)).toUpperCase(java.util.Locale.ROOT);
+            } else if (!tok.startsWith("-") && sqlFilePath == null) {
+                sqlFilePath = cleanQuotes(tok);
+            } else if (!tok.startsWith("-") && explicitDb == null) {
+                explicitDb = cleanQuotes(tok);
+            } else {
+                return "[ERROR] Argumento no reconocido en IMPORT SQL: '" + tok
+                        + "'. Uso: IMPORT SQL <ruta-archivo.sql> [DB <nombre-db>] [ENGINE <DOCUMENT|JAVA_RECORD>] [--dry-run]";
+            }
+        }
+
+        if (sqlFilePath == null || sqlFilePath.isBlank()) {
+            return "[ERROR] Debe especificar la ruta del archivo .sql. Uso: IMPORT SQL <ruta-archivo.sql> [DB <nombre-db>]";
+        }
+        if (!"DOCUMENT".equals(targetEngine) && !"JAVA_RECORD".equals(targetEngine)) {
+            return "[ERROR] Motor no soportado para IMPORT SQL: '" + targetEngine + "'. Use DOCUMENT o JAVA_RECORD.";
+        }
+
+        if (sqlFilePath.startsWith("~/")) {
+            sqlFilePath = System.getProperty("user.home") + sqlFilePath.substring(1);
+        }
+        java.nio.file.Path sqlPath = java.nio.file.Path.of(sqlFilePath).toAbsolutePath().normalize();
+        if (!java.nio.file.Files.exists(sqlPath) || !java.nio.file.Files.isRegularFile(sqlPath)) {
+            return "[ERROR] El archivo SQL no existe o no es un archivo regular: " + sqlPath;
+        }
+        if (!java.nio.file.Files.isReadable(sqlPath)) {
+            return "[ERROR] Sin permisos de lectura sobre el archivo SQL: " + sqlPath;
+        }
+
+        try {
+            String sqlContent = java.nio.file.Files.readString(sqlPath, java.nio.charset.StandardCharsets.UTF_8);
+            if (sqlContent.isBlank()) {
+                return "[ERROR] El archivo SQL está vacío: " + sqlPath;
+            }
+
+            io.jettra.driver.migrator.PostgresConnectionConfig cfg = new io.jettra.driver.migrator.PostgresConnectionConfig();
+            cfg.setTargetEngine(targetEngine);
+            cfg.setDryRun(dryRun);
+            cfg.setGenerateBackend(generateBackend);
+            if (outputZip != null && !outputZip.isBlank()) {
+                cfg.setOutputZipPath(outputZip);
+            }
+            if (explicitDb != null && !explicitDb.isBlank()) {
+                cfg.setTargetDatabase(explicitDb);
+            }
+
+            io.jettra.driver.migrator.JettraPostgresMigrator migrator = new io.jettra.driver.migrator.JettraPostgresMigrator();
+            var parsed = migrator.parseSqlScript(sqlContent, cfg);
+            var metadata = parsed.introspection();
+            if (!metadata.isSuccess()) {
+                return "[ERROR] Falló el análisis del script SQL: " + metadata.getErrorMessage();
+            }
+
+            String resolvedDb = metadata.getDatabase();
+            if (explicitDb == null || explicitDb.isBlank()) {
+                if (resolvedDb == null || resolvedDb.isBlank() || "jettra_migrated_db".equalsIgnoreCase(resolvedDb)) {
+                    String fileName = sqlPath.getFileName().toString();
+                    int dot = fileName.lastIndexOf('.');
+                    String stem = (dot > 0 ? fileName.substring(0, dot) : fileName)
+                            .replaceAll("[^a-zA-Z0-9_-]", "_")
+                            .replaceAll("^_+|_+$", "");
+                    if (!stem.isBlank()) {
+                        resolvedDb = stem;
+                        cfg.setTargetDatabase(resolvedDb);
+                    }
+                }
+            } else {
+                resolvedDb = explicitDb;
+                cfg.setTargetDatabase(resolvedDb);
+            }
+            if (resolvedDb == null || resolvedDb.isBlank()) {
+                resolvedDb = "jettra_migrated_db";
+                cfg.setTargetDatabase(resolvedDb);
+            }
+
+            io.jettra.driver.migrator.MigrationProgress prog =
+                    migrator.migrateFromSqlScript(sqlContent, cfg, client, null);
+
+            StringBuilder out = new StringBuilder();
+            out.append("==============================================================================================\n");
+            out.append("              IMPORTACIÓN Y MIGRACIÓN SQL -> JETTRASTORE (RF-52)\n");
+            out.append("==============================================================================================\n");
+            out.append("Archivo SQL     : ").append(sqlPath).append("\n");
+            out.append("Base Destino    : ").append(resolvedDb).append("\n");
+            out.append("Motor Destino   : ").append(targetEngine).append("\n");
+            out.append("Modo            : ").append(dryRun ? "SIMULACIÓN (--dry-run)" : "ESCRITURA EN JETTRASTORE").append("\n");
+            out.append("Buckets/Tablas  : ").append(metadata.getTables().size()).append(" detectada(s)\n");
+            out.append("----------------------------------------------------------------------------------------------\n");
+
+            if (!metadata.getTables().isEmpty()) {
+                out.append("ESQUEMA Y BUCKETS DETECTADOS:\n");
+                for (var tbl : metadata.getTables()) {
+                    long scriptRows = parsed.tableRows() != null
+                            ? parsed.tableRows().getOrDefault(tbl.getTableName(), List.of()).size()
+                            : tbl.getRowCount();
+                    out.append(String.format("  • %-22s | columnas: %-3d | índices: %-2d | registros script: %d%n",
+                            tbl.getTableName(), tbl.getColumns().size(), tbl.getIndexes().size(), scriptRows));
+                }
+                out.append("----------------------------------------------------------------------------------------------\n");
+            }
+
+            for (String log : prog.getLogs()) {
+                if (log != null && !log.startsWith("[WARN]")) {
+                    out.append("  ").append(log).append("\n");
+                }
+            }
+
+            if (metadata.getWarnings() != null && !metadata.getWarnings().isEmpty()) {
+                out.append("\nADVERTENCIAS / SENTENCIAS NO SOPORTADAS (").append(metadata.getWarnings().size()).append("):\n");
+                for (String w : metadata.getWarnings()) {
+                    out.append("  [WARN] ").append(w).append("\n");
+                }
+            }
+
+            if (prog.isHasErrors()) {
+                out.append("\nERRORES DETECTADOS:\n");
+                for (String err : prog.getErrors()) {
+                    out.append("  [!] ").append(err).append("\n");
+                }
+            }
+
+            if (!dryRun && !prog.isHasErrors()) {
+                this.currentDatabase = resolvedDb;
+                getSyncedDatabase(resolvedDb);
+            }
+
+            if (prog.getGeneratedZipBytes() != null) {
+                String zipDest = cfg.getOutputZipPath() != null ? cfg.getOutputZipPath() : "./" + resolvedDb + "_backend.zip";
+                if (cfg.getOutputZipPath() == null) {
+                    java.nio.file.Files.write(java.nio.file.Path.of(zipDest), prog.getGeneratedZipBytes());
+                }
+                out.append("📦 Proyecto backend empaquetado en: ").append(zipDest).append("\n");
+            }
+
+            out.append("----------------------------------------------------------------------------------------------\n");
+            out.append(String.format("RESUMEN: %d bucket(s) migrado(s) | %d registro(s) importado(s) | %d advertencia(s) | Tiempo: %d ms%n",
+                    prog.getTablesMigrated(), prog.getRecordsMigrated(),
+                    metadata.getWarnings() != null ? metadata.getWarnings().size() : 0, prog.getElapsedMs()));
+            out.append("==============================================================================================");
+            return out.toString();
+        } catch (Exception e) {
+            return "[ERROR] Falló la importación del archivo SQL: " + e.getMessage();
+        }
+    }
+
+    private List<String> tokenizeCommandArgs(String raw) {
+        List<String> tokens = new ArrayList<>();
+        if (raw == null || raw.isBlank()) {
+            return tokens;
+        }
+        StringBuilder current = new StringBuilder();
+        char quote = 0;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                } else {
+                    current.append(c);
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (Character.isWhitespace(c)) {
+                if (!current.isEmpty()) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                }
+            } else {
+                current.append(c);
+            }
+        }
+        if (!current.isEmpty()) {
+            tokens.add(current.toString());
+        }
+        return tokens;
+    }
+
     // --- Control de Buckets ---
     private String handleCreateBucket(String command) {
         String[] parts = command.split("\\s+");
@@ -5229,10 +5573,11 @@ public final class JettraStoreShellApp implements AutoCloseable {
         switch (type) {
             case "VECTOR" -> db.getVectorEngine(bucketName, 3);
             case "GRAPH" -> db.getGraphEngine(bucketName);
-            case "TIMESERIES" -> db.getTimeSeriesEngine(bucketName);
-            case "KEYVALUE", "KV" -> db.getKeyValueEngine(bucketName);
+            case "TIMESERIES", "TIME_SERIES" -> db.getTimeSeriesEngine(bucketName);
+            case "KEYVALUE", "KEY_VALUE", "KV" -> db.getKeyValueEngine(bucketName);
             case "COLUMNAR" -> db.getColumnarEngine(bucketName);
             case "GEOSPATIAL", "GEO" -> db.getGeospatialEngine(bucketName);
+            case "JAVA_RECORD", "JAVARECORD", "RECORD", "RECORDS" -> db.getRecordsEngine(bucketName);
             default -> db.getDocumentEngine(bucketName);
         }
         return String.format("[SUCCESS] Bucket '%s' creado en el motor '%s' en base de datos '%s'.",
@@ -5244,7 +5589,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
         if (currentDatabase == null || currentDatabase.isBlank()) {
             return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
         }
-        JettraDatabase db = client.getDatabase(currentDatabase);
+        JettraDatabase db = getSyncedDatabase(currentDatabase);
         record UnitRow(String engine, String unitType, String name, long count, String status) {
         }
         List<UnitRow> rows = new ArrayList<>();
@@ -5340,7 +5685,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
         }
         String clean = command.replaceAll("(?i)^SHOW\\s+RECORDS(\\s+FROM)?\\s*", "").trim();
-        JettraDatabase db = client.getDatabase(currentDatabase);
+        JettraDatabase db = getSyncedDatabase(currentDatabase);
         if (clean.isBlank()) {
             var all = db.getAllBucketNames();
             if (all.isEmpty()) {
@@ -5549,7 +5894,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             return "[INFO] No hay ninguna base de datos seleccionada. Use 'SHOW DATABASES', 'CREATE DATABASE <nombre>' o 'USE <nombre>'.";
         }
         String clean = command.replaceAll("(?i)^COUNT(\\s+FROM)?\\s*", "").trim();
-        JettraDatabase db = client.getDatabase(currentDatabase);
+        JettraDatabase db = getSyncedDatabase(currentDatabase);
 
         if (clean.isBlank() || clean.equalsIgnoreCase("ALL") || clean.equals("*")) {
             StringBuilder sb = new StringBuilder();
@@ -5728,7 +6073,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                   edit database <nombre> <STORAGE_MODE>     Edita el Storage Mode (JVM-RAM | DISK-MEMORY | OFF-HEAP) de una base de datos.
                   drop database <nombre>                    Elimina la base de datos especificada.
                   use <nombre>                              Conmuta la base de datos activa.
-                  db stats                                  Muestra estadísticas de la base de datos activa.
+                  stats / db stats                          Muestra estadísticas y buckets de la base de datos activa.
                   show buckets / show unit                  Muestra los buckets/units de cada motor con conteos.
                   create bucket <db> <engine> <bucket> [NONE|DEFINED] [json]  Crea bucket libre o con esquema estricto.
                   describe bucket <db> <engine> <bucket>    Inspecciona el esquema (NONE/DEFINED) y reglas del bucket.
@@ -5804,9 +6149,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
                   history [n] / history search <término>    Consulta o filtra el historial de comandos.
                   history clear                             Borra el historial en memoria y en disco.
                   !<n> / !! / !<prefijo>                    Re-ejecuta un comando del historial.
+                  ↑ / ↓ (Flechas arriba/abajo)              Navega interactivamente por el historial de comandos.
+                  TAB                                       Autocompleta comandos, buckets, DBs y rutas .sql.
                   complete <prefijo> / tab <prefijo>        Muestra sugerencias de autocompletado.
 
-                11. MIGRACIÓN POSTGRESQL Y GENERADOR BACKEND (RF-17):
+                11. MIGRACIÓN POSTGRESQL Y GENERADOR BACKEND (RF-17) e IMPORTACIÓN SQL (RF-52):
+                  import sql <ruta.sql> [DB <nombre>] [ENGINE <DOCUMENT|JAVA_RECORD>] [--dry-run]
+                                                            Importa DDL/DML desde un archivo .sql creando BD,
+                                                            buckets, índices y registros en JettraStore.
                   migrate --db=<base_datos> [opciones]     Migra esquema, tablas, índices y datos desde PostgreSQL
                                                             preservando precisión decimal (BigDecimal) y fechas ISO-8601,
                                                             y empaqueta un backend Java 25+ descargable en .zip.
@@ -6341,6 +6691,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     .option(org.jline.reader.LineReader.Option.COMPLETE_IN_WORD, true)
                     .option(org.jline.reader.LineReader.Option.INSERT_TAB, false)
                     .option(org.jline.reader.LineReader.Option.DISABLE_EVENT_EXPANSION, true)
+                    .option(org.jline.reader.LineReader.Option.HISTORY_IGNORE_DUPS, true)
+                    .option(org.jline.reader.LineReader.Option.HISTORY_REDUCE_BLANKS, true)
                     .build();
 
             // Mapeo explícito de secuencias de escape ANSI para navegación fluida por

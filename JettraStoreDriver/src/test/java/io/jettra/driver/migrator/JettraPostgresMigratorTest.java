@@ -266,4 +266,46 @@ public class JettraPostgresMigratorTest {
         assertEquals(3, res.getAvailableSchemas().size(), "Debe almacenar los 3 esquemas");
         assertTrue(res.getAvailableSchemas().contains("facturacion"), "Debe contener 'facturacion'");
     }
+
+    @Test
+    @DisplayName("RF-53: Catálogo completo de motores, override por tabla y cancelación cooperativa")
+    public void testFullEngineCatalogOverridesAndCancellation() throws Exception {
+        assertEquals(List.of(
+                "DOCUMENT", "KEY_VALUE", "VECTOR", "GRAPH",
+                "TIME_SERIES", "GEOSPATIAL", "COLUMNAR", "OBJECT", "JAVA_RECORD"
+        ), PostgresConnectionConfig.SUPPORTED_JETTRA_ENGINES);
+
+        PostgresConnectionConfig cfg = new PostgresConnectionConfig();
+        cfg.setTargetDatabase("rf53_driver_db");
+        cfg.setTargetEngine("DOCUMENT");
+        cfg.setGenerateBackend(false);
+        cfg.setTableEngineOverride("metricas", "TIME_SERIES");
+        cfg.setTableEngineOverride("cache_cfg", "KEY_VALUE");
+
+        assertEquals("TIME_SERIES", cfg.resolveEngineForTable("metricas"));
+        assertEquals("KEY_VALUE", cfg.resolveEngineForTable("CACHE_CFG"));
+        assertEquals("DOCUMENT", cfg.resolveEngineForTable("otras_tablas"));
+
+        // Simular cancelación cooperativa mediante AtomicBoolean durante migrateFromSqlScript
+        String sql = """
+                CREATE TABLE tabla_a (id INT PRIMARY KEY, nombre VARCHAR(50));
+                CREATE TABLE tabla_b (id INT PRIMARY KEY, nombre VARCHAR(50));
+                INSERT INTO tabla_a (id, nombre) VALUES (1, 'Uno'), (2, 'Dos');
+                INSERT INTO tabla_b (id, nombre) VALUES (3, 'Tres'), (4, 'Cuatro');
+                """;
+        JettraPostgresMigrator migrator = new JettraPostgresMigrator();
+        java.util.concurrent.atomic.AtomicBoolean cancelFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+        MigrationProgress prog = migrator.migrateFromSqlScript(sql, cfg, null, p -> {
+            if (p.getTablesMigrated() >= 1) {
+                cancelFlag.set(true);
+            }
+        }, cancelFlag);
+
+        assertTrue(prog.isCancelled(), "La migración debe quedar marcada como cancelada");
+        assertTrue(prog.isCompleted(), "Al detenerse debe finalizar el ciclo de ejecución");
+        assertFalse(prog.isRunning(), "No debe quedar marcada como running tras cancelar");
+        assertEquals(1, prog.getTablesMigrated(), "Solo debió completar la primera tabla antes de cancelar");
+        assertTrue(prog.getLogs().stream().anyMatch(l -> l.contains("detenida")),
+                "Debe registrar en logs que la migración fue detenida");
+    }
 }

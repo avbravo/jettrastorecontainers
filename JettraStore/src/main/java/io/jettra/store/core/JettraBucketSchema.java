@@ -462,9 +462,8 @@ public final class JettraBucketSchema {
         return sb.toString();
     }
 
-    public static void saveBucketsCatalog(Path file, Collection<BucketMetadata> buckets) throws IOException {
-        if (file == null) return;
-        if (file.getParent() != null) Files.createDirectories(file.getParent());
+    public static String toBucketsCatalogJson(Collection<BucketMetadata> buckets) {
+        if (buckets == null || buckets.isEmpty()) return "[]";
         StringBuilder sb = new StringBuilder("[\n");
         int i = 0;
         for (BucketMetadata b : buckets) {
@@ -478,17 +477,30 @@ public final class JettraBucketSchema {
               .append("}");
         }
         sb.append("\n]");
+        return sb.toString();
+    }
+
+    public static void saveBucketsCatalog(Path file, Collection<BucketMetadata> buckets) throws IOException {
+        if (file == null) return;
+        if (file.getParent() != null) Files.createDirectories(file.getParent());
         Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
-        Files.writeString(tmp, sb.toString(), StandardCharsets.UTF_8);
+        Files.writeString(tmp, toBucketsCatalogJson(buckets), StandardCharsets.UTF_8);
         Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
     public static List<BucketMetadata> loadBucketsCatalog(Path file) {
-        List<BucketMetadata> out = new ArrayList<>();
-        if (file == null || !Files.exists(file)) return out;
+        if (file == null || !Files.exists(file)) return new ArrayList<>();
         try {
-            String raw = Files.readString(file, StandardCharsets.UTF_8);
-            if (raw.isBlank()) return out;
+            return parseBucketsCatalogJson(Files.readString(file, StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+            return new ArrayList<>();
+        }
+    }
+
+    public static List<BucketMetadata> parseBucketsCatalogJson(String raw) {
+        List<BucketMetadata> out = new ArrayList<>();
+        if (raw == null || raw.isBlank()) return out;
+        try {
             JettraJson parser = new JettraJson();
             Object parsed = parser.parse(raw);
             if (parsed instanceof JsonArray arr) {

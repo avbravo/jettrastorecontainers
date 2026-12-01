@@ -1,11 +1,28 @@
 package io.jettra.driver.migrator;
 
 import java.io.Serializable;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * Configuración de conexión y parámetros de migración de PostgreSQL a JettraStore.
  */
 public class PostgresConnectionConfig implements Serializable {
+
+    /** Catálogo completo de motores destino soportados por JettraStore. */
+    public static final List<String> SUPPORTED_JETTRA_ENGINES = List.of(
+            "DOCUMENT",
+            "KEY_VALUE",
+            "VECTOR",
+            "GRAPH",
+            "TIME_SERIES",
+            "GEOSPATIAL",
+            "COLUMNAR",
+            "OBJECT",
+            "JAVA_RECORD"
+    );
 
     private String host = "127.0.0.1";
     private int port = 5432;
@@ -16,6 +33,7 @@ public class PostgresConnectionConfig implements Serializable {
     private boolean ssl = false;
     private String targetDatabase = "migrated_db";
     private String targetEngine = "DOCUMENT";
+    private Map<String, String> tableEngineOverrides = new LinkedHashMap<>();
     private boolean generateBackend = true;
     private String outputZipPath;
     private boolean dryRun = false;
@@ -81,6 +99,36 @@ public class PostgresConnectionConfig implements Serializable {
 
     public String getTargetEngine() { return targetEngine; }
     public void setTargetEngine(String targetEngine) { this.targetEngine = targetEngine; }
+
+    public Map<String, String> getTableEngineOverrides() { return tableEngineOverrides; }
+    public void setTableEngineOverrides(Map<String, String> tableEngineOverrides) {
+        this.tableEngineOverrides = tableEngineOverrides != null ? new LinkedHashMap<>(tableEngineOverrides) : new LinkedHashMap<>();
+    }
+
+    /** Asigna un motor específico para una tabla concreta durante la migración. */
+    public void setTableEngineOverride(String tableName, String engine) {
+        if (tableName == null || tableName.isBlank() || engine == null || engine.isBlank()) {
+            return;
+        }
+        this.tableEngineOverrides.put(tableName.trim(), engine.trim().toUpperCase(Locale.ROOT));
+    }
+
+    /** Resuelve el motor efectivo para una tabla: override puntual o motor global por defecto. */
+    public String resolveEngineForTable(String tableName) {
+        if (tableName != null && !tableName.isBlank() && tableEngineOverrides != null && !tableEngineOverrides.isEmpty()) {
+            String direct = tableEngineOverrides.get(tableName.trim());
+            if (direct != null && !direct.isBlank()) {
+                return direct.trim();
+            }
+            for (Map.Entry<String, String> entry : tableEngineOverrides.entrySet()) {
+                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(tableName.trim())
+                        && entry.getValue() != null && !entry.getValue().isBlank()) {
+                    return entry.getValue().trim();
+                }
+            }
+        }
+        return (targetEngine != null && !targetEngine.isBlank()) ? targetEngine.trim() : "DOCUMENT";
+    }
 
     public boolean isGenerateBackend() { return generateBackend; }
     public void setGenerateBackend(boolean generateBackend) { this.generateBackend = generateBackend; }

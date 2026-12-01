@@ -13,6 +13,7 @@ import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -49,11 +50,23 @@ public class JettraPostgresMigrator {
 
     public MigrationProgress migrateFromSqlScript(String sqlScript, PostgresConnectionConfig config, JettraClient client,
                                                   Consumer<MigrationProgress> progressCallback) {
+        return migrateFromSqlScript(sqlScript, config, client, progressCallback, null);
+    }
+
+    /**
+     * Ejecuta la migración desde un script SQL aplicando el catálogo de motores (incluyendo overrides por tabla)
+     * y soportando detención cooperativa mediante {@code cancelRequested}.
+     */
+    public MigrationProgress migrateFromSqlScript(String sqlScript, PostgresConnectionConfig config, JettraClient client,
+                                                  Consumer<MigrationProgress> progressCallback,
+                                                  AtomicBoolean cancelRequested) {
         MigrationProgress progress = new MigrationProgress();
+        progress.setRunning(true);
         long startTime = System.currentTimeMillis();
         PostgresConnectionConfig effectiveConfig = config != null ? config : new PostgresConnectionConfig();
 
         Consumer<MigrationProgress> notify = cb -> {
+            cb.setElapsedMs(System.currentTimeMillis() - startTime);
             if (progressCallback != null) {
                 try { progressCallback.accept(cb); } catch (Exception ignored) {}
             }
@@ -66,8 +79,8 @@ public class JettraPostgresMigrator {
         PostgresIntrospectionResult metadata = parsed.introspection();
         if (!metadata.isSuccess()) {
             progress.addError("Error analizando script SQL: " + metadata.getErrorMessage());
+            progress.setRunning(false);
             progress.setCompleted(true);
-            progress.setElapsedMs(System.currentTimeMillis() - startTime);
             notify.accept(progress);
             return progress;
         }
@@ -76,15 +89,22 @@ public class JettraPostgresMigrator {
         progress.setTotalRecords(metadata.getTotalRows());
         progress.addLog("Script SQL analizado: " + metadata.getTables().size() + " tablas y "
                 + metadata.getTotalRows() + " registros detectados.");
+        for (String w : metadata.getWarnings()) {
+            progress.addLog("[WARN] " + w);
+        }
         notify.accept(progress);
+
+        if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+            return progress;
+        }
 
         if (effectiveConfig.isDryRun()) {
             progress.addLog("Modo DRY-RUN activado: Simulación completada sin mutar JettraStore.");
             if (effectiveConfig.isGenerateBackend()) {
                 generateAndAttachZip(metadata, effectiveConfig, progress);
             }
+            progress.setRunning(false);
             progress.setCompleted(true);
-            progress.setElapsedMs(System.currentTimeMillis() - startTime);
             notify.accept(progress);
             return progress;
         }
@@ -96,13 +116,15 @@ public class JettraPostgresMigrator {
             targetDb = "migrated_sql_db";
         }
         effectiveConfig.setTargetDatabase(targetDb);
-        String engine = (effectiveConfig.getTargetEngine() != null && !effectiveConfig.getTargetEngine().isBlank())
-                ? effectiveConfig.getTargetEngine().trim() : "DOCUMENT";
 
         prepareTargetDatabase(targetDb, client, progress);
 
         for (PostgresTableMeta table : metadata.getTables()) {
+            if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+                return progress;
+            }
             String tableName = table.getTableName();
+            String engine = effectiveConfig.resolveEngineForTable(tableName);
             progress.setCurrentTable(tableName);
             progress.addLog("Creando Bucket '" + tableName + "' (motor " + engine + ") desde script SQL...");
             notify.accept(progress);
@@ -112,48 +134,70 @@ public class JettraPostgresMigrator {
             List<Map<String, Object>> rows = parsed.tableRows().getOrDefault(tableName, Collections.emptyList());
             long rowsInTable = 0;
             for (Map<String, Object> rawRow : rows) {
+                if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+                    return progress;
+                }
                 Map<String, Object> record = new LinkedHashMap<>(rawRow);
                 insertMigratedRecord(targetDb, engine, table, record, client, progress);
                 rowsInTable++;
                 progress.setRecordsMigrated(progress.getRecordsMigrated() + 1);
+                if (rowsInTable % 25 == 0) {
+                    notify.accept(progress);
+                }
             }
 
             progress.setTablesMigrated(progress.getTablesMigrated() + 1);
-            progress.addLog("Tabla '" + tableName + "' creada en JettraStore: " + rowsInTable + " registro(s) insertado(s).");
+            progress.addLog("Tabla '" + tableName + "' creada en JettraStore (" + engine + "): " + rowsInTable + " registro(s) insertado(s).");
             notify.accept(progress);
+        }
+
+        if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+            return progress;
         }
 
         if (effectiveConfig.isGenerateBackend()) {
             generateAndAttachZip(metadata, effectiveConfig, progress);
         }
 
+        progress.setRunning(false);
         progress.setCompleted(true);
-        progress.setElapsedMs(System.currentTimeMillis() - startTime);
-        progress.addLog("Migración desde script SQL finalizada en " + progress.getElapsedMs() + " ms ("
+        progress.addLog("Migración desde script SQL finalizada en " + (System.currentTimeMillis() - startTime) + " ms ("
                 + progress.getTablesMigrated() + " tablas, " + progress.getRecordsMigrated() + " registros).");
         notify.accept(progress);
         return progress;
     }
 
     public MigrationProgress migrate(PostgresConnectionConfig config, JettraClient client, Consumer<MigrationProgress> progressCallback) {
+        return migrate(config, client, progressCallback, null);
+    }
+
+    /**
+     * Ejecuta la migración en vivo desde PostgreSQL aplicando el motor seleccionado por tabla
+     * y soportando cancelación cooperativa mediante {@code cancelRequested}.
+     */
+    public MigrationProgress migrate(PostgresConnectionConfig config, JettraClient client,
+                                     Consumer<MigrationProgress> progressCallback, AtomicBoolean cancelRequested) {
         MigrationProgress progress = new MigrationProgress();
+        progress.setRunning(true);
         long startTime = System.currentTimeMillis();
+        PostgresConnectionConfig effectiveConfig = config != null ? config : new PostgresConnectionConfig();
 
         Consumer<MigrationProgress> notify = cb -> {
+            cb.setElapsedMs(System.currentTimeMillis() - startTime);
             if (progressCallback != null) {
                 try { progressCallback.accept(cb); } catch (Exception ignored) {}
             }
         };
 
-        progress.addLog("Iniciando análisis e introspección de PostgreSQL en " + config.getHost() + ":" + config.getPort() + "/" + config.getDatabase());
+        progress.addLog("Iniciando análisis e introspección de PostgreSQL en " + effectiveConfig.getHost() + ":" + effectiveConfig.getPort() + "/" + effectiveConfig.getDatabase());
         notify.accept(progress);
 
         // 1. Introspección del esquema
-        PostgresIntrospectionResult metadata = introspector.introspect(config);
+        PostgresIntrospectionResult metadata = introspector.introspect(effectiveConfig);
         if (!metadata.isSuccess()) {
             progress.addError("Error en introspección: " + metadata.getErrorMessage());
+            progress.setRunning(false);
             progress.setCompleted(true);
-            progress.setElapsedMs(System.currentTimeMillis() - startTime);
             notify.accept(progress);
             return progress;
         }
@@ -163,34 +207,39 @@ public class JettraPostgresMigrator {
         progress.addLog("Esquema analizado: " + metadata.getTables().size() + " tablas y " + metadata.getTotalRows() + " registros detectados.");
         notify.accept(progress);
 
-        if (config.isDryRun()) {
+        if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+            return progress;
+        }
+
+        if (effectiveConfig.isDryRun()) {
             progress.addLog("Modo DRY-RUN activado: Simulación completada sin mutar el almacenamiento.");
-            if (config.isGenerateBackend()) {
-                generateAndAttachZip(metadata, config, progress);
+            if (effectiveConfig.isGenerateBackend()) {
+                generateAndAttachZip(metadata, effectiveConfig, progress);
             }
+            progress.setRunning(false);
             progress.setCompleted(true);
-            progress.setElapsedMs(System.currentTimeMillis() - startTime);
             notify.accept(progress);
             return progress;
         }
 
         // 2. Conectar a JettraStore y preparar Base de Datos
-        String targetDb = config.getTargetDatabase();
-        String engine = (config.getTargetEngine() != null && !config.getTargetEngine().isBlank())
-                ? config.getTargetEngine().trim() : "DOCUMENT";
-
+        String targetDb = effectiveConfig.getTargetDatabase();
         prepareTargetDatabase(targetDb, client, progress);
 
-        String jdbcUrl = config.toJdbcUrl();
+        String jdbcUrl = effectiveConfig.toJdbcUrl();
         Properties props = new Properties();
-        if (config.getUser() != null) props.setProperty("user", config.getUser());
-        if (config.getPassword() != null) props.setProperty("password", config.getPassword());
+        if (effectiveConfig.getUser() != null) props.setProperty("user", effectiveConfig.getUser());
+        if (effectiveConfig.getPassword() != null) props.setProperty("password", effectiveConfig.getPassword());
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl, props)) {
             conn.setAutoCommit(false);
 
             for (PostgresTableMeta table : metadata.getTables()) {
+                if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+                    return progress;
+                }
                 String tableName = table.getTableName();
+                String engine = effectiveConfig.resolveEngineForTable(tableName);
                 progress.setCurrentTable(tableName);
                 progress.addLog("Migrando tabla '" + tableName + "' hacia Bucket '" + tableName + "' (motor " + engine + ")...");
                 notify.accept(progress);
@@ -200,15 +249,18 @@ public class JettraPostgresMigrator {
 
                 // C. Transferir datos fila por fila preservando exactitud de decimales y fechas
                 long rowsInTable = 0;
-                String selectSql = "SELECT * FROM \"" + config.getSchema() + "\".\"" + tableName + "\"";
+                String selectSql = "SELECT * FROM \"" + effectiveConfig.getSchema() + "\".\"" + tableName + "\"";
 
                 try (Statement stmt = conn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-                    stmt.setFetchSize(config.getBatchSize());
+                    stmt.setFetchSize(effectiveConfig.getBatchSize());
                     try (ResultSet rs = stmt.executeQuery(selectSql)) {
                         ResultSetMetaData rsmd = rs.getMetaData();
                         int colCount = rsmd.getColumnCount();
 
                         while (rs.next()) {
+                            if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+                                return progress;
+                            }
                             Map<String, Object> record = new LinkedHashMap<>();
 
                             for (int i = 1; i <= colCount; i++) {
@@ -225,6 +277,9 @@ public class JettraPostgresMigrator {
 
                             rowsInTable++;
                             progress.setRecordsMigrated(progress.getRecordsMigrated() + 1);
+                            if (rowsInTable % 25 == 0) {
+                                notify.accept(progress);
+                            }
                         }
                     }
                 } catch (Exception ex) {
@@ -232,7 +287,7 @@ public class JettraPostgresMigrator {
                 }
 
                 progress.setTablesMigrated(progress.getTablesMigrated() + 1);
-                progress.addLog("Tabla '" + tableName + "' completada: " + rowsInTable + " registros migrados.");
+                progress.addLog("Tabla '" + tableName + "' completada (" + engine + "): " + rowsInTable + " registros migrados.");
                 notify.accept(progress);
             }
 
@@ -240,18 +295,40 @@ public class JettraPostgresMigrator {
             progress.addError("Error de migración de datos PostgreSQL: " + e.getMessage());
         }
 
-        // 3. Generación del proyecto backend descargable en .zip
-        if (config.isGenerateBackend()) {
-            generateAndAttachZip(metadata, config, progress);
+        if (abortIfCancelled(cancelRequested, progress, startTime, notify)) {
+            return progress;
         }
 
+        // 3. Generación del proyecto backend descargable en .zip
+        if (effectiveConfig.isGenerateBackend()) {
+            generateAndAttachZip(metadata, effectiveConfig, progress);
+        }
+
+        progress.setRunning(false);
         progress.setCompleted(true);
-        progress.setElapsedMs(System.currentTimeMillis() - startTime);
-        progress.addLog("Migración finalizada con éxito en " + progress.getElapsedMs() + " ms ("
+        progress.addLog("Migración finalizada con éxito en " + (System.currentTimeMillis() - startTime) + " ms ("
                 + progress.getTablesMigrated() + " tablas, " + progress.getRecordsMigrated() + " registros).");
         notify.accept(progress);
 
         return progress;
+    }
+
+    private boolean abortIfCancelled(AtomicBoolean cancelRequested, MigrationProgress progress,
+                                     long startTime, Consumer<MigrationProgress> notify) {
+        if ((cancelRequested != null && cancelRequested.get())
+                || progress.isCancelled()
+                || Thread.currentThread().isInterrupted()) {
+            progress.setCancelled(true);
+            progress.setRunning(false);
+            progress.setCompleted(true);
+            progress.addLog("[WARN] Migración detenida por el usuario ("
+                    + progress.getTablesMigrated() + "/" + progress.getTotalTables() + " tablas, "
+                    + progress.getRecordsMigrated() + " registros).");
+            progress.setElapsedMs(System.currentTimeMillis() - startTime);
+            notify.accept(progress);
+            return true;
+        }
+        return false;
     }
 
     private void prepareTargetDatabase(String targetDb, JettraClient client, MigrationProgress progress) {

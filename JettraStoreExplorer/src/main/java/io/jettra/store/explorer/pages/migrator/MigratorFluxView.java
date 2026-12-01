@@ -10,6 +10,7 @@ import io.jettra.store.explorer.pages.template.FluxUi;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Vista reactiva JettraFlux para el Migrador de PostgreSQL a JettraStore y Generador de Proyecto Backend (RF-17).
@@ -94,10 +95,8 @@ public class MigratorFluxView extends FluxView {
         // Tarjeta 2: Formulario de Conexión Directa JDBC PostgreSQL
         root.add(buildConnectionFormCard());
 
-        // Panel de Descarga y Progreso de Migración
-        if (progress != null) {
-            root.add(buildProgressCard());
-        }
+        // Panel de Descarga y Progreso de Migración (siempre presente para soporte en vivo y detención)
+        root.add(buildProgressCard());
 
         // Panel de Resultados de Introspección de Esquema
         if (introspection != null && introspection.isSuccess()) {
@@ -110,6 +109,8 @@ public class MigratorFluxView extends FluxView {
             errBox.modifier(new Modifier().cssClass("ui-card").style("border-left: 4px solid #ef4444; margin-top: 1.4rem;"));
             root.add(errBox);
         }
+
+        root.add(buildMigratorClientScript());
 
         Div container = Div.of(root.toArray(new Widget[0]));
         container.modifier(new Modifier().style("display: flex; flex-direction: column; gap: 1.4rem; padding-bottom: 2rem;"));
@@ -139,8 +140,10 @@ public class MigratorFluxView extends FluxView {
                 ? config.getTargetDatabase() : "";
         Div colTargetDb = FluxUi.fieldColumn("Base de Datos Destino en JettraStore (opcional)",
                 FluxUi.textInput("targetDatabase", targetDbDefault, "Auto-detectar del script o nombre archivo", false), null);
-        Div colTargetEngine = FluxUi.fieldColumn("Motor Destino JettraStore",
-                FluxUi.dropdown("targetEngine", List.of("DOCUMENT", "JAVA_RECORD"), config.getTargetEngine()), null);
+        Dropdown sqlEngineSelect = FluxUi.dropdown("targetEngine", PostgresConnectionConfig.SUPPORTED_JETTRA_ENGINES, config.getTargetEngine());
+        sqlEngineSelect.modifier(new Modifier().cssClass("app-input").attribute("name", "targetEngine")
+                .attribute("id", "sql-target-engine").attribute("data-global-engine-select", "true"));
+        Div colTargetEngine = FluxUi.fieldColumn("Motor Destino JettraStore", sqlEngineSelect, null);
         Div colPkg = FluxUi.fieldColumn("Paquete Java Backend (.zip)",
                 FluxUi.textInput("backendPackageName", config.getBackendPackageName(), "com.example.jettra.backend", false), null);
 
@@ -188,13 +191,25 @@ public class MigratorFluxView extends FluxView {
                 .attribute("value", "dry_run_sql")
                 .style("padding: 0.72rem 1.2rem; font-size: 0.92rem; font-weight: 600; cursor: pointer; border-radius: 6px;"));
 
-        Div buttonsRow = Div.of(btnAnalyzeSql, btnMigrateSql, btnDryRunSql);
+        Button btnClearSql = Button.of("🧹 Limpiar");
+        btnClearSql.modifier(new Modifier()
+                .cssClass("app-btn-secondary")
+                .attribute("id", "btn-clear-sql")
+                .attribute("type", "submit")
+                .attribute("name", "action")
+                .attribute("value", "clear")
+                .attribute("formnovalidate", "formnovalidate")
+                .style("padding: 0.72rem 1.2rem; font-size: 0.92rem; font-weight: 700; cursor: pointer; background: #475569; color: white; border: none; border-radius: 6px;"));
+
+        Div buttonsRow = Div.of(btnAnalyzeSql, btnMigrateSql, btnDryRunSql, btnClearSql);
         buttonsRow.modifier(new Modifier().style("display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; padding-top: 0.5rem; border-top: 1px solid var(--border-color);"));
 
         Form sqlForm = Form.of(uploadRow, sqlEditorCol, checkBackend, buttonsRow)
                 .action("/migrator")
                 .method("POST");
-        sqlForm.modifier(new Modifier().attribute("enctype", "multipart/form-data"));
+        sqlForm.modifier(new Modifier()
+                .attribute("id", "migrator-sql-form")
+                .attribute("enctype", "multipart/form-data"));
 
         children.add(sqlForm);
 
@@ -278,7 +293,10 @@ public class MigratorFluxView extends FluxView {
         Div colUser = FluxUi.fieldColumn("Usuario PostgreSQL", FluxUi.textInput("user", config.getUser(), "postgres", true), null);
         Div colPass = FluxUi.fieldColumn("Contraseña", FluxUi.passwordInput("password", "••••••••", false), null);
         Div colTargetDb = FluxUi.fieldColumn("Base de Datos Destino JettraStore", FluxUi.textInput("targetDatabase", config.getTargetDatabase(), "migrated_db", true), null);
-        Div colTargetEngine = FluxUi.fieldColumn("Motor Destino JettraStore", FluxUi.dropdown("targetEngine", List.of("DOCUMENT", "JAVA_RECORD"), config.getTargetEngine()), null);
+        Dropdown pgEngineSelect = FluxUi.dropdown("targetEngine", PostgresConnectionConfig.SUPPORTED_JETTRA_ENGINES, config.getTargetEngine());
+        pgEngineSelect.modifier(new Modifier().cssClass("app-input").attribute("name", "targetEngine")
+                .attribute("id", "pg-target-engine").attribute("data-global-engine-select", "true"));
+        Div colTargetEngine = FluxUi.fieldColumn("Motor Destino JettraStore", pgEngineSelect, null);
 
         Div row2 = Div.of(colUser, colPass, colTargetDb, colTargetEngine);
         row2.modifier(new Modifier().style("display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; margin-bottom: 1rem;"));
@@ -336,12 +354,23 @@ public class MigratorFluxView extends FluxView {
                 .attribute("value", "dry-run")
                 .style("padding: 0.75rem 1.2rem; font-size: 0.95rem; font-weight: 600; cursor: pointer; border-radius: 6px;"));
 
-        Div buttonsRow = Div.of(btnConnect, btnAnalyze, btnMigrate, btnDryRun);
+        Button btnClearPg = Button.of("🧹 Limpiar");
+        btnClearPg.modifier(new Modifier()
+                .cssClass("app-btn-secondary")
+                .attribute("id", "btn-clear-pg")
+                .attribute("type", "submit")
+                .attribute("name", "action")
+                .attribute("value", "clear")
+                .attribute("formnovalidate", "formnovalidate")
+                .style("padding: 0.75rem 1.2rem; font-size: 0.95rem; font-weight: 700; cursor: pointer; background: #475569; color: white; border: none; border-radius: 6px;"));
+
+        Div buttonsRow = Div.of(btnConnect, btnAnalyze, btnMigrate, btnDryRun, btnClearPg);
         buttonsRow.modifier(new Modifier().style("display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; padding-top: 0.5rem; border-top: 1px solid var(--border-color);"));
 
         Form form = (discoveryPanel != null)
                 ? Form.of(row1, discoveryPanel, row2, row3, buttonsRow).action("/migrator").method("POST")
                 : Form.of(row1, row2, row3, buttonsRow).action("/migrator").method("POST");
+        form.modifier(new Modifier().attribute("id", "migrator-pg-form"));
 
         Div card = Div.of(cardTitle, form);
         card.modifier(new Modifier().cssClass("ui-card"));
@@ -349,72 +378,134 @@ public class MigratorFluxView extends FluxView {
     }
 
     private Widget buildProgressCard() {
+        boolean hasProgress = progress != null;
+        boolean runningNow = hasProgress && progress.isRunning();
+        boolean cancelledNow = hasProgress && progress.isCancelled();
+        int pct = hasProgress ? progress.getPercentComplete() : 0;
+        int tablesMigrated = hasProgress ? progress.getTablesMigrated() : 0;
+        int totalTables = hasProgress ? progress.getTotalTables() : 0;
+        long recordsMigrated = hasProgress ? progress.getRecordsMigrated() : 0;
+        long totalRecords = hasProgress ? progress.getTotalRecords() : 0;
+        long elapsedMs = hasProgress ? progress.getElapsedMs() : 0;
+        String currentTbl = hasProgress && progress.getCurrentTable() != null && !progress.getCurrentTable().isBlank()
+                ? progress.getCurrentTable() : "-";
+
+        String statusLabel = runningNow
+                ? "⏳ En ejecución..."
+                : (cancelledNow ? "⏹️ Detenida por el usuario"
+                : (hasProgress && progress.isHasErrors() ? "⚠️ Finalizada con advertencias"
+                : (hasProgress && progress.isCompleted() ? "✅ Completada" : "Listo")));
+        String statusBg = runningNow
+                ? "rgba(2,132,199,0.2); border: 1px solid #0284c7; color: #38bdf8;"
+                : (cancelledNow ? "rgba(245,158,11,0.2); border: 1px solid #f59e0b; color: #fbbf24;"
+                : "rgba(16,185,129,0.2); border: 1px solid #10b981; color: #34d399;");
+
+        Badge statusBadge = Badge.of(statusLabel);
+        statusBadge.modifier(new Modifier().attribute("id", "migrator-status-badge")
+                .style("padding: 0.3rem 0.7rem; border-radius: 6px; font-weight: 700; font-size: 0.82rem; background: " + statusBg));
+
         Header title = Header.of(3, "📊 Estado de Ejecución y Métricas de Migración");
-        title.modifier(new Modifier().style("margin: 0 0 1rem 0; font-size: 1.15rem; font-weight: 700;"));
+        title.modifier(new Modifier().style("margin: 0; font-size: 1.15rem; font-weight: 700;"));
+        Div titleBar = Div.of(title, statusBadge);
+        titleBar.modifier(new Modifier().style("display: flex; justify-content: space-between; align-items: center; gap: 0.8rem; flex-wrap: wrap; margin-bottom: 1rem;"));
 
         // Badges de métricas
+        Div tablesVal = Div.of(Text.of(tablesMigrated + " / " + totalTables));
+        tablesVal.modifier(new Modifier().attribute("id", "migrator-tables-metric").style("font-size: 1.3rem; font-weight: 800; color: #0284c7;"));
         Div badgeTables = Div.of(
                 Div.of(Text.of("Tablas Migradas")).modifier(new Modifier().style("font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase;")),
-                Div.of(Text.of(progress.getTablesMigrated() + " / " + progress.getTotalTables())).modifier(new Modifier().style("font-size: 1.3rem; font-weight: 800; color: #0284c7;"))
+                tablesVal
         );
         badgeTables.modifier(new Modifier().style("padding: 0.8rem; background: var(--bg-hover); border-radius: 8px; text-align: center;"));
 
+        Div recordsVal = Div.of(Text.of(recordsMigrated + " / " + totalRecords));
+        recordsVal.modifier(new Modifier().attribute("id", "migrator-records-metric").style("font-size: 1.3rem; font-weight: 800; color: #10b981;"));
         Div badgeRecords = Div.of(
                 Div.of(Text.of("Registros Transferidos")).modifier(new Modifier().style("font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase;")),
-                Div.of(Text.of(progress.getRecordsMigrated() + " / " + progress.getTotalRecords())).modifier(new Modifier().style("font-size: 1.3rem; font-weight: 800; color: #10b981;"))
+                recordsVal
         );
         badgeRecords.modifier(new Modifier().style("padding: 0.8rem; background: var(--bg-hover); border-radius: 8px; text-align: center;"));
 
+        Div timeVal = Div.of(Text.of(elapsedMs + " ms"));
+        timeVal.modifier(new Modifier().attribute("id", "migrator-elapsed-metric").style("font-size: 1.3rem; font-weight: 800; color: var(--text-main);"));
         Div badgeTime = Div.of(
                 Div.of(Text.of("Tiempo")).modifier(new Modifier().style("font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase;")),
-                Div.of(Text.of(progress.getElapsedMs() + " ms")).modifier(new Modifier().style("font-size: 1.3rem; font-weight: 800; color: var(--text-main);"))
+                timeVal
         );
         badgeTime.modifier(new Modifier().style("padding: 0.8rem; background: var(--bg-hover); border-radius: 8px; text-align: center;"));
 
-        Div metricsRow = Div.of(badgeTables, badgeRecords, badgeTime);
-        metricsRow.modifier(new Modifier().style("display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 1rem; margin-bottom: 1.2rem;"));
+        Div curTableVal = Div.of(Text.of(currentTbl));
+        curTableVal.modifier(new Modifier().attribute("id", "migrator-current-table").style("font-size: 1.05rem; font-weight: 700; color: #a78bfa; word-break: break-word;"));
+        Div badgeCurrent = Div.of(
+                Div.of(Text.of("Bucket Actual")).modifier(new Modifier().style("font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase;")),
+                curTableVal
+        );
+        badgeCurrent.modifier(new Modifier().style("padding: 0.8rem; background: var(--bg-hover); border-radius: 8px; text-align: center;"));
 
-        // Barra de progreso
-        int pct = progress.getPercentComplete();
+        Div metricsRow = Div.of(badgeTables, badgeRecords, badgeTime, badgeCurrent);
+        metricsRow.modifier(new Modifier().style("display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 1rem; margin-bottom: 1.1rem;"));
+
+        // Barra de progreso con porcentaje visible
+        Div progressPctLabel = Div.of(Text.of("Progreso: " + pct + "%"));
+        progressPctLabel.modifier(new Modifier().attribute("id", "migrator-progress-pct")
+                .style("font-size: 0.82rem; font-weight: 700; color: var(--text-main); margin-bottom: 0.35rem;"));
+
         Div progressBar = Div.of();
-        progressBar.modifier(new Modifier().style("width: " + pct + "%; height: 100%; background: linear-gradient(90deg, #0284c7, #10b981); border-radius: 6px; transition: width 0.3s ease;"));
+        progressBar.modifier(new Modifier().attribute("id", "migrator-progress-bar")
+                .style("width: " + pct + "%; height: 100%; background: linear-gradient(90deg, #0284c7, #10b981); border-radius: 6px; transition: width 0.25s ease;"));
         Div progressTrack = Div.of(progressBar);
-        progressTrack.modifier(new Modifier().style("width: 100%; height: 12px; background: var(--border-color); border-radius: 6px; overflow: hidden; margin-bottom: 1rem;"));
+        progressTrack.modifier(new Modifier().style("width: 100%; height: 14px; background: var(--border-color); border-radius: 6px; overflow: hidden; margin-bottom: 1rem;"));
 
-        // Botón de Descarga ZIP si está listo
-        List<Widget> actionRow = new ArrayList<>();
-        if (canDownloadZip || progress.getGeneratedZipBytes() != null) {
-            Link downloadLink = Link.of("/api/migrator/download", "📦 Descargar Proyecto Backend (.zip)");
-            downloadLink.modifier(new Modifier()
-                    .cssClass("app-btn-primary")
-                    .style("background: #10b981; color: white; padding: 0.8rem 1.6rem; font-size: 1rem; font-weight: 700; text-decoration: none; border-radius: 8px; display: inline-flex; align-items: center; gap: 0.5rem;"));
-            actionRow.add(downloadLink);
-        }
+        // Acciones del progreso: Detener Migración + Descargar ZIP
+        Button btnStop = Button.of("⏹️ Detener Migración");
+        btnStop.modifier(new Modifier()
+                .cssClass("app-btn-danger")
+                .attribute("id", "btn-stop-migration")
+                .attribute("type", "submit")
+                .attribute("name", "action")
+                .attribute("value", "stop_migration")
+                .style("background: #dc2626; color: white; padding: 0.72rem 1.35rem; font-size: 0.92rem; font-weight: 700; border: none; border-radius: 8px; cursor: pointer;"
+                        + (runningNow ? "" : " display: none;")));
+        Form stopForm = Form.of(btnStop).action("/migrator").method("POST");
+        stopForm.modifier(new Modifier().attribute("id", "migrator-stop-form").style("display: inline-block; margin: 0;"));
+
+        boolean showDownload = canDownloadZip || (hasProgress && progress.getGeneratedZipBytes() != null);
+        Link downloadLink = Link.of("/api/migrator/download", "📦 Descargar Proyecto Backend (.zip)");
+        downloadLink.modifier(new Modifier()
+                .cssClass("app-btn-primary")
+                .attribute("id", "migrator-download-zip-link")
+                .style("background: #10b981; color: white; padding: 0.8rem 1.6rem; font-size: 1rem; font-weight: 700; text-decoration: none; border-radius: 8px; align-items: center; gap: 0.5rem; display: "
+                        + (showDownload ? "inline-flex;" : "none;")));
+
+        Div actionContainer = Div.of(stopForm, downloadLink);
+        actionContainer.modifier(new Modifier().style("display: flex; flex-wrap: wrap; gap: 0.85rem; align-items: center; margin-bottom: 1rem;"));
 
         // Terminal de logs
         StringBuilder logSb = new StringBuilder();
-        for (String log : progress.getLogs()) {
-            logSb.append(log).append("\n");
+        if (hasProgress) {
+            for (String log : progress.getLogs()) {
+                logSb.append(log).append("\n");
+            }
         }
         TextArea logArea = TextArea.of(logSb.toString());
         logArea.modifier(new Modifier()
+                .attribute("id", "migrator-logs-area")
                 .attribute("readonly", "true")
                 .style("width: 100%; height: 180px; font-family: monospace; font-size: 0.84rem; background: #0f172a; color: #38bdf8; padding: 0.8rem; border-radius: 8px; border: 1px solid #1e293b; resize: vertical; box-sizing: border-box;"));
 
-        List<Widget> cardContent = new ArrayList<>();
-        cardContent.add(title);
-        cardContent.add(metricsRow);
-        cardContent.add(progressTrack);
-        if (!actionRow.isEmpty()) {
-            Div downloadContainer = Div.of(actionRow.toArray(new Widget[0]));
-            downloadContainer.modifier(new Modifier().style("margin-bottom: 1.2rem;"));
-            cardContent.add(downloadContainer);
-        }
-        cardContent.add(Div.of(Text.of("📜 Consola de Actividad")).modifier(new Modifier().style("font-size: 0.85rem; font-weight: 700; margin-bottom: 0.4rem; color: var(--text-muted);")));
-        cardContent.add(logArea);
-
-        Div card = Div.of(cardContent.toArray(new Widget[0]));
-        card.modifier(new Modifier().cssClass("ui-card").style("border-left: 4px solid #10b981;"));
+        Div card = Div.of(
+                titleBar,
+                metricsRow,
+                progressPctLabel,
+                progressTrack,
+                actionContainer,
+                Div.of(Text.of("📜 Consola de Actividad")).modifier(new Modifier().style("font-size: 0.85rem; font-weight: 700; margin-bottom: 0.4rem; color: var(--text-muted);")),
+                logArea
+        );
+        card.modifier(new Modifier()
+                .cssClass("ui-card")
+                .attribute("id", "migrator-live-progress-wrapper")
+                .style("border-left: 4px solid #10b981;" + (hasProgress ? "" : " display: none;")));
         return card;
     }
 
@@ -422,34 +513,43 @@ public class MigratorFluxView extends FluxView {
         Header title = Header.of(3, "🗂️ Estructura y Mapeo de Tablas PostgreSQL a JettraStore");
         title.modifier(new Modifier().style("margin: 0 0 0.75rem 0; font-size: 1.15rem; font-weight: 700;"));
 
-        List<Widget> headerExtras = new ArrayList<>();
-        headerExtras.add(title);
+        boolean isSqlMode = loadedSqlContent != null && !loadedSqlContent.isBlank();
+        String targetDb = (config.getTargetDatabase() != null && !config.getTargetDatabase().isBlank())
+                ? config.getTargetDatabase()
+                : (introspection.getDatabase() != null ? introspection.getDatabase() : "migrated_db");
+        String targetEngineDefault = (config.getTargetEngine() != null && !config.getTargetEngine().isBlank())
+                ? config.getTargetEngine() : "DOCUMENT";
 
-        if (loadedSqlContent != null && !loadedSqlContent.isBlank()) {
-            String targetDb = (config.getTargetDatabase() != null && !config.getTargetDatabase().isBlank())
-                    ? config.getTargetDatabase()
-                    : introspection.getDatabase();
-            Form quickCreateForm = Form.of(
-                    FluxUi.hidden("action", "migrate_sql"),
-                    FluxUi.hidden("targetDatabase", targetDb),
-                    FluxUi.hidden("targetEngine", config.getTargetEngine()),
-                    FluxUi.hidden("backendPackageName", config.getBackendPackageName()),
-                    FluxUi.hidden("generateBackend", String.valueOf(config.isGenerateBackend())),
-                    FluxUi.submitButton("🚀 Crear Base de Datos '" + targetDb + "' en JettraStore ahora",
-                            "app-btn-primary",
-                            "padding: 0.65rem 1.25rem; font-size: 0.9rem; font-weight: 700; background: #10b981; border: none; color: white; border-radius: 6px; cursor: pointer;")
-            ).action("/migrator").method("POST");
-
-            Div quickBar = Div.of(
-                    Badge.of("📄 Origen: " + (loadedSqlName != null ? loadedSqlName : "Script SQL")
-                            + " • " + introspection.getTables().size() + " tabla(s) • "
-                            + introspection.getTotalRows() + " registro(s) listos")
-                            .modifier(new Modifier().style("background: rgba(2,132,199,0.18); border: 1px solid #0284c7; color: #38bdf8; padding: 0.4rem 0.8rem; border-radius: 6px; font-weight: 700; font-size: 0.82rem;")),
-                    quickCreateForm
-            );
-            quickBar.modifier(new Modifier().style("display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.8rem; padding: 0.8rem 1rem; margin-bottom: 1rem; background: var(--bg-hover); border-radius: 8px; border: 1px solid var(--border-color);"));
-            headerExtras.add(quickBar);
+        List<Widget> formChildren = new ArrayList<>();
+        formChildren.add(FluxUi.hidden("action", isSqlMode ? "migrate_sql" : "migrate"));
+        formChildren.add(FluxUi.hidden("targetDatabase", targetDb));
+        formChildren.add(FluxUi.hidden("targetEngine", targetEngineDefault)
+                .modifier(new Modifier().attribute("id", "mapping-hidden-target-engine")));
+        formChildren.add(FluxUi.hidden("backendPackageName", config.getBackendPackageName()));
+        formChildren.add(FluxUi.hidden("generateBackend", String.valueOf(config.isGenerateBackend())));
+        if (!isSqlMode) {
+            formChildren.add(FluxUi.hidden("host", config.getHost()));
+            formChildren.add(FluxUi.hidden("port", String.valueOf(config.getPort())));
+            formChildren.add(FluxUi.hidden("database", config.getDatabase()));
+            formChildren.add(FluxUi.hidden("schema", config.getSchema()));
+            formChildren.add(FluxUi.hidden("user", config.getUser()));
+            formChildren.add(FluxUi.hidden("password", config.getPassword()));
+            formChildren.add(FluxUi.hidden("ssl", String.valueOf(config.isSsl())));
         }
+
+        Div quickBar = Div.of(
+                Badge.of((isSqlMode ? "📄 Origen: " + (loadedSqlName != null ? loadedSqlName : "Script SQL")
+                        : "🗄️ Esquema JDBC: " + targetDb)
+                        + " • " + introspection.getTables().size() + " tabla(s) • "
+                        + introspection.getTotalRows() + " registro(s) listos")
+                        .modifier(new Modifier().style("background: rgba(2,132,199,0.18); border: 1px solid #0284c7; color: #38bdf8; padding: 0.4rem 0.8rem; border-radius: 6px; font-weight: 700; font-size: 0.82rem;"))
+//                ,
+//                FluxUi.submitButton("🚀 Crear Base de Datos '" + targetDb + "' en JettraStore ahora",
+//                        "app-btn-primary",
+//                        "padding: 0.65rem 1.25rem; font-size: 0.9rem; font-weight: 700; background: #10b981; border: none; color: white; border-radius: 6px; cursor: pointer;")
+        );
+        quickBar.modifier(new Modifier().style("display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.8rem; padding: 0.8rem 1rem; margin-bottom: 1rem; background: var(--bg-hover); border-radius: 8px; border: 1px solid var(--border-color);"));
+        formChildren.add(quickBar);
 
         List<Widget> tableCards = new ArrayList<>();
         for (PostgresTableMeta table : introspection.getTables()) {
@@ -459,19 +559,49 @@ public class MigratorFluxView extends FluxView {
 
         Div tablesContainer = Div.of(tableCards.toArray(new Widget[0]));
         tablesContainer.modifier(new Modifier().style("display: flex; flex-direction: column; gap: 1rem;"));
+        formChildren.add(tablesContainer);
 
-        headerExtras.add(tablesContainer);
-        Div card = Div.of(headerExtras.toArray(new Widget[0]));
-        card.modifier(new Modifier().cssClass("ui-card"));
+        Form mappingForm = Form.of(formChildren.toArray(new Widget[0]))
+                .action("/migrator")
+                .method("POST");
+        mappingForm.modifier(new Modifier().attribute("id", "migrator-mapping-form"));
+
+        Div card = Div.of(title, mappingForm);
+        card.modifier(new Modifier().cssClass("ui-card").attribute("id", "migrator-introspection-card"));
         return card;
     }
 
     private Div buildTableDetailCard(PostgresTableMeta table) {
-        Header tblHeader = Header.of(4, "📋 Tabla: " + table.getTableName() + " ➔ Record: " + table.getJavaClassName());
-        tblHeader.modifier(new Modifier().style("margin: 0 0 0.5rem 0; font-size: 1rem; font-weight: 700; color: #0284c7;"));
+        String tableName = table.getTableName();
+        boolean hasOverride = config.getTableEngineOverrides() != null
+                && config.getTableEngineOverrides().keySet().stream().anyMatch(k -> k.equalsIgnoreCase(tableName));
+        String selectedTableEngine = config.resolveEngineForTable(tableName);
+
+        Header tblHeader = Header.of(4, "📋 Tabla: " + tableName + " ➔ Bucket: " + tableName + " / Record: " + table.getJavaClassName());
+        tblHeader.modifier(new Modifier().style("margin: 0 0 0.3rem 0; font-size: 1rem; font-weight: 700; color: #0284c7;"));
 
         Paragraph summary = Paragraph.of(table.getRowCount() + " registros detectados | " + table.getColumns().size() + " columnas | " + table.getIndexes().size() + " índices");
-        summary.modifier(new Modifier().style("margin: 0 0 0.8rem 0; font-size: 0.84rem; color: var(--text-muted);"));
+        summary.modifier(new Modifier().style("margin: 0; font-size: 0.84rem; color: var(--text-muted);"));
+
+        Div leftTitle = Div.of(tblHeader, summary);
+
+        Dropdown tableEngineDropdown = FluxUi.dropdown(
+                "tableEngine_" + tableName,
+                PostgresConnectionConfig.SUPPORTED_JETTRA_ENGINES,
+                selectedTableEngine
+        );
+        tableEngineDropdown.modifier(new Modifier()
+                .cssClass("app-input")
+                .attribute("name", "tableEngine_" + tableName)
+                .attribute("id", "tableEngine_" + tableName.replaceAll("[^a-zA-Z0-9_-]", "_"))
+                .attribute("data-table-engine-select", "true")
+                .attribute("data-table-name", tableName)
+                .attribute("data-overridden", String.valueOf(hasOverride))
+                .style("min-width: 190px; font-weight: 700;"));
+        Div rightEngineSelector = FluxUi.fieldColumn("Motor Bucket Destino (" + tableName + ")", tableEngineDropdown, "min-width: 210px;");
+
+        Div tableHeaderBar = Div.of(leftTitle, rightEngineSelector);
+        tableHeaderBar.modifier(new Modifier().style("display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.8rem; margin-bottom: 0.8rem; padding-bottom: 0.6rem; border-bottom: 1px solid var(--border-color);"));
 
         // Tabla de Columnas
         List<Widget> rows = new ArrayList<>();
@@ -514,8 +644,197 @@ public class MigratorFluxView extends FluxView {
         Div idxRow = Div.of(idxBadges.toArray(new Widget[0]));
         idxRow.modifier(new Modifier().style("display: flex; gap: 0.4rem; flex-wrap: wrap; align-items: center;"));
 
-        Div card = Div.of(tblHeader, summary, tableWrapper, idxRow);
+        Div card = Div.of(tableHeaderBar, tableWrapper, idxRow);
         card.modifier(new Modifier().style("padding: 1rem; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-card);"));
         return card;
+    }
+
+    private Widget buildMigratorClientScript() {
+        return RawScript.of("""
+                (function() {
+                    const globalSelects = document.querySelectorAll('select[data-global-engine-select="true"]');
+                    const tableSelects = () => document.querySelectorAll('select[data-table-engine-select="true"]');
+                    const mappingHiddenEngine = document.getElementById('mapping-hidden-target-engine');
+
+                    // 1. Propagar motor destino global hacia las tablas sin override manual
+                    globalSelects.forEach(sel => {
+                        sel.addEventListener('change', () => {
+                            const val = sel.value;
+                            globalSelects.forEach(other => {
+                                if (other !== sel) other.value = val;
+                            });
+                            if (mappingHiddenEngine) mappingHiddenEngine.value = val;
+                            tableSelects().forEach(tSel => {
+                                if (tSel.dataset.overridden !== 'true') {
+                                    tSel.value = val;
+                                }
+                            });
+                        });
+                    });
+
+                    // 2. Marcar override individual al cambiar el selector de una tabla puntual
+                    tableSelects().forEach(tSel => {
+                        tSel.addEventListener('change', () => {
+                            tSel.dataset.overridden = 'true';
+                        });
+                    });
+
+                    // 3. Copiar overrides de tabla antes de enviar formularios SQL o JDBC
+                    function appendTableOverrides(formDataOrForm, isFormData) {
+                        tableSelects().forEach(tSel => {
+                            if (!tSel.name) return;
+                            if (isFormData) {
+                                formDataOrForm.set(tSel.name, tSel.value);
+                            } else {
+                                let existing = formDataOrForm.querySelector('input[type="hidden"][data-synced-table-engine="' + tSel.name + '"]');
+                                if (!existing) {
+                                    existing = document.createElement('input');
+                                    existing.type = 'hidden';
+                                    existing.name = tSel.name;
+                                    existing.setAttribute('data-synced-table-engine', tSel.name);
+                                    formDataOrForm.appendChild(existing);
+                                }
+                                existing.value = tSel.value;
+                            }
+                        });
+                    }
+
+                    // 4. Progreso en vivo + Detención de migración vía /api/migrator/start, /status y /stop
+                    const progressWrapper = document.getElementById('migrator-live-progress-wrapper');
+                    const statusBadge = document.getElementById('migrator-status-badge');
+                    const tablesMetric = document.getElementById('migrator-tables-metric');
+                    const recordsMetric = document.getElementById('migrator-records-metric');
+                    const elapsedMetric = document.getElementById('migrator-elapsed-metric');
+                    const currentTableEl = document.getElementById('migrator-current-table');
+                    const pctLabel = document.getElementById('migrator-progress-pct');
+                    const progressBar = document.getElementById('migrator-progress-bar');
+                    const logsArea = document.getElementById('migrator-logs-area');
+                    const stopBtn = document.getElementById('btn-stop-migration');
+                    const stopForm = document.getElementById('migrator-stop-form');
+                    const zipLink = document.getElementById('migrator-download-zip-link');
+                    let pollTimer = null;
+
+                    function applyProgressStatus(st) {
+                        if (!st || !progressWrapper) return;
+                        progressWrapper.style.display = 'block';
+                        if (tablesMetric) tablesMetric.textContent = (st.tablesMigrated || 0) + ' / ' + (st.totalTables || 0);
+                        if (recordsMetric) recordsMetric.textContent = (st.recordsMigrated || 0) + ' / ' + (st.totalRecords || 0);
+                        if (elapsedMetric) elapsedMetric.textContent = (st.elapsedMs || 0) + ' ms';
+                        if (currentTableEl) currentTableEl.textContent = st.currentTable || '-';
+                        const pct = typeof st.percentComplete === 'number' ? st.percentComplete : 0;
+                        if (pctLabel) pctLabel.textContent = 'Progreso: ' + pct + '%';
+                        if (progressBar) progressBar.style.width = pct + '%';
+                        if (logsArea && Array.isArray(st.logs)) {
+                            logsArea.value = st.logs.join('\\n');
+                            logsArea.scrollTop = logsArea.scrollHeight;
+                        }
+                        if (zipLink) {
+                            zipLink.style.display = st.canDownloadZip ? 'inline-flex' : 'none';
+                        }
+                        if (statusBadge) {
+                            if (st.running) {
+                                statusBadge.textContent = '⏳ En ejecución...';
+                                statusBadge.style.borderColor = '#0284c7';
+                                statusBadge.style.color = '#38bdf8';
+                            } else if (st.cancelled) {
+                                statusBadge.textContent = '⏹️ Detenida por el usuario';
+                                statusBadge.style.borderColor = '#f59e0b';
+                                statusBadge.style.color = '#fbbf24';
+                            } else if (st.hasErrors) {
+                                statusBadge.textContent = '⚠️ Finalizada con advertencias';
+                                statusBadge.style.borderColor = '#f59e0b';
+                                statusBadge.style.color = '#fbbf24';
+                            } else {
+                                statusBadge.textContent = '✅ Completada';
+                                statusBadge.style.borderColor = '#10b981';
+                                statusBadge.style.color = '#34d399';
+                            }
+                        }
+                        if (stopBtn) {
+                            stopBtn.style.display = st.running ? 'inline-block' : 'none';
+                            stopBtn.disabled = false;
+                        }
+                        if (!st.running && pollTimer) {
+                            clearInterval(pollTimer);
+                            pollTimer = null;
+                        }
+                    }
+
+                    function startPolling() {
+                        if (pollTimer) clearInterval(pollTimer);
+                        pollTimer = setInterval(async () => {
+                            try {
+                                const r = await fetch('/api/migrator/status', { headers: { 'Accept': 'application/json' } });
+                                if (r.ok) {
+                                    const st = await r.json();
+                                    applyProgressStatus(st);
+                                }
+                            } catch (e) {}
+                        }, 400);
+                    }
+
+                    const asyncActions = new Set(['migrate_sql', 'dry_run_sql', 'migrate', 'dry-run']);
+                    ['migrator-sql-form', 'migrator-pg-form', 'migrator-mapping-form'].forEach(formId => {
+                        const form = document.getElementById(formId);
+                        if (!form) return;
+                        form.addEventListener('submit', async (ev) => {
+                            const submitter = ev.submitter;
+                            const actionVal = (submitter && submitter.name === 'action')
+                                    ? submitter.value
+                                    : (form.querySelector('input[name="action"]')?.value || '');
+                            if (formId !== 'migrator-mapping-form') {
+                                appendTableOverrides(form, false);
+                            }
+                            if (!asyncActions.has((actionVal || '').toLowerCase())) {
+                                return; // clear, analyze, analyze_sql, connect usan submit normal
+                            }
+                            if (typeof window.fetch !== 'function' || typeof window.FormData !== 'function') {
+                                return;
+                            }
+                            ev.preventDefault();
+                            const fd = new FormData(form);
+                            fd.set('action', actionVal);
+                            appendTableOverrides(fd, true);
+                            if (progressWrapper) progressWrapper.style.display = 'block';
+                            if (stopBtn) {
+                                stopBtn.style.display = 'inline-block';
+                                stopBtn.disabled = false;
+                            }
+                            if (statusBadge) statusBadge.textContent = '⏳ En ejecución...';
+                            try {
+                                const res = await fetch('/api/migrator/start', { method: 'POST', body: fd });
+                                if (res.ok) {
+                                    const st = await res.json();
+                                    applyProgressStatus(st);
+                                    if (st.running) {
+                                        startPolling();
+                                    }
+                                } else {
+                                    form.submit();
+                                }
+                            } catch (err) {
+                                form.submit();
+                            }
+                        });
+                    });
+
+                    if (stopForm) {
+                        stopForm.addEventListener('submit', async (ev) => {
+                            if (typeof window.fetch !== 'function') return;
+                            ev.preventDefault();
+                            if (stopBtn) stopBtn.disabled = true;
+                            try {
+                                const r = await fetch('/api/migrator/stop', { method: 'POST' });
+                                if (r.ok) {
+                                    const st = await r.json();
+                                    applyProgressStatus(st);
+                                }
+                            } catch (e) {
+                                stopForm.submit();
+                            }
+                        });
+                    }
+                })();
+                """);
     }
 }

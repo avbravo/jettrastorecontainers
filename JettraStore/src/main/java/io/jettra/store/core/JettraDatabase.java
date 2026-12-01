@@ -45,6 +45,7 @@ public final class JettraDatabase implements AutoCloseable {
     private volatile OffHeapSlottedMap offHeapDatabaseStore;
     private volatile OffHeapPageManager offHeapPageManager;
     private volatile StorageMode storageMode;
+    private volatile long remoteMemTableUsedBytes = 0L;
 
     private final Map<String, DocumentEngine> documentEngines = new ConcurrentHashMap<>();
     private final Map<String, VectorEngine> vectorEngines = new ConcurrentHashMap<>();
@@ -585,6 +586,14 @@ public final class JettraDatabase implements AutoCloseable {
     }
 
     public byte[] serializeMetadataBytes() {
+        return serializeMetadataBytes(-1);
+    }
+
+    public byte[] serializeSummarySnapshotBytes(int maxRecordsPerBucket) {
+        return serializeMetadataBytes(maxRecordsPerBucket);
+    }
+
+    private byte[] serializeMetadataBytes(int maxRecordsPerBucket) {
         JettraJson json = new JettraJson();
         java.io.StringWriter writer = new java.io.StringWriter();
         try {
@@ -592,6 +601,7 @@ public final class JettraDatabase implements AutoCloseable {
             writer.write("  \"databaseName\": \"" + databaseName + "\",\n");
             writer.write("  \"storageMode\": \"" + getStorageMode().getCode() + "\",\n");
             writer.write("  \"savedAt\": " + System.currentTimeMillis() + ",\n");
+            writer.write("  \"memTableUsedBytes\": " + getEffectiveMemTableUsedBytes() + ",\n");
 
             // Metadatos ligeros de buckets al inicio
             List<String> allBuckets = new ArrayList<>(getAllBucketNames());
@@ -601,6 +611,8 @@ public final class JettraDatabase implements AutoCloseable {
             }
             writer.write("],\n");
 
+            writer.write("  \"bucketSchemas\": " + JettraBucketSchema.toBucketsCatalogJson(bucketSchemas.values()) + ",\n");
+
             // 1. Documentos
             writer.write("  \"documentEngines\": {\n");
             boolean firstCol = true;
@@ -609,10 +621,13 @@ public final class JettraDatabase implements AutoCloseable {
                 firstCol = false;
                 writer.write("    \"" + JettraJson.escapeString(entry.getKey()) + "\": [\n");
                 boolean firstDoc = true;
+                int docWritten = 0;
                 for (var doc : entry.getValue().findAll()) {
+                    if (maxRecordsPerBucket > 0 && docWritten >= maxRecordsPerBucket) break;
                     if (!firstDoc) writer.write(",\n");
                     firstDoc = false;
                     writer.write("      " + json.toJson(doc));
+                    docWritten++;
                 }
                 writer.write("\n    ]");
             }
@@ -881,6 +896,21 @@ public final class JettraDatabase implements AutoCloseable {
                         StorageMode parsed = StorageMode.parseStrict(modeVal);
                         if (parsed != null) {
                             this.storageMode = parsed;
+                        }
+                    }
+                    case "memTableUsedBytes" -> {
+                        Number n = scanner.readNumberValue();
+                        if (n != null) {
+                            this.remoteMemTableUsedBytes = Math.max(0L, n.longValue());
+                        }
+                    }
+                    case "bucketSchemas" -> {
+                        String arrJson = scanner.readBalancedArray();
+                        if (arrJson != null && !arrJson.isBlank()) {
+                            for (JettraBucketSchema.BucketMetadata bm : JettraBucketSchema.parseBucketsCatalogJson(arrJson)) {
+                                bucketSchemas.put(bm.compositeKey(), bm);
+                                ensureEngineBucketAllocated(bm.engineType(), bm.bucketName());
+                            }
                         }
                     }
                     case "documentEngines" -> {
@@ -2170,6 +2200,11 @@ public final class JettraDatabase implements AutoCloseable {
         all.addAll(geospatialEngines.keySet());
         all.addAll(columnarEngines.keySet());
         all.addAll(recordsEngines.keySet());
+        for (JettraBucketSchema.BucketMetadata bm : bucketSchemas.values()) {
+            if (bm != null && bm.bucketName() != null && !bm.bucketName().isBlank()) {
+                all.add(bm.bucketName());
+            }
+        }
         return all;
     }
 
@@ -2220,6 +2255,7 @@ public final class JettraDatabase implements AutoCloseable {
 
     public String getDatabaseName() { return databaseName; }
     public NativeMemTable getMemTable() { return memTable; }
+    public long getEffectiveMemTableUsedBytes() { return Math.max(memTable.getUsedBytes(), remoteMemTableUsedBytes); }
     public JettraStoreConfig getConfig() { return config; }
     public JettraIndexManager getIndexManager() { return indexManager; }
 
