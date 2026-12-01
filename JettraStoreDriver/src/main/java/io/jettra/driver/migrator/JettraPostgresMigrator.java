@@ -24,10 +24,19 @@ import java.util.function.Consumer;
 public class JettraPostgresMigrator {
 
     private final PostgresIntrospector introspector = new PostgresIntrospector();
+    private final PostgresSqlScriptParser sqlParser = new PostgresSqlScriptParser();
     private final JettraBackendProjectGenerator generator = new JettraBackendProjectGenerator();
 
     public PostgresIntrospectionResult introspect(PostgresConnectionConfig config) {
         return introspector.introspect(config);
+    }
+
+    public PostgresSqlScriptParser.ParsedSqlScript parseSqlScript(String sqlScript, PostgresConnectionConfig config) {
+        return sqlParser.parse(sqlScript, config);
+    }
+
+    public PostgresIntrospectionResult introspectSqlScript(String sqlScript, PostgresConnectionConfig config) {
+        return sqlParser.parse(sqlScript, config).introspection();
     }
 
     public List<String> listDatabases(PostgresConnectionConfig config) throws java.sql.SQLException {
@@ -36,6 +45,94 @@ public class JettraPostgresMigrator {
 
     public List<String> listSchemas(PostgresConnectionConfig config) throws java.sql.SQLException {
         return introspector.listSchemas(config);
+    }
+
+    public MigrationProgress migrateFromSqlScript(String sqlScript, PostgresConnectionConfig config, JettraClient client,
+                                                  Consumer<MigrationProgress> progressCallback) {
+        MigrationProgress progress = new MigrationProgress();
+        long startTime = System.currentTimeMillis();
+        PostgresConnectionConfig effectiveConfig = config != null ? config : new PostgresConnectionConfig();
+
+        Consumer<MigrationProgress> notify = cb -> {
+            if (progressCallback != null) {
+                try { progressCallback.accept(cb); } catch (Exception ignored) {}
+            }
+        };
+
+        progress.addLog("Iniciando análisis sintáctico del script SQL de PostgreSQL...");
+        notify.accept(progress);
+
+        PostgresSqlScriptParser.ParsedSqlScript parsed = sqlParser.parse(sqlScript, effectiveConfig);
+        PostgresIntrospectionResult metadata = parsed.introspection();
+        if (!metadata.isSuccess()) {
+            progress.addError("Error analizando script SQL: " + metadata.getErrorMessage());
+            progress.setCompleted(true);
+            progress.setElapsedMs(System.currentTimeMillis() - startTime);
+            notify.accept(progress);
+            return progress;
+        }
+
+        progress.setTotalTables(metadata.getTables().size());
+        progress.setTotalRecords(metadata.getTotalRows());
+        progress.addLog("Script SQL analizado: " + metadata.getTables().size() + " tablas y "
+                + metadata.getTotalRows() + " registros detectados.");
+        notify.accept(progress);
+
+        if (effectiveConfig.isDryRun()) {
+            progress.addLog("Modo DRY-RUN activado: Simulación completada sin mutar JettraStore.");
+            if (effectiveConfig.isGenerateBackend()) {
+                generateAndAttachZip(metadata, effectiveConfig, progress);
+            }
+            progress.setCompleted(true);
+            progress.setElapsedMs(System.currentTimeMillis() - startTime);
+            notify.accept(progress);
+            return progress;
+        }
+
+        String targetDb = (effectiveConfig.getTargetDatabase() != null && !effectiveConfig.getTargetDatabase().isBlank())
+                ? effectiveConfig.getTargetDatabase().trim()
+                : metadata.getDatabase();
+        if (targetDb == null || targetDb.isBlank()) {
+            targetDb = "migrated_sql_db";
+        }
+        effectiveConfig.setTargetDatabase(targetDb);
+        String engine = (effectiveConfig.getTargetEngine() != null && !effectiveConfig.getTargetEngine().isBlank())
+                ? effectiveConfig.getTargetEngine().trim() : "DOCUMENT";
+
+        prepareTargetDatabase(targetDb, client, progress);
+
+        for (PostgresTableMeta table : metadata.getTables()) {
+            String tableName = table.getTableName();
+            progress.setCurrentTable(tableName);
+            progress.addLog("Creando Bucket '" + tableName + "' (motor " + engine + ") desde script SQL...");
+            notify.accept(progress);
+
+            createBucketAndIndexes(targetDb, engine, table, client, progress);
+
+            List<Map<String, Object>> rows = parsed.tableRows().getOrDefault(tableName, Collections.emptyList());
+            long rowsInTable = 0;
+            for (Map<String, Object> rawRow : rows) {
+                Map<String, Object> record = new LinkedHashMap<>(rawRow);
+                insertMigratedRecord(targetDb, engine, table, record, client, progress);
+                rowsInTable++;
+                progress.setRecordsMigrated(progress.getRecordsMigrated() + 1);
+            }
+
+            progress.setTablesMigrated(progress.getTablesMigrated() + 1);
+            progress.addLog("Tabla '" + tableName + "' creada en JettraStore: " + rowsInTable + " registro(s) insertado(s).");
+            notify.accept(progress);
+        }
+
+        if (effectiveConfig.isGenerateBackend()) {
+            generateAndAttachZip(metadata, effectiveConfig, progress);
+        }
+
+        progress.setCompleted(true);
+        progress.setElapsedMs(System.currentTimeMillis() - startTime);
+        progress.addLog("Migración desde script SQL finalizada en " + progress.getElapsedMs() + " ms ("
+                + progress.getTablesMigrated() + " tablas, " + progress.getRecordsMigrated() + " registros).");
+        notify.accept(progress);
+        return progress;
     }
 
     public MigrationProgress migrate(PostgresConnectionConfig config, JettraClient client, Consumer<MigrationProgress> progressCallback) {
@@ -82,18 +179,7 @@ public class JettraPostgresMigrator {
         String engine = (config.getTargetEngine() != null && !config.getTargetEngine().isBlank())
                 ? config.getTargetEngine().trim() : "DOCUMENT";
 
-        try {
-            if (client != null) {
-                try {
-                    client.createDatabase(targetDb);
-                    progress.addLog("Base de datos destino '" + targetDb + "' verificada/creada en JettraStore.");
-                } catch (Exception ex) {
-                    progress.addLog("Base de datos '" + targetDb + "' ya existente o lista para recibir buckets.");
-                }
-            }
-        } catch (Exception ex) {
-            progress.addError("Error preparando base de datos destino: " + ex.getMessage());
-        }
+        prepareTargetDatabase(targetDb, client, progress);
 
         String jdbcUrl = config.toJdbcUrl();
         Properties props = new Properties();
@@ -109,39 +195,8 @@ public class JettraPostgresMigrator {
                 progress.addLog("Migrando tabla '" + tableName + "' hacia Bucket '" + tableName + "' (motor " + engine + ")...");
                 notify.accept(progress);
 
-                // A. Crear Bucket estructurado (DEFINED)
-                if (client != null) {
-                    List<JettraBucketSchema.AttributeRule> schemaRules = new ArrayList<>();
-                    schemaRules.add(new JettraBucketSchema.AttributeRule("jettraId", "String", "NOT_NULL", "Clave única JettraId"));
-                    for (PostgresColumnMeta col : table.getColumns()) {
-                        String rule = col.isNullable() ? "" : "NOT_NULL";
-                        if (col.isAutoIncrement()) {
-                            rule = (rule.isBlank() ? "" : rule + ",") + "AUTO_INCREMENT";
-                        }
-                        schemaRules.add(new JettraBucketSchema.AttributeRule(
-                                col.getColumnName(),
-                                col.getJettraStoreType(),
-                                rule,
-                                "Campo migrado desde PostgreSQL (" + col.getDataType() + ")"
-                        ));
-                    }
-                    try {
-                        client.createBucket(targetDb, engine, tableName, JettraBucketSchema.StructureType.DEFINED, schemaRules);
-                    } catch (Exception ex) {
-                        progress.addLog("Bucket '" + tableName + "' creado o reutilizado.");
-                    }
-
-                    // B. Crear Índices equivalentes
-                    for (PostgresIndexMeta idx : table.getIndexes()) {
-                        try {
-                            if ("AUTO_INCREMENT".equalsIgnoreCase(idx.getIndexType())) {
-                                client.createAutoIncrementIndex(targetDb, tableName, idx.getIndexName(), idx.getColumnName());
-                            } else {
-                                client.createBucketIndex(targetDb, tableName, idx.getIndexName(), idx.getColumnName(), idx.getIndexType(), idx.isUnique());
-                            }
-                        } catch (Exception ignored) {}
-                    }
-                }
+                // A y B. Crear Bucket estructurado (DEFINED) e Índices equivalentes
+                createBucketAndIndexes(targetDb, engine, table, client, progress);
 
                 // C. Transferir datos fila por fila preservando exactitud de decimales y fechas
                 long rowsInTable = 0;
@@ -155,7 +210,6 @@ public class JettraPostgresMigrator {
 
                         while (rs.next()) {
                             Map<String, Object> record = new LinkedHashMap<>();
-                            String explicitId = null;
 
                             for (int i = 1; i <= colCount; i++) {
                                 String colName = rsmd.getColumnName(i);
@@ -165,27 +219,9 @@ public class JettraPostgresMigrator {
                                 if (val != null) {
                                     record.put(colName, val);
                                 }
-
-                                // Si la columna es PK, usarla para identificar
-                                if (table.getPrimaryKeyColumn() != null && colName.equalsIgnoreCase(table.getPrimaryKeyColumn().getColumnName())) {
-                                    if (val != null) explicitId = val.toString();
-                                }
                             }
 
-                            // Asegurar JettraId
-                            if (!record.containsKey("jettraId")) {
-                                String finalId = (explicitId != null && !explicitId.isBlank()) ? explicitId : JettraId.generate(targetDb, tableName).toHexString();
-                                record.put("jettraId", finalId);
-                            }
-
-                            if (client != null) {
-                                try {
-                                    String recId = record.get("jettraId") != null ? record.get("jettraId").toString() : null;
-                                    client.insertBucketRecord(targetDb, engine, tableName, recId, record);
-                                } catch (Exception ex) {
-                                    progress.addError("Error insertando registro en '" + tableName + "': " + ex.getMessage());
-                                }
-                            }
+                            insertMigratedRecord(targetDb, engine, table, record, client, progress);
 
                             rowsInTable++;
                             progress.setRecordsMigrated(progress.getRecordsMigrated() + 1);
@@ -216,6 +252,85 @@ public class JettraPostgresMigrator {
         notify.accept(progress);
 
         return progress;
+    }
+
+    private void prepareTargetDatabase(String targetDb, JettraClient client, MigrationProgress progress) {
+        try {
+            if (client != null) {
+                try {
+                    client.createDatabase(targetDb);
+                    progress.addLog("Base de datos destino '" + targetDb + "' verificada/creada en JettraStore.");
+                } catch (Exception ex) {
+                    progress.addLog("Base de datos '" + targetDb + "' ya existente o lista para recibir buckets.");
+                }
+            }
+        } catch (Exception ex) {
+            progress.addError("Error preparando base de datos destino: " + ex.getMessage());
+        }
+    }
+
+    private void createBucketAndIndexes(String targetDb, String engine, PostgresTableMeta table,
+                                        JettraClient client, MigrationProgress progress) {
+        if (client == null) return;
+        String tableName = table.getTableName();
+        List<JettraBucketSchema.AttributeRule> schemaRules = new ArrayList<>();
+        schemaRules.add(new JettraBucketSchema.AttributeRule("jettraId", "String", "NOT_NULL", "Clave única JettraId"));
+        for (PostgresColumnMeta col : table.getColumns()) {
+            String rule = col.isNullable() ? "" : "NOT_NULL";
+            if (col.isAutoIncrement()) {
+                rule = (rule.isBlank() ? "" : rule + ",") + "AUTO_INCREMENT";
+            }
+            schemaRules.add(new JettraBucketSchema.AttributeRule(
+                    col.getColumnName(),
+                    col.getJettraStoreType(),
+                    rule,
+                    "Campo migrado desde PostgreSQL (" + col.getDataType() + ")"
+            ));
+        }
+        try {
+            client.createBucket(targetDb, engine, tableName, JettraBucketSchema.StructureType.DEFINED, schemaRules);
+        } catch (Exception ex) {
+            progress.addLog("Bucket '" + tableName + "' creado o reutilizado.");
+        }
+
+        for (PostgresIndexMeta idx : table.getIndexes()) {
+            try {
+                if ("AUTO_INCREMENT".equalsIgnoreCase(idx.getIndexType())) {
+                    client.createAutoIncrementIndex(targetDb, tableName, idx.getIndexName(), idx.getColumnName());
+                } else {
+                    client.createBucketIndex(targetDb, tableName, idx.getIndexName(), idx.getColumnName(), idx.getIndexType(), idx.isUnique());
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void insertMigratedRecord(String targetDb, String engine, PostgresTableMeta table,
+                                      Map<String, Object> record, JettraClient client, MigrationProgress progress) {
+        String tableName = table.getTableName();
+        String explicitId = null;
+        if (table.getPrimaryKeyColumn() != null) {
+            String pkCol = table.getPrimaryKeyColumn().getColumnName();
+            for (Map.Entry<String, Object> entry : record.entrySet()) {
+                if (entry.getKey().equalsIgnoreCase(pkCol) && entry.getValue() != null) {
+                    explicitId = entry.getValue().toString();
+                    break;
+                }
+            }
+        }
+        if (!record.containsKey("jettraId")) {
+            String finalId = (explicitId != null && !explicitId.isBlank())
+                    ? explicitId
+                    : JettraId.generate(targetDb, tableName).toHexString();
+            record.put("jettraId", finalId);
+        }
+        if (client != null) {
+            try {
+                String recId = record.get("jettraId") != null ? record.get("jettraId").toString() : null;
+                client.insertBucketRecord(targetDb, engine, tableName, recId, record);
+            } catch (Exception ex) {
+                progress.addError("Error insertando registro en '" + tableName + "': " + ex.getMessage());
+            }
+        }
     }
 
     private void generateAndAttachZip(PostgresIntrospectionResult metadata, PostgresConnectionConfig config, MigrationProgress progress) {

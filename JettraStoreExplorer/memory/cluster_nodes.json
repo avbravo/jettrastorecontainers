@@ -17,6 +17,6 @@
   "name" : "node-04",
   "role" : "SECONDARY",
   "host" : "127.0.0.1",
-  "port" : 46157,
+  "port" : 45223,
   "heapMaxMb" : 2048
 } ]

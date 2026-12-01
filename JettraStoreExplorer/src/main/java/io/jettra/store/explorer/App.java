@@ -32,6 +32,7 @@ import io.jettra.store.explorer.pages.status.StatusFluxView;
 import io.jettra.store.explorer.pages.template.StoreExplorerFluxTemplateView;
 import io.jettra.store.explorer.plugin.JettraStorePlugin;
 import io.jettra.store.explorer.plugin.NodeLifecycleManager;
+import io.jettra.store.explorer.util.MultipartFormParser;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -490,6 +491,7 @@ public class App {
         // 10. Copias de Respaldo (/backups)
         server.get("/backups", (req, resp) -> handleBackupsGet(req, resp, server));
         server.post("/backups", (req, resp) -> handleBackupsPost(req, resp));
+        server.get("/backups/download", (req, resp) -> handleBackupsDownloadGet(req, resp));
 
         // 11. Endpoints JSON/SSE de Sondeo y Ciclo de Vida de Nodos del Clúster
         server.get("/api/cluster/status", (req, resp) -> handleClusterStatusJson(req, resp));
@@ -1610,26 +1612,49 @@ public class App {
     }
 
     // --- Backups ---
+    private static volatile String lastBackupScanDir;
+    private static volatile List<JettraStorePlugin.BackupFileEntry> lastBackupDirFiles = Collections.emptyList();
+
     private static void handleBackupsGet(HttpRequest req, HttpResponse resp, JettraServer server) {
         if (!requireAuth(req, resp))
             return;
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
         String msg = req.getQueryParam("msg");
-        String messageText = null;
-        if ("created".equals(msg))
-            messageText = "Copia de respaldo generada exitosamente.";
-        else if ("restored".equals(msg))
-            messageText = "Snapshot restaurado en caliente con Zero-Copy.";
-        else if ("deleted".equals(msg))
-            messageText = "Snapshot eliminado.";
+        String customMsg = req.getQueryParam("detail");
+        boolean isError = "true".equalsIgnoreCase(req.getQueryParam("error"));
+        String downloadId = req.getQueryParam("downloadId");
+        String scanDirParam = req.getQueryParam("scanDir");
+        String activeScanDir = (scanDirParam != null && !scanDirParam.isBlank())
+                ? scanDirParam
+                : (lastBackupScanDir != null && !lastBackupScanDir.isBlank()
+                        ? lastBackupScanDir
+                        : plugin.resolveBackupDirectory().toString());
+        List<JettraStorePlugin.BackupFileEntry> dirFiles = (lastBackupDirFiles != null && !lastBackupDirFiles.isEmpty())
+                ? lastBackupDirFiles
+                : plugin.listBackupFilesInDirectory(activeScanDir);
 
-        Widget content = new BackupFluxView(messageText);
+        String messageText = null;
+        if (customMsg != null && !customMsg.isBlank()) {
+            messageText = customMsg;
+        } else if ("created".equals(msg)) {
+            messageText = "Copia de respaldo generada exitosamente.";
+        } else if ("restored".equals(msg)) {
+            messageText = "Snapshot restaurado en caliente con Zero-Copy.";
+        } else if ("deleted".equals(msg)) {
+            messageText = "Snapshot eliminado.";
+        } else if ("listed".equals(msg)) {
+            messageText = "Directorio explorado: " + dirFiles.size() + " archivo(s) de respaldo detectados en '" + activeScanDir + "'.";
+        }
+
+        Widget content = new BackupFluxView(messageText, isError, downloadId, activeScanDir, dirFiles);
         renderTemplate(resp, server, getLoggedUser(req), "Copias de Seguridad y Snapshots", "backups", content);
     }
 
     private static void handleBackupsPost(HttpRequest req, HttpResponse resp) {
         if (!requireAuth(req, resp))
             return;
-        Map<String, String> form = parseFormBody(req.getBodyAsString());
+        MultipartFormParser.ParsedForm parsed = MultipartFormParser.parse(req);
+        Map<String, String> form = parsed.fields();
         String action = form.get("action");
         JettraStorePlugin plugin = JettraStorePlugin.getInstance();
 
@@ -1637,14 +1662,65 @@ public class App {
             String db = form.get("db_name");
             String algo = form.get("algo");
             String path = form.get("path");
-            plugin.createBackup(db, "MULTIMODEL_SNAPSHOT", algo, path);
-            redirect(resp, "/backups?msg=created");
+            var bkp = plugin.createBackup(db, "MULTIMODEL_SNAPSHOT", algo, path);
+            lastBackupScanDir = plugin.resolveBackupDirectory().toString();
+            lastBackupDirFiles = plugin.listBackupFilesInDirectory(lastBackupScanDir);
+            String dlParam = (bkp != null && bkp.getId() != null)
+                    ? "&downloadId=" + java.net.URLEncoder.encode(bkp.getId(), StandardCharsets.UTF_8)
+                    : "";
+            redirect(resp, "/backups?msg=created" + dlParam);
             return;
         } else if ("restore".equalsIgnoreCase(action)) {
             String id = form.get("id");
             String targetDb = form.get("target_db");
-            plugin.restoreBackup(id, targetDb != null ? targetDb : "example_factura_db");
-            redirect(resp, "/backups?msg=restored");
+            boolean ok = plugin.restoreBackup(id, targetDb != null ? targetDb : "example_factura_db");
+            if (ok) {
+                redirect(resp, "/backups?msg=restored");
+            } else {
+                redirect(resp, "/backups?error=true&detail=" + java.net.URLEncoder.encode(
+                        "No se pudo restaurar el snapshot '" + id + "' (archivo no encontrado en disco).", StandardCharsets.UTF_8));
+            }
+            return;
+        } else if ("list_dir".equalsIgnoreCase(action)) {
+            String scanDir = form.get("scan_dir");
+            lastBackupScanDir = (scanDir != null && !scanDir.isBlank()) ? scanDir.trim() : plugin.resolveBackupDirectory().toString();
+            lastBackupDirFiles = plugin.listBackupFilesInDirectory(lastBackupScanDir);
+            redirect(resp, "/backups?msg=listed&scanDir=" + java.net.URLEncoder.encode(lastBackupScanDir, StandardCharsets.UTF_8));
+            return;
+        } else if ("restore_path".equalsIgnoreCase(action)) {
+            String selectedFile = form.get("selected_file");
+            String targetDb = form.get("target_db");
+            String scanDir = form.get("scan_dir");
+            if (scanDir != null && !scanDir.isBlank()) {
+                lastBackupScanDir = scanDir.trim();
+            }
+            if (selectedFile == null || selectedFile.isBlank()) {
+                redirect(resp, "/backups?error=true&detail=" + java.net.URLEncoder.encode(
+                        "Debe seleccionar o especificar un archivo de respaldo válido.", StandardCharsets.UTF_8));
+                return;
+            }
+            Path p = JettraStorePlugin.resolveUserPath(selectedFile);
+            var res = plugin.restoreBackupFromFile(p, targetDb);
+            if (res.success()) {
+                redirect(resp, "/backups?msg=restored&detail=" + java.net.URLEncoder.encode(res.message(), StandardCharsets.UTF_8));
+            } else {
+                redirect(resp, "/backups?error=true&detail=" + java.net.URLEncoder.encode(res.message(), StandardCharsets.UTF_8));
+            }
+            return;
+        } else if ("restore_upload".equalsIgnoreCase(action)) {
+            MultipartFormParser.UploadedFile uploaded = parsed.files().get("backup_file");
+            String targetDb = form.get("target_db");
+            if (uploaded == null || uploaded.bytes() == null || uploaded.bytes().length == 0) {
+                redirect(resp, "/backups?error=true&detail=" + java.net.URLEncoder.encode(
+                        "Debe seleccionar un archivo de respaldo (.jbk, .snap, .json) para restaurar.", StandardCharsets.UTF_8));
+                return;
+            }
+            var res = plugin.restoreBackupFromBytes(uploaded.bytes(), uploaded.fileName(), targetDb);
+            if (res.success()) {
+                redirect(resp, "/backups?msg=restored&detail=" + java.net.URLEncoder.encode(res.message(), StandardCharsets.UTF_8));
+            } else {
+                redirect(resp, "/backups?error=true&detail=" + java.net.URLEncoder.encode(res.message(), StandardCharsets.UTF_8));
+            }
             return;
         } else if ("delete".equalsIgnoreCase(action)) {
             String id = form.get("id");
@@ -1653,6 +1729,32 @@ public class App {
             return;
         }
         redirect(resp, "/backups");
+    }
+
+    private static void handleBackupsDownloadGet(HttpRequest req, HttpResponse resp) {
+        if (!requireAuth(req, resp))
+            return;
+        String id = req.getQueryParam("id");
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        var snap = plugin.findSnapshotById(id);
+        byte[] bytes = plugin.getBackupFileBytes(id);
+        if (snap == null || bytes == null || bytes.length == 0) {
+            resp.status(HttpStatus.NOT_FOUND);
+            resp.contentType("text/plain; charset=UTF-8");
+            resp.body("Archivo de respaldo no encontrado para el snapshot '" + (id != null ? id : "") + "'.");
+            return;
+        }
+        String fileName = "backup_" + snap.getDatabaseName() + "_" + snap.getId() + ".jbk";
+        if (snap.getFilePath() != null && !snap.getFilePath().isBlank()) {
+            Path p = JettraStorePlugin.resolveUserPath(snap.getFilePath());
+            if (p.getFileName() != null) {
+                fileName = p.getFileName().toString().replace("\"", "");
+            }
+        }
+        resp.contentType("application/octet-stream");
+        resp.header("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
+        resp.header("Cache-Control", "no-cache, no-store, must-revalidate");
+        resp.body(bytes);
     }
 
     // --- Endpoint JSON de Sondeo en Vivo ---
@@ -1963,6 +2065,8 @@ public class App {
     private static volatile PostgresIntrospectionResult lastIntrospectionResult;
     private static volatile MigrationProgress lastMigrationProgress;
     private static volatile byte[] lastMigratorZipBytes;
+    private static volatile String lastSqlScriptName;
+    private static volatile String lastSqlScriptContent;
 
     private static void handleMigratorGet(HttpRequest req, HttpResponse resp, JettraServer server) {
         if (!requireAuth(req, resp)) return;
@@ -1979,14 +2083,17 @@ public class App {
                 lastMigrationProgress,
                 flash,
                 isError,
-                canDownload
+                canDownload,
+                lastSqlScriptName,
+                lastSqlScriptContent
         );
         renderTemplate(resp, server, user, "Migrador PostgreSQL - JettraStore Explorer", "migrator", view);
     }
 
     private static void handleMigratorPost(HttpRequest req, HttpResponse resp, JettraServer server) {
         if (!requireAuth(req, resp)) return;
-        Map<String, String> form = parseFormBody(req.getBodyAsString());
+        MultipartFormParser.ParsedForm parsed = MultipartFormParser.parse(req);
+        Map<String, String> form = parsed.fields();
         String action = form.getOrDefault("action", "analyze").trim();
 
         PostgresConnectionConfig cfg = new PostgresConnectionConfig();
@@ -2000,7 +2107,9 @@ public class App {
         cfg.setSchema(form.getOrDefault("schema", "public"));
         String targetDb = form.getOrDefault("targetDatabase", "");
         if (targetDb.isBlank() || "migrated_db".equals(targetDb)) {
-            targetDb = cfg.getDatabase();
+            if (!"analyze_sql".equalsIgnoreCase(action) && !"migrate_sql".equalsIgnoreCase(action) && !"dry_run_sql".equalsIgnoreCase(action)) {
+                targetDb = cfg.getDatabase();
+            }
         }
         cfg.setTargetDatabase(targetDb);
         cfg.setTargetEngine(form.getOrDefault("targetEngine", "DOCUMENT"));
@@ -2010,6 +2119,94 @@ public class App {
         lastMigratorConfig = cfg;
 
         JettraPostgresMigrator migrator = new JettraPostgresMigrator();
+
+        if ("analyze_sql".equalsIgnoreCase(action) || "migrate_sql".equalsIgnoreCase(action) || "dry_run_sql".equalsIgnoreCase(action)) {
+            try {
+                MultipartFormParser.UploadedFile uploadedSql = parsed.files().get("sql_file");
+                String sqlText = form.get("sql_content");
+                String scriptName = lastSqlScriptName;
+
+                if (uploadedSql != null && uploadedSql.bytes() != null && uploadedSql.bytes().length > 0) {
+                    sqlText = new String(uploadedSql.bytes(), StandardCharsets.UTF_8);
+                    scriptName = (uploadedSql.fileName() != null && !uploadedSql.fileName().isBlank())
+                            ? uploadedSql.fileName()
+                            : "script.sql";
+                } else if (sqlText == null || sqlText.isBlank()) {
+                    sqlText = lastSqlScriptContent;
+                } else if (scriptName == null || scriptName.isBlank()) {
+                    scriptName = "script_manual.sql";
+                }
+
+                if (sqlText == null || sqlText.isBlank()) {
+                    redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
+                            "Debe cargar un archivo .sql o pegar un script SQL de PostgreSQL para analizar.", StandardCharsets.UTF_8));
+                    return;
+                }
+
+                lastSqlScriptContent = sqlText;
+                lastSqlScriptName = (scriptName != null && !scriptName.isBlank()) ? scriptName : "script.sql";
+
+                var parsedScript = migrator.parseSqlScript(sqlText, cfg);
+                PostgresIntrospectionResult intro = parsedScript.introspection();
+                if (cfg.getTargetDatabase() == null || cfg.getTargetDatabase().isBlank()) {
+                    String autoDb = intro.getDatabase();
+                    if ((autoDb == null || autoDb.isBlank() || "migrated_db".equals(autoDb)) && lastSqlScriptName != null) {
+                        int dot = lastSqlScriptName.lastIndexOf('.');
+                        autoDb = (dot > 0 ? lastSqlScriptName.substring(0, dot) : lastSqlScriptName)
+                                .toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
+                    }
+                    if (autoDb == null || autoDb.isBlank()) autoDb = "migrated_sql_db";
+                    cfg.setTargetDatabase(autoDb);
+                    intro.setDatabase(autoDb);
+                }
+                lastMigratorConfig = cfg;
+                lastIntrospectionResult = intro;
+
+                if (!intro.isSuccess()) {
+                    lastMigrationProgress = null;
+                    redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
+                            "No se pudo analizar el script SQL: " + intro.getErrorMessage(), StandardCharsets.UTF_8));
+                    return;
+                }
+
+                if ("analyze_sql".equalsIgnoreCase(action)) {
+                    lastMigrationProgress = null;
+                    redirect(resp, "/migrator?msg=" + java.net.URLEncoder.encode(
+                            "Script '" + lastSqlScriptName + "' analizado: " + intro.getTables().size() + " tabla(s) y "
+                                    + intro.getTotalRows() + " registro(s) listos para crear en '" + cfg.getTargetDatabase() + "'.",
+                            StandardCharsets.UTF_8));
+                    return;
+                }
+
+                boolean isDry = "dry_run_sql".equalsIgnoreCase(action);
+                cfg.setDryRun(isDry);
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                JettraClient client = plugin != null ? plugin.getDriverClient() : null;
+                MigrationProgress prog = migrator.migrateFromSqlScript(sqlText, cfg, client, null);
+                lastMigrationProgress = prog;
+                if (prog.getGeneratedZipBytes() != null) {
+                    lastMigratorZipBytes = prog.getGeneratedZipBytes();
+                }
+                if (!isDry && plugin != null && !prog.isHasErrors()) {
+                    plugin.registerMigratedDatabaseInCatalog(cfg.getTargetDatabase());
+                }
+                if (prog.isHasErrors()) {
+                    redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
+                            "Migración desde script SQL finalizada con advertencias o errores. Revise la consola.", StandardCharsets.UTF_8));
+                } else {
+                    String msg = isDry
+                            ? "Simulación del script '" + lastSqlScriptName + "' completada. Backend generado."
+                            : "Base de datos '" + cfg.getTargetDatabase() + "' creada en JettraStore desde '" + lastSqlScriptName
+                                    + "' (" + prog.getTablesMigrated() + " tablas, " + prog.getRecordsMigrated() + " registros).";
+                    redirect(resp, "/migrator?msg=" + java.net.URLEncoder.encode(msg, StandardCharsets.UTF_8));
+                }
+                return;
+            } catch (Exception ex) {
+                redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode(
+                        "Error procesando script SQL: " + ex.getMessage(), StandardCharsets.UTF_8));
+                return;
+            }
+        }
 
         if ("connect".equalsIgnoreCase(action) || "discover".equalsIgnoreCase(action) || "load_dbs".equalsIgnoreCase(action)) {
             try {
@@ -2042,6 +2239,8 @@ public class App {
                     lastDiscoveredSchemas = migrator.listSchemas(cfg);
                 } catch (Exception ignored) {}
 
+                lastSqlScriptName = null;
+                lastSqlScriptContent = null;
                 lastIntrospectionResult = migrator.introspect(cfg);
                 if (lastIntrospectionResult.getAvailableDatabases() != null && !lastIntrospectionResult.getAvailableDatabases().isEmpty()) {
                     lastDiscoveredDatabases = lastIntrospectionResult.getAvailableDatabases();
@@ -2068,6 +2267,9 @@ public class App {
                 lastMigrationProgress = prog;
                 if (prog.getGeneratedZipBytes() != null) {
                     lastMigratorZipBytes = prog.getGeneratedZipBytes();
+                }
+                if (!isDry && plugin != null && !prog.isHasErrors()) {
+                    plugin.registerMigratedDatabaseInCatalog(cfg.getTargetDatabase());
                 }
                 if (prog.isHasErrors()) {
                     redirect(resp, "/migrator?error=true&msg=" + java.net.URLEncoder.encode("Migración finalizada con advertencias o errores. Revise la consola.", StandardCharsets.UTF_8));

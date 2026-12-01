@@ -13,9 +13,8 @@ import java.util.List;
 
 /**
  * Vista reactiva JettraFlux para el Migrador de PostgreSQL a JettraStore y Generador de Proyecto Backend (RF-17).
- * Proporciona formulario de conexión, introspección de esquemas y tipos, selección interactiva de bases de datos
- * y esquemas de PostgreSQL, monitoreo en vivo de migración con preservación de precisión decimal (BigDecimal)
- * y fechas ISO-8601, y descarga del proyecto backend en .zip.
+ * Permite migrar tanto conectándose en vivo a PostgreSQL (JDBC) como cargando un script .sql para analizarlo
+ * y crear automáticamente la base de datos, buckets, índices y registros en JettraStore.
  */
 public class MigratorFluxView extends FluxView {
 
@@ -27,6 +26,8 @@ public class MigratorFluxView extends FluxView {
     private final String flashMessage;
     private final boolean isErrorFlash;
     private final boolean canDownloadZip;
+    private final String loadedSqlName;
+    private final String loadedSqlContent;
 
     public MigratorFluxView(PostgresConnectionConfig config,
                             List<String> discoveredDatabases,
@@ -36,6 +37,20 @@ public class MigratorFluxView extends FluxView {
                             String flashMessage,
                             boolean isErrorFlash,
                             boolean canDownloadZip) {
+        this(config, discoveredDatabases, discoveredSchemas, introspection, progress,
+                flashMessage, isErrorFlash, canDownloadZip, null, null);
+    }
+
+    public MigratorFluxView(PostgresConnectionConfig config,
+                            List<String> discoveredDatabases,
+                            List<String> discoveredSchemas,
+                            PostgresIntrospectionResult introspection,
+                            MigrationProgress progress,
+                            String flashMessage,
+                            boolean isErrorFlash,
+                            boolean canDownloadZip,
+                            String loadedSqlName,
+                            String loadedSqlContent) {
         this.config = config != null ? config : new PostgresConnectionConfig();
         this.discoveredDatabases = discoveredDatabases != null ? discoveredDatabases : Collections.emptyList();
         this.discoveredSchemas = discoveredSchemas != null ? discoveredSchemas : Collections.emptyList();
@@ -44,11 +59,13 @@ public class MigratorFluxView extends FluxView {
         this.flashMessage = flashMessage;
         this.isErrorFlash = isErrorFlash;
         this.canDownloadZip = canDownloadZip;
+        this.loadedSqlName = loadedSqlName;
+        this.loadedSqlContent = loadedSqlContent;
     }
 
     public MigratorFluxView(PostgresConnectionConfig config, PostgresIntrospectionResult introspection,
                             MigrationProgress progress, String flashMessage, boolean isErrorFlash, boolean canDownloadZip) {
-        this(config, Collections.emptyList(), Collections.emptyList(), introspection, progress, flashMessage, isErrorFlash, canDownloadZip);
+        this(config, Collections.emptyList(), Collections.emptyList(), introspection, progress, flashMessage, isErrorFlash, canDownloadZip, null, null);
     }
 
     @Override
@@ -58,7 +75,7 @@ public class MigratorFluxView extends FluxView {
         // Encabezado de la página
         Header mainTitle = Header.of(2, "🐘 Migrador PostgreSQL a JettraStore y Generador Backend");
         mainTitle.modifier(new Modifier().style("margin: 0 0 0.4rem 0; font-size: 1.5rem; font-weight: 800; color: var(--text-main);"));
-        Paragraph subtitle = Paragraph.of("Inspeccione esquemas de PostgreSQL, replique automáticamente la arquitectura en Buckets e Índices de JettraStore, migre datos conservando fidelidad de tipos (BigDecimal y fechas ISO-8601) y descargue un backend funcional en Java 25+ empacado en .zip.");
+        Paragraph subtitle = Paragraph.of("Cargue un script SQL (.sql / pg_dump) o conéctese a PostgreSQL, analice tablas, columnas, llaves e índices, cree automáticamente la base de datos en JettraStore conservando precisión BigDecimal e ISO-8601 y descargue el backend Java 25+ (.zip).");
         subtitle.modifier(new Modifier().style("color: var(--text-muted); margin: 0 0 1.2rem 0; font-size: 0.92rem; line-height: 1.5;"));
         root.add(Div.of(mainTitle, subtitle));
 
@@ -71,7 +88,10 @@ public class MigratorFluxView extends FluxView {
             root.add(alert);
         }
 
-        // Formulario de Conexión y Parámetros
+        // Tarjeta 1: Carga y Análisis de Script SQL PostgreSQL (.sql)
+        root.add(buildSqlScriptUploadCard());
+
+        // Tarjeta 2: Formulario de Conexión Directa JDBC PostgreSQL
         root.add(buildConnectionFormCard());
 
         // Panel de Descarga y Progreso de Migración
@@ -94,6 +114,93 @@ public class MigratorFluxView extends FluxView {
         Div container = Div.of(root.toArray(new Widget[0]));
         container.modifier(new Modifier().style("display: flex; flex-direction: column; gap: 1.4rem; padding-bottom: 2rem;"));
         return container;
+    }
+
+    private Widget buildSqlScriptUploadCard() {
+        Header cardTitle = Header.of(3, "📄 Migrar desde Script SQL de PostgreSQL (.sql)");
+        cardTitle.modifier(new Modifier().style("margin: 0 0 0.4rem 0; font-size: 1.15rem; font-weight: 700; color: var(--text-main);"));
+
+        Paragraph hint = Paragraph.of("Suba un archivo .sql (DDL CREATE TABLE, ALTER TABLE, CREATE INDEX e INSERT/COPY) o pegue el contenido SQL. JettraStore analizará las tablas y creará la base de datos, buckets, índices y registros automáticamente.");
+        hint.modifier(new Modifier().style("color: var(--text-muted); font-size: 0.85rem; margin: 0 0 1rem 0;"));
+
+        List<Widget> children = new ArrayList<>();
+        children.add(cardTitle);
+        children.add(hint);
+
+        if (loadedSqlName != null && !loadedSqlName.isBlank()) {
+            Badge loadedBadge = Badge.of("📎 Script cargado en memoria: " + loadedSqlName);
+            loadedBadge.modifier(new Modifier().style("display: inline-block; margin-bottom: 0.85rem; background: rgba(16, 185, 129, 0.16); border: 1px solid #10b981; color: #34d399; padding: 0.35rem 0.75rem; border-radius: 6px; font-weight: 700; font-size: 0.82rem;"));
+            children.add(loadedBadge);
+        }
+
+        FileUpload sqlUpload = FileUpload.file("sql_file", "Seleccionar Script SQL (.sql)", ".sql,.txt");
+
+        String targetDbDefault = (config.getTargetDatabase() != null && !config.getTargetDatabase().isBlank())
+                ? config.getTargetDatabase() : "";
+        Div colTargetDb = FluxUi.fieldColumn("Base de Datos Destino en JettraStore (opcional)",
+                FluxUi.textInput("targetDatabase", targetDbDefault, "Auto-detectar del script o nombre archivo", false), null);
+        Div colTargetEngine = FluxUi.fieldColumn("Motor Destino JettraStore",
+                FluxUi.dropdown("targetEngine", List.of("DOCUMENT", "JAVA_RECORD"), config.getTargetEngine()), null);
+        Div colPkg = FluxUi.fieldColumn("Paquete Java Backend (.zip)",
+                FluxUi.textInput("backendPackageName", config.getBackendPackageName(), "com.example.jettra.backend", false), null);
+
+        Div uploadRow = Div.of(
+                Div.of(sqlUpload),
+                colTargetDb,
+                colTargetEngine,
+                colPkg
+        );
+        uploadRow.modifier(new Modifier().style("display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; margin-bottom: 1rem; align-items: end;"));
+
+        String previewVal = (loadedSqlContent != null && !loadedSqlContent.isBlank()) ? loadedSqlContent : "";
+        TextArea sqlTextArea = FluxUi.textArea("sql_content", previewVal, 6, false,
+                "width: 100%; box-sizing: border-box;");
+        sqlTextArea.modifier(new Modifier().attribute("placeholder",
+                "-- Opcional: pegue aquí su script SQL si no adjunta archivo...\nCREATE TABLE clientes (id SERIAL PRIMARY KEY, nombre VARCHAR(120) NOT NULL, saldo NUMERIC(12,2));"));
+        Div sqlEditorCol = FluxUi.fieldColumn("Contenido SQL (opcional si adjunta archivo .sql)", sqlTextArea, "margin-bottom: 1rem;");
+
+        TextInput backendCheck = FluxUi.textInput("generateBackend", config.isGenerateBackend() ? "true" : "false", "", false);
+        backendCheck.modifier(new Modifier().attribute("type", "checkbox").style("margin-left: 0.5rem;"));
+        Div checkBackend = Div.of(Text.of("📦 Generar Backend Java 25+ (.zip)"), backendCheck);
+        checkBackend.modifier(new Modifier().style("display: flex; align-items: center; font-size: 0.88rem; font-weight: 600; margin-bottom: 0.9rem;"));
+
+        Button btnAnalyzeSql = Button.of("🔍 Analizar Script SQL");
+        btnAnalyzeSql.modifier(new Modifier()
+                .cssClass("app-btn-secondary")
+                .attribute("type", "submit")
+                .attribute("name", "action")
+                .attribute("value", "analyze_sql")
+                .style("padding: 0.72rem 1.3rem; font-size: 0.92rem; font-weight: 700; cursor: pointer; background: #0284c7; color: white; border: none; border-radius: 6px;"));
+
+        Button btnMigrateSql = Button.of("🚀 Analizar y Crear Base de Datos en JettraStore");
+        btnMigrateSql.modifier(new Modifier()
+                .cssClass("app-btn-primary")
+                .attribute("type", "submit")
+                .attribute("name", "action")
+                .attribute("value", "migrate_sql")
+                .style("padding: 0.72rem 1.5rem; font-size: 0.92rem; font-weight: 700; cursor: pointer; background: #4f46e5; color: white; border: none; border-radius: 6px;"));
+
+        Button btnDryRunSql = Button.of("🧪 Simular Script SQL (Dry-Run)");
+        btnDryRunSql.modifier(new Modifier()
+                .cssClass("app-btn-secondary")
+                .attribute("type", "submit")
+                .attribute("name", "action")
+                .attribute("value", "dry_run_sql")
+                .style("padding: 0.72rem 1.2rem; font-size: 0.92rem; font-weight: 600; cursor: pointer; border-radius: 6px;"));
+
+        Div buttonsRow = Div.of(btnAnalyzeSql, btnMigrateSql, btnDryRunSql);
+        buttonsRow.modifier(new Modifier().style("display: flex; gap: 0.85rem; flex-wrap: wrap; align-items: center; padding-top: 0.5rem; border-top: 1px solid var(--border-color);"));
+
+        Form sqlForm = Form.of(uploadRow, sqlEditorCol, checkBackend, buttonsRow)
+                .action("/migrator")
+                .method("POST");
+        sqlForm.modifier(new Modifier().attribute("enctype", "multipart/form-data"));
+
+        children.add(sqlForm);
+
+        Div card = Div.of(children.toArray(new Widget[0]));
+        card.modifier(new Modifier().cssClass("ui-card").style("border-left: 4px solid #4f46e5;"));
+        return card;
     }
 
     private Widget buildConnectionFormCard() {
@@ -313,7 +420,36 @@ public class MigratorFluxView extends FluxView {
 
     private Widget buildIntrospectionCard() {
         Header title = Header.of(3, "🗂️ Estructura y Mapeo de Tablas PostgreSQL a JettraStore");
-        title.modifier(new Modifier().style("margin: 0 0 1rem 0; font-size: 1.15rem; font-weight: 700;"));
+        title.modifier(new Modifier().style("margin: 0 0 0.75rem 0; font-size: 1.15rem; font-weight: 700;"));
+
+        List<Widget> headerExtras = new ArrayList<>();
+        headerExtras.add(title);
+
+        if (loadedSqlContent != null && !loadedSqlContent.isBlank()) {
+            String targetDb = (config.getTargetDatabase() != null && !config.getTargetDatabase().isBlank())
+                    ? config.getTargetDatabase()
+                    : introspection.getDatabase();
+            Form quickCreateForm = Form.of(
+                    FluxUi.hidden("action", "migrate_sql"),
+                    FluxUi.hidden("targetDatabase", targetDb),
+                    FluxUi.hidden("targetEngine", config.getTargetEngine()),
+                    FluxUi.hidden("backendPackageName", config.getBackendPackageName()),
+                    FluxUi.hidden("generateBackend", String.valueOf(config.isGenerateBackend())),
+                    FluxUi.submitButton("🚀 Crear Base de Datos '" + targetDb + "' en JettraStore ahora",
+                            "app-btn-primary",
+                            "padding: 0.65rem 1.25rem; font-size: 0.9rem; font-weight: 700; background: #10b981; border: none; color: white; border-radius: 6px; cursor: pointer;")
+            ).action("/migrator").method("POST");
+
+            Div quickBar = Div.of(
+                    Badge.of("📄 Origen: " + (loadedSqlName != null ? loadedSqlName : "Script SQL")
+                            + " • " + introspection.getTables().size() + " tabla(s) • "
+                            + introspection.getTotalRows() + " registro(s) listos")
+                            .modifier(new Modifier().style("background: rgba(2,132,199,0.18); border: 1px solid #0284c7; color: #38bdf8; padding: 0.4rem 0.8rem; border-radius: 6px; font-weight: 700; font-size: 0.82rem;")),
+                    quickCreateForm
+            );
+            quickBar.modifier(new Modifier().style("display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.8rem; padding: 0.8rem 1rem; margin-bottom: 1rem; background: var(--bg-hover); border-radius: 8px; border: 1px solid var(--border-color);"));
+            headerExtras.add(quickBar);
+        }
 
         List<Widget> tableCards = new ArrayList<>();
         for (PostgresTableMeta table : introspection.getTables()) {
@@ -324,7 +460,8 @@ public class MigratorFluxView extends FluxView {
         Div tablesContainer = Div.of(tableCards.toArray(new Widget[0]));
         tablesContainer.modifier(new Modifier().style("display: flex; flex-direction: column; gap: 1rem;"));
 
-        Div card = Div.of(title, tablesContainer);
+        headerExtras.add(tablesContainer);
+        Div card = Div.of(headerExtras.toArray(new Widget[0]));
         card.modifier(new Modifier().cssClass("ui-card"));
         return card;
     }
@@ -333,12 +470,11 @@ public class MigratorFluxView extends FluxView {
         Header tblHeader = Header.of(4, "📋 Tabla: " + table.getTableName() + " ➔ Record: " + table.getJavaClassName());
         tblHeader.modifier(new Modifier().style("margin: 0 0 0.5rem 0; font-size: 1rem; font-weight: 700; color: #0284c7;"));
 
-        Paragraph summary = Paragraph.of(table.getRowCount() + " registros estimados | " + table.getColumns().size() + " columnas | " + table.getIndexes().size() + " índices");
+        Paragraph summary = Paragraph.of(table.getRowCount() + " registros detectados | " + table.getColumns().size() + " columnas | " + table.getIndexes().size() + " índices");
         summary.modifier(new Modifier().style("margin: 0 0 0.8rem 0; font-size: 0.84rem; color: var(--text-muted);"));
 
         // Tabla de Columnas
         List<Widget> rows = new ArrayList<>();
-        // Header row
         Div thRow = Div.of(
                 Div.of(Text.of("Columna")).modifier(new Modifier().style("font-weight: 700;")),
                 Div.of(Text.of("Tipo PostgreSQL")).modifier(new Modifier().style("font-weight: 700;")),

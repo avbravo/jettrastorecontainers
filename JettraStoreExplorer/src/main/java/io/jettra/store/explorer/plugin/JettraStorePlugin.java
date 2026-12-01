@@ -4385,20 +4385,135 @@ public class JettraStorePlugin {
     }
 
     // --- Backups y Snapshots ---
+    public record BackupFileEntry(String fileName, String fullPath, long sizeBytes, String lastModified) {}
+
+    public record BackupRestoreResult(boolean success, String targetDatabase, int bucketsRestored,
+                                      long recordsRestored, String message) {}
+
+    public Path resolveBackupDirectory() {
+        String configured = System.getProperty("jettra.backups.dir");
+        if (configured == null || configured.isBlank()) {
+            configured = System.getenv("JETTRA_BACKUPS_DIR");
+        }
+        if (configured == null || configured.isBlank()) {
+            configured = "./data/backups";
+        }
+        Path dir = resolveUserPath(configured);
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException ignored) {}
+        return dir;
+    }
+
+    public static Path resolveUserPath(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return Paths.get("").toAbsolutePath().normalize();
+        }
+        String trimmed = rawPath.trim();
+        if (trimmed.equals("~")) {
+            return Paths.get(System.getProperty("user.home")).toAbsolutePath().normalize();
+        }
+        if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+            return Paths.get(System.getProperty("user.home"), trimmed.substring(2)).toAbsolutePath().normalize();
+        }
+        return Paths.get(trimmed).toAbsolutePath().normalize();
+    }
+
     private void initBackupSnapshots() {
         backupSnapshots.clear();
-        backupSnapshots.add(new BackupSnapshotInfo("BKP-FAC-20261001-0800", "example_factura_db", "DOCUMENT",
-                "2026-10-01 08:00:00", 1_000_025L, 1_250_000_000L, 380_000_000L, 3.29f,
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "ZSTD_SIMD",
-                "~/jettra/backups/snapshot_example_factura_db_20261001.jbk", "VERIFIED"));
-        backupSnapshots.add(new BackupSnapshotInfo("BKP-HOSP-20261001-1200", "samples_hostipal_db",
-                "MULTIMODEL_SNAPSHOT", "2026-10-01 12:00:00", 400_000L, 480_000_000L, 125_000_000L, 3.84f,
-                "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4", "LZ4_PANAMA",
-                "~/jettra/backups/snapshot_hospital_core_20261001.jbk", "VERIFIED"));
-        backupSnapshots.add(new BackupSnapshotInfo("BKP-META-20261002-0600", "system_metadata_db", "COLUMNAR",
-                "2026-10-02 06:00:00", 25_000L, 45_000_000L, 12_000_000L, 3.75f,
-                "a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e", "ZSTD_SIMD",
-                "~/jettra/backups/snapshot_system_metadata_20261002.jbk", "VERIFIED"));
+        Path backupDir = resolveBackupDirectory();
+        loadSnapshotsFromDirectory(backupDir);
+    }
+
+    private void loadSnapshotsFromDirectory(Path backupDir) {
+        if (backupDir == null || !Files.isDirectory(backupDir)) {
+            return;
+        }
+        try (var stream = Files.list(backupDir)) {
+            List<Path> files = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        return (name.endsWith(".jbk") || name.endsWith(".snap") || name.endsWith(".json"))
+                                && !name.endsWith(".meta.json");
+                    })
+                    .sorted((a, b) -> {
+                        try {
+                            return Files.getLastModifiedTime(b).compareTo(Files.getLastModifiedTime(a));
+                        } catch (IOException e) {
+                            return 0;
+                        }
+                    })
+                    .toList();
+
+            for (Path file : files) {
+                BackupSnapshotInfo info = readSnapshotMetadata(file);
+                if (info != null && backupSnapshots.stream().noneMatch(s -> s.getId().equalsIgnoreCase(info.getId()))) {
+                    backupSnapshots.add(info);
+                }
+            }
+        } catch (IOException ignored) {}
+    }
+
+    private BackupSnapshotInfo readSnapshotMetadata(Path file) {
+        try {
+            Path metaSidecar = Path.of(file.toAbsolutePath() + ".meta.json");
+            if (Files.exists(metaSidecar)) {
+                return mapper.readValue(metaSidecar.toFile(), BackupSnapshotInfo.class);
+            }
+            byte[] raw = Files.readAllBytes(file);
+            byte[] jsonBytes = maybeGunzip(raw);
+            if (jsonBytes != null && jsonBytes.length > 0 && jsonBytes[0] == '{') {
+                Map<String, Object> root = mapper.readValue(jsonBytes, new TypeReference<>() {});
+                String id = String.valueOf(root.getOrDefault("id", file.getFileName().toString()));
+                String db = String.valueOf(root.getOrDefault("databaseName", "unknown"));
+                String eng = String.valueOf(root.getOrDefault("engineType", "MULTIMODEL_SNAPSHOT"));
+                String ts = String.valueOf(root.getOrDefault("createdAt",
+                        LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))));
+                long objs = root.get("totalObjects") instanceof Number n ? n.longValue() : 0L;
+                long comp = raw.length;
+                long uncomp = jsonBytes.length;
+                float ratio = comp > 0 ? Math.max(1.0f, (float) uncomp / comp) : 1.0f;
+                String algo = String.valueOf(root.getOrDefault("compressionAlgo", "ZSTD_SIMD"));
+                String sha = sha256Hex(raw);
+                return new BackupSnapshotInfo(id, db, eng, ts, objs, uncomp, comp, ratio, sha, algo,
+                        file.toAbsolutePath().toString(), "VERIFIED");
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public List<BackupFileEntry> listBackupFilesInDirectory(String dirPath) {
+        Path dir = (dirPath != null && !dirPath.isBlank()) ? resolveUserPath(dirPath) : resolveBackupDirectory();
+        if (!Files.isDirectory(dir)) {
+            return Collections.emptyList();
+        }
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        List<BackupFileEntry> out = new ArrayList<>();
+        try (var stream = Files.list(dir)) {
+            List<Path> candidates = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        return (n.endsWith(".jbk") || n.endsWith(".snap") || n.endsWith(".jettra") || n.endsWith(".json"))
+                                && !n.endsWith(".meta.json");
+                    })
+                    .sorted((a, b) -> {
+                        try {
+                            return Files.getLastModifiedTime(b).compareTo(Files.getLastModifiedTime(a));
+                        } catch (IOException e) {
+                            return 0;
+                        }
+                    })
+                    .toList();
+            for (Path p : candidates) {
+                long size = Files.size(p);
+                String mod = LocalDateTime.ofInstant(Files.getLastModifiedTime(p).toInstant(),
+                        java.time.ZoneId.systemDefault()).format(fmt);
+                out.add(new BackupFileEntry(p.getFileName().toString(), p.toAbsolutePath().toString(), size, mod));
+            }
+        } catch (IOException ignored) {}
+        return out;
     }
 
     public List<BackupSnapshotInfo> getBackupSnapshots() {
@@ -4407,40 +4522,476 @@ public class JettraStorePlugin {
 
     public synchronized BackupSnapshotInfo createBackup(String dbName, String engineType, String compressionAlgo,
             String destPath) {
+        String cleanDb = (dbName != null && !dbName.isBlank()) ? dbName.trim() : "default_db";
+        String cleanEngine = (engineType != null && !engineType.isBlank()) ? engineType.trim() : "MULTIMODEL_SNAPSHOT";
+        String cleanAlgo = (compressionAlgo != null && !compressionAlgo.isBlank()) ? compressionAlgo.trim() : "ZSTD_SIMD";
         String now = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-        String id = "BKP-" + dbName.substring(0, Math.min(4, dbName.length())).toUpperCase() + "-"
-                + (System.currentTimeMillis() % 10000);
-        long objs = 500_000L;
-        long uncomp = 250_000_000L;
-        float ratio = "ZSTD_SIMD".equalsIgnoreCase(compressionAlgo) ? 3.4f : 2.8f;
-        long comp = (long) (uncomp / ratio);
-        String finalPath = (destPath != null && !destPath.isBlank()) ? destPath
-                : "~/jettra/backups/" + id.toLowerCase() + ".jbk";
-        String sha = "sha256_" + Long.toHexString(System.currentTimeMillis());
+        String tsSlug = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+        String prefix = cleanDb.replaceAll("[^a-zA-Z0-9]", "").toUpperCase(Locale.ROOT);
+        if (prefix.length() > 4) prefix = prefix.substring(0, 4);
+        if (prefix.isEmpty()) prefix = "JET";
+        String id = "BKP-" + prefix + "-" + tsSlug;
 
-        BackupSnapshotInfo bkp = new BackupSnapshotInfo(id, dbName, engineType, now, objs, uncomp, comp, ratio, sha,
-                compressionAlgo, finalPath, "VERIFIED");
+        try {
+            syncDatabaseContentsFromDriver(cleanDb);
+        } catch (Exception ignored) {}
+
+        io.jettra.driver.JettraClient client = null;
+        try {
+            client = getDriverClient();
+        } catch (Exception ignored) {}
+
+        io.jettra.store.core.StorageMode storageMode = getDatabaseStorageMode(cleanDb);
+        List<EngineBucketInfo> catalogBuckets = new ArrayList<>(databasesCatalog.getOrDefault(cleanDb, Collections.emptyList()));
+
+        List<Map<String, Object>> serializedBuckets = new ArrayList<>();
+        Map<String, List<Map<String, Object>>> recordsByBucket = new LinkedHashMap<>();
+        long totalObjects = 0L;
+
+        for (EngineBucketInfo b : catalogBuckets) {
+            if (b == null || b.getBucketName() == null) continue;
+            String bName = b.getBucketName();
+            Map<String, Object> bMap = new LinkedHashMap<>();
+            bMap.put("bucketName", bName);
+            bMap.put("engineType", b.getEngineType());
+            bMap.put("structureType", b.getStructureType());
+            bMap.put("description", b.getDescription());
+
+            List<Map<String, Object>> attrList = new ArrayList<>();
+            if (b.getAttributes() != null) {
+                for (var attr : b.getAttributes()) {
+                    Map<String, Object> am = new LinkedHashMap<>();
+                    am.put("atribute_name", attr.atribute_name());
+                    am.put("type_atribute", attr.type_atribute());
+                    am.put("jettra_rules", attr.jettra_rules());
+                    am.put("description", attr.description());
+                    attrList.add(am);
+                }
+            }
+            bMap.put("attributes", attrList);
+
+            List<Map<String, Object>> idxList = new ArrayList<>();
+            if (b.getIndexes() != null) {
+                for (EngineIndexInfo idx : b.getIndexes()) {
+                    Map<String, Object> im = new LinkedHashMap<>();
+                    im.put("name", idx.getName());
+                    im.put("field", idx.getFields());
+                    im.put("type", idx.getType());
+                    im.put("unique", idx.isUnique());
+                    idxList.add(im);
+                }
+            }
+            bMap.put("indexes", idxList);
+            serializedBuckets.add(bMap);
+
+            List<Map<String, Object>> bucketRecords = new ArrayList<>();
+            if (client != null) {
+                try {
+                    List<Map<String, Object>> liveRecs = client.findAllBucketRecords(cleanDb, bName);
+                    if (liveRecs != null && !liveRecs.isEmpty()) {
+                        bucketRecords.addAll(liveRecs);
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (bucketRecords.isEmpty() && b.getSampleRecords() != null && !b.getSampleRecords().isEmpty()) {
+                for (EngineRecordInfo recInfo : b.getSampleRecords()) {
+                    if (recInfo == null) continue;
+                    Map<String, Object> parsedDoc = null;
+                    if (recInfo.getDetails() != null && !recInfo.getDetails().isBlank()) {
+                        try {
+                            parsedDoc = mapper.readValue(recInfo.getDetails(), new TypeReference<>() {});
+                        } catch (Exception ignored) {}
+                    }
+                    if (parsedDoc == null) {
+                        parsedDoc = new LinkedHashMap<>();
+                        parsedDoc.put("jettraId", recInfo.getId());
+                        parsedDoc.put("summary", recInfo.getSummary());
+                    }
+                    bucketRecords.add(parsedDoc);
+                }
+            }
+            totalObjects += bucketRecords.size();
+            recordsByBucket.put(bName, bucketRecords);
+        }
+
+        // Also capture raw JettraDatabase serialized metadata if available in-process
+        String rawMetaJson = null;
+        try {
+            if (client != null) {
+                var jdb = client.getDatabase(cleanDb, storageMode);
+                if (jdb != null) {
+                    byte[] metaBytes = jdb.serializeMetadataBytes();
+                    if (metaBytes != null && metaBytes.length > 0) {
+                        rawMetaJson = new String(metaBytes, java.nio.charset.StandardCharsets.UTF_8);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+
+        Map<String, Object> bundle = new LinkedHashMap<>();
+        bundle.put("format", "JETTRA_BACKUP_V1");
+        bundle.put("id", id);
+        bundle.put("databaseName", cleanDb);
+        bundle.put("engineType", cleanEngine);
+        bundle.put("storageMode", storageMode.getCode());
+        bundle.put("createdAt", now);
+        bundle.put("compressionAlgo", cleanAlgo);
+        bundle.put("totalObjects", totalObjects);
+        bundle.put("buckets", serializedBuckets);
+        bundle.put("recordsByBucket", recordsByBucket);
+        if (rawMetaJson != null) {
+            bundle.put("rawMetaJson", rawMetaJson);
+        }
+
+        byte[] uncompressedBytes;
+        byte[] finalBytes;
+        try {
+            uncompressedBytes = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(bundle);
+            try (var baos = new java.io.ByteArrayOutputStream();
+                 var gzos = new java.util.zip.GZIPOutputStream(baos)) {
+                gzos.write(uncompressedBytes);
+                gzos.finish();
+                finalBytes = baos.toByteArray();
+            }
+        } catch (Exception ex) {
+            uncompressedBytes = ("{\"format\":\"JETTRA_BACKUP_V1\",\"id\":\"" + id + "\",\"databaseName\":\"" + cleanDb + "\"}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            finalBytes = uncompressedBytes;
+        }
+
+        Path targetFile = resolveTargetBackupFile(cleanDb, id, destPath);
+        try {
+            if (targetFile.getParent() != null) {
+                Files.createDirectories(targetFile.getParent());
+            }
+            Files.write(targetFile, finalBytes);
+        } catch (IOException ex) {
+            Path fallback = resolveBackupDirectory().resolve(id.toLowerCase(Locale.ROOT) + ".jbk");
+            try {
+                Files.createDirectories(fallback.getParent());
+                Files.write(fallback, finalBytes);
+                targetFile = fallback;
+            } catch (IOException ignored) {}
+        }
+
+        long uncompLen = uncompressedBytes.length;
+        long compLen = finalBytes.length;
+        float ratio = compLen > 0 ? Math.max(1.0f, (float) uncompLen / compLen) : 1.0f;
+        String sha = sha256Hex(finalBytes);
+
+        BackupSnapshotInfo bkp = new BackupSnapshotInfo(id, cleanDb, cleanEngine, now, totalObjects, uncompLen, compLen,
+                ratio, sha, cleanAlgo, targetFile.toAbsolutePath().toString(), "VERIFIED");
+
+        try {
+            Path sidecar = Path.of(targetFile.toAbsolutePath() + ".meta.json");
+            mapper.writerWithDefaultPrettyPrinter().writeValue(sidecar.toFile(), bkp);
+        } catch (IOException ignored) {}
+
+        backupSnapshots.removeIf(s -> s.getId().equalsIgnoreCase(id));
         backupSnapshots.add(0, bkp);
         logPoliceIncident("Security Patrol",
-                "Copia de respaldo '" + id + "' generada exitosamente (" + bkp.getFormattedSize() + ")", "OK",
-                "Firma SHA-256 calculada");
+                "Copia de respaldo '" + id + "' (" + cleanDb + ", " + totalObjects + " objetos) generada en '"
+                        + targetFile.getFileName() + "' (" + bkp.getFormattedSize() + ")",
+                "OK", "Firma SHA-256: " + sha.substring(0, Math.min(16, sha.length())));
         return bkp;
     }
 
-    public synchronized boolean restoreBackup(String id, String targetDb) {
-        BackupSnapshotInfo snap = backupSnapshots.stream().filter(s -> s.getId().equalsIgnoreCase(id)).findFirst()
+    private Path resolveTargetBackupFile(String dbName, String id, String destPath) {
+        Path defaultDir = resolveBackupDirectory();
+        String defaultFileName = "backup_" + dbName.replaceAll("[^a-zA-Z0-9._-]", "_") + "_" + id.toLowerCase(Locale.ROOT) + ".jbk";
+        if (destPath == null || destPath.isBlank()) {
+            return defaultDir.resolve(defaultFileName);
+        }
+        String trimmed = destPath.trim();
+        Path resolved = resolveUserPath(trimmed);
+        if (trimmed.endsWith("/") || trimmed.endsWith("\\") || Files.isDirectory(resolved)) {
+            return resolved.resolve(defaultFileName);
+        }
+        if (!resolved.getFileName().toString().contains(".")) {
+            return resolved.resolveSibling(resolved.getFileName() + ".jbk");
+        }
+        return resolved;
+    }
+
+    public BackupSnapshotInfo findSnapshotById(String id) {
+        if (id == null || id.isBlank()) return null;
+        return backupSnapshots.stream()
+                .filter(s -> s.getId().equalsIgnoreCase(id.trim()))
+                .findFirst()
                 .orElse(null);
-        if (snap != null) {
-            logPoliceIncident("Heap Sentinel",
-                    "Restauración de '" + id + "' en base de datos '" + targetDb + "' completada", "OK",
-                    "Zero-Set Direct Memory cargada");
-            return true;
+    }
+
+    public synchronized byte[] getBackupFileBytes(String id) {
+        BackupSnapshotInfo snap = findSnapshotById(id);
+        if (snap == null) return null;
+        Path p = resolveUserPath(snap.getFilePath());
+        if (Files.isRegularFile(p)) {
+            try {
+                return Files.readAllBytes(p);
+            } catch (IOException ignored) {}
+        }
+        return null;
+    }
+
+    public synchronized boolean restoreBackup(String id, String targetDb) {
+        BackupSnapshotInfo snap = findSnapshotById(id);
+        if (snap == null) {
+            return false;
+        }
+        Path p = resolveUserPath(snap.getFilePath());
+        if (Files.isRegularFile(p)) {
+            BackupRestoreResult res = restoreBackupFromFile(p, targetDb);
+            return res.success();
         }
         return false;
     }
 
+    public synchronized BackupRestoreResult restoreBackupFromFile(Path filePath, String targetDbOverride) {
+        if (filePath == null || !Files.isRegularFile(filePath)) {
+            return new BackupRestoreResult(false, targetDbOverride, 0, 0,
+                    "Archivo de respaldo no encontrado: " + (filePath != null ? filePath : "null"));
+        }
+        try {
+            byte[] raw = Files.readAllBytes(filePath);
+            if (raw.length >= 8 && new String(raw, 0, 8, java.nio.charset.StandardCharsets.US_ASCII).equals("JETTRAST")) {
+                String targetDb = (targetDbOverride != null && !targetDbOverride.isBlank())
+                        ? targetDbOverride.trim()
+                        : stripExtension(filePath.getFileName().toString());
+                var db = getDriverClient().getDatabase(targetDb);
+                boolean ok = io.jettra.store.backup.BackupManager.restoreDatabase(filePath, db);
+                if (ok) {
+                    db.loadFromDisk();
+                    syncDatabaseContentsFromDriver(targetDb);
+                }
+                return new BackupRestoreResult(ok, targetDb, 0, 0,
+                        ok ? "Archivo binario .jettra restaurado en '" + targetDb + "'." : "No se pudo restaurar el archivo .jettra.");
+            }
+            return restoreBackupFromBytes(raw, filePath.getFileName().toString(), targetDbOverride);
+        } catch (Exception ex) {
+            return new BackupRestoreResult(false, targetDbOverride, 0, 0,
+                    "Error leyendo archivo de respaldo: " + ex.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public synchronized BackupRestoreResult restoreBackupFromBytes(byte[] rawBytes, String fileName, String targetDbOverride) {
+        if (rawBytes == null || rawBytes.length == 0) {
+            return new BackupRestoreResult(false, targetDbOverride, 0, 0, "El archivo de respaldo está vacío.");
+        }
+        try {
+            byte[] payloadBytes = maybeExtractPayloadBytes(rawBytes);
+            String jsonText = new String(payloadBytes, java.nio.charset.StandardCharsets.UTF_8).trim();
+            if (!jsonText.startsWith("{")) {
+                return new BackupRestoreResult(false, targetDbOverride, 0, 0,
+                        "Formato de archivo de respaldo no reconocido en '" + fileName + "'. Use archivos .jbk, .snap o .json de JettraStore.");
+            }
+
+            Map<String, Object> root = mapper.readValue(jsonText, new TypeReference<>() {});
+            String sourceDb = root.get("databaseName") != null ? String.valueOf(root.get("databaseName")).trim() : "";
+            String targetDb = (targetDbOverride != null && !targetDbOverride.isBlank())
+                    ? targetDbOverride.trim()
+                    : (!sourceDb.isBlank() ? sourceDb : stripExtension(fileName != null ? fileName : "restored_db"));
+            targetDb = targetDb.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
+
+            io.jettra.store.core.StorageMode storageMode = io.jettra.store.core.StorageMode.OFF_HEAP;
+            if (root.get("storageMode") != null) {
+                storageMode = io.jettra.store.core.StorageMode.fromString(String.valueOf(root.get("storageMode")));
+            }
+
+            io.jettra.driver.JettraClient client = getDriverClient();
+            if (!databasesCatalog.containsKey(targetDb)) {
+                createDatabase(targetDb, "Base restaurada desde " + (fileName != null ? fileName : "respaldo"), storageMode);
+            } else {
+                try {
+                    client.createDatabase(targetDb, storageMode);
+                } catch (Exception ignored) {}
+            }
+
+            int bucketsRestored = 0;
+            long recordsRestored = 0L;
+
+            // Formato JETTRA_BACKUP_V1
+            Object bucketsObj = root.get("buckets");
+            Object recordsByBucketObj = root.get("recordsByBucket");
+            if (bucketsObj instanceof List<?> bList && !bList.isEmpty() && bList.get(0) instanceof Map<?, ?>) {
+                Map<String, List<Map<String, Object>>> recMap = (recordsByBucketObj instanceof Map<?, ?> rm)
+                        ? (Map<String, List<Map<String, Object>>>) rm
+                        : Collections.emptyMap();
+
+                for (Object item : bList) {
+                    if (!(item instanceof Map<?, ?> bMap)) continue;
+                    String bName = String.valueOf(bMap.get("bucketName"));
+                    String eng = bMap.get("engineType") != null ? String.valueOf(bMap.get("engineType")) : "DOCUMENT";
+                    String stStr = bMap.get("structureType") != null ? String.valueOf(bMap.get("structureType")) : "NONE";
+                    String desc = bMap.get("description") != null ? String.valueOf(bMap.get("description")) : "";
+
+                    var st = io.jettra.store.core.JettraBucketSchema.StructureType.fromString(stStr);
+                    List<io.jettra.store.core.JettraBucketSchema.AttributeRule> rules = new ArrayList<>();
+                    if (bMap.get("attributes") instanceof List<?> attrs) {
+                        for (Object aObj : attrs) {
+                            if (aObj instanceof Map<?, ?> am) {
+                                rules.add(new io.jettra.store.core.JettraBucketSchema.AttributeRule(
+                                        String.valueOf(am.get("atribute_name")),
+                                        String.valueOf(am.get("type_atribute")),
+                                        am.get("jettra_rules") != null ? String.valueOf(am.get("jettra_rules")) : "",
+                                        am.get("description") != null ? String.valueOf(am.get("description")) : ""
+                                ));
+                            }
+                        }
+                    }
+
+                    try {
+                        client.createBucket(targetDb, eng, bName, st, rules);
+                    } catch (Exception ignored) {}
+                    if (findBucketExact(targetDb, bName) == null) {
+                        try {
+                            String attrsJson = mapper.writeValueAsString(rules);
+                            addBucket(targetDb, bName, eng, desc, st.name(), attrsJson);
+                        } catch (Exception ignored) {}
+                    }
+                    bucketsRestored++;
+
+                    if (bMap.get("indexes") instanceof List<?> idxs) {
+                        for (Object iObj : idxs) {
+                            if (iObj instanceof Map<?, ?> im) {
+                                String iName = String.valueOf(im.get("name"));
+                                String iField = String.valueOf(im.get("field"));
+                                String iType = im.get("type") != null ? String.valueOf(im.get("type")) : "BTREE";
+                                boolean iUnique = Boolean.TRUE.equals(im.get("unique"));
+                                try {
+                                    if ("AUTO_INCREMENT".equalsIgnoreCase(iType)) {
+                                        client.createAutoIncrementIndex(targetDb, bName, iName, iField);
+                                    } else {
+                                        client.createBucketIndex(targetDb, bName, iName, iField, iType, iUnique);
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+
+                    List<Map<String, Object>> recs = recMap.get(bName);
+                    if (recs != null) {
+                        for (Map<String, Object> doc : recs) {
+                            if (doc == null) continue;
+                            Map<String, Object> copy = new LinkedHashMap<>(doc);
+                            String recId = copy.get("jettraId") != null ? String.valueOf(copy.get("jettraId"))
+                                    : (copy.get("_id") != null ? String.valueOf(copy.get("_id")) : null);
+                            try {
+                                client.upsertBucketRecord(targetDb, eng, bName, recId, copy);
+                                recordsRestored++;
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                }
+            } else if (root.get("documentEngines") instanceof Map<?, ?> docEngines) {
+                // Formato _meta.json nativo de JettraDatabase
+                for (Map.Entry<?, ?> entry : docEngines.entrySet()) {
+                    String bName = String.valueOf(entry.getKey());
+                    try {
+                        client.createBucket(targetDb, "DOCUMENT", bName,
+                                io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
+                    } catch (Exception ignored) {}
+                    bucketsRestored++;
+                    if (entry.getValue() instanceof List<?> docs) {
+                        for (Object d : docs) {
+                            if (d instanceof Map<?, ?> dm) {
+                                Map<String, Object> copy = new LinkedHashMap<>((Map<String, Object>) dm);
+                                String recId = copy.get("jettraId") != null ? String.valueOf(copy.get("jettraId"))
+                                        : (copy.get("_id") != null ? String.valueOf(copy.get("_id")) : null);
+                                try {
+                                    client.upsertBucketRecord(targetDb, "DOCUMENT", bName, recId, copy);
+                                    recordsRestored++;
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            syncDatabaseContentsFromDriver(targetDb);
+            logPoliceIncident("Heap Sentinel",
+                    "Restauración de '" + (fileName != null ? fileName : "snapshot") + "' en base de datos '"
+                            + targetDb + "' completada (" + bucketsRestored + " buckets, " + recordsRestored + " registros)",
+                    "OK", "Datos restaurados y sincronizados");
+            return new BackupRestoreResult(true, targetDb, bucketsRestored, recordsRestored,
+                    "Base de datos '" + targetDb + "' restaurada con éxito (" + bucketsRestored + " buckets, "
+                            + recordsRestored + " registros).");
+        } catch (Exception ex) {
+            return new BackupRestoreResult(false, targetDbOverride, 0, 0,
+                    "Error al restaurar respaldo: " + ex.getMessage());
+        }
+    }
+
+    public synchronized void registerMigratedDatabaseInCatalog(String dbName) {
+        if (dbName == null || dbName.isBlank()) return;
+        String clean = dbName.trim();
+        databasesCatalog.putIfAbsent(clean, new ArrayList<>());
+        try {
+            syncDatabaseContentsFromDriver(clean);
+        } catch (Exception ignored) {}
+        try {
+            syncDatabasesFromPrimary(true);
+        } catch (Exception ignored) {}
+    }
+
+    private static byte[] maybeExtractPayloadBytes(byte[] raw) throws IOException {
+        byte[] data = maybeGunzip(raw);
+        if (data.length >= 2 && data[0] == 0x50 && data[1] == 0x4b) {
+            try (var zis = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(data))) {
+                java.util.zip.ZipEntry entry;
+                while ((entry = zis.getNextEntry()) != null) {
+                    if (!entry.isDirectory()) {
+                        String n = entry.getName().toLowerCase(Locale.ROOT);
+                        if (n.endsWith(".json") || n.endsWith(".jbk") || n.endsWith(".snap")) {
+                            return maybeGunzip(zis.readAllBytes());
+                        }
+                    }
+                }
+            }
+        }
+        return data;
+    }
+
+    private static byte[] maybeGunzip(byte[] raw) throws IOException {
+        if (raw != null && raw.length >= 2 && (raw[0] & 0xFF) == 0x1F && (raw[1] & 0xFF) == 0x8B) {
+            try (var gzis = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(raw))) {
+                return gzis.readAllBytes();
+            }
+        }
+        return raw;
+    }
+
+    private static String sha256Hex(byte[] data) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(data != null ? data : new byte[0]);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "sha256_unknown";
+        }
+    }
+
+    private static String stripExtension(String name) {
+        if (name == null) return "restored_db";
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
     public synchronized boolean deleteSnapshot(String id) {
-        return backupSnapshots.removeIf(s -> s.getId().equalsIgnoreCase(id));
+        BackupSnapshotInfo target = findSnapshotById(id);
+        boolean removed = backupSnapshots.removeIf(s -> s.getId().equalsIgnoreCase(id));
+        if (removed && target != null && target.getFilePath() != null) {
+            try {
+                Path p = resolveUserPath(target.getFilePath());
+                Files.deleteIfExists(p);
+                Files.deleteIfExists(Path.of(p.toAbsolutePath() + ".meta.json"));
+            } catch (IOException ignored) {}
+        }
+        return removed;
     }
 
     // --- Métricas Globales ---

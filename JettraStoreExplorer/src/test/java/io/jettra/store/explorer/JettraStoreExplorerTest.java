@@ -351,6 +351,51 @@ public class JettraStoreExplorerTest {
                 return CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofString());
         }
 
+        private HttpResponse<byte[]> getBytes(String path) throws Exception {
+                ensureSharedServer();
+                HttpRequest req = HttpRequest.newBuilder()
+                                .uri(URI.create("http://127.0.0.1:" + sharedPort + path))
+                                .header("Cookie", getAuthCookie())
+                                .GET()
+                                .build();
+                return CLIENT.send(req, HttpResponse.BodyHandlers.ofByteArray());
+        }
+
+        private HttpResponse<String> postMultipart(String path,
+                        java.util.Map<String, String> fields,
+                        String fileFieldName,
+                        String fileName,
+                        byte[] fileBytes) throws Exception {
+                ensureSharedServer();
+                String boundary = "----JettraBoundary" + System.nanoTime();
+                var baos = new java.io.ByteArrayOutputStream();
+                for (var entry : fields.entrySet()) {
+                        baos.write(("--" + boundary + "\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        baos.write(("Content-Disposition: form-data; name=\"" + entry.getKey() + "\"\r\n\r\n")
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        baos.write((entry.getValue() != null ? entry.getValue() : "")
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        baos.write("\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                if (fileFieldName != null && fileBytes != null) {
+                        baos.write(("--" + boundary + "\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        baos.write(("Content-Disposition: form-data; name=\"" + fileFieldName + "\"; filename=\""
+                                        + fileName + "\"\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        baos.write("Content-Type: application/octet-stream\r\n\r\n"
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        baos.write(fileBytes);
+                        baos.write("\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                baos.write(("--" + boundary + "--\r\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                HttpRequest req = HttpRequest.newBuilder()
+                                .uri(URI.create("http://127.0.0.1:" + sharedPort + path))
+                                .header("Cookie", getAuthCookie())
+                                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                                .POST(HttpRequest.BodyPublishers.ofByteArray(baos.toByteArray()))
+                                .build();
+                return CLIENT.send(req, HttpResponse.BodyHandlers.ofString());
+        }
+
         // =========================================================================
         // CASOS DE PRUEBA
         // =========================================================================
@@ -2218,7 +2263,7 @@ public class JettraStoreExplorerTest {
                         JettraAssert.assertTrue(body.contains("data-requires-cluster-online=\"true\"")
                                         && body.contains("data-href=\"/databases\"")
                                         && body.contains("data-href=\"/examples\"")
-                                        && body.contains("data-href=\"/explorer\""),
+                                        && body.contains("data-href=\"/migrator\""),
                                         "Las 3 opciones deben marcarse como dependientes de nodos activos");
                         JettraAssert.assertTrue(body.contains("flux-nav-disabled")
                                         && body.contains("flux-tab-disabled")
@@ -3552,5 +3597,194 @@ public class JettraStoreExplorerTest {
                                 "Debe renderizar el esquema 'ventas_schema'");
                 JettraAssert.assertTrue(renderedView.contains("Bases en PostgreSQL"),
                                 "Debe renderizar el panel informativo de bases de datos");
+        }
+
+        @Test
+        @DisplayName("RF-51: Backup descargable (.jbk) y Restauración desde directorio y archivo subido")
+        public void testBackupDownloadAndRestoreFromDirectoryAndUpload() throws Exception {
+                ensureSharedServer();
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                java.nio.file.Path tempBackupDir = java.nio.file.Files.createTempDirectory("jettra-bkp-test-");
+                String prevBackupProp = System.getProperty("jettra.backups.dir");
+                System.setProperty("jettra.backups.dir", tempBackupDir.toAbsolutePath().toString());
+                String dbName = "bkp_verify_db";
+                String uploadedDb = "bkp_uploaded_db";
+                try {
+                        plugin.createDatabase(dbName, "Base para prueba de backup/restore");
+                        plugin.addBucket(dbName, "Clientes", "DOCUMENT", "Clientes de prueba", "DEFINED",
+                                        "[{\"atribute_name\":\"nombre\",\"type_atribute\":\"String\",\"jettra_rules\":\"NOT_NULL\",\"description\":\"Nombre\"}]");
+                        plugin.getDriverClient().upsertBucketRecord(dbName, "DOCUMENT", "Clientes", "cli-1",
+                                        new java.util.LinkedHashMap<>(java.util.Map.of("nombre", "Empresa Alpha")));
+                        plugin.syncDatabaseContentsFromDriver(dbName);
+
+                        // 1. Generar Backup en el directorio temporal
+                        String formCreate = "action=create&db_name=" + dbName
+                                        + "&algo=ZSTD_SIMD&path="
+                                        + java.net.URLEncoder.encode(tempBackupDir.toAbsolutePath().toString(),
+                                                        java.nio.charset.StandardCharsets.UTF_8);
+                        HttpResponse<String> createRes = post("/backups", formCreate);
+                        JettraAssert.assertEquals(302, createRes.statusCode(),
+                                        "POST /backups create debe redirigir con 302");
+                        String location = createRes.headers().firstValue("Location").orElse("");
+                        JettraAssert.assertTrue(location.contains("downloadId="),
+                                        "La redirección tras crear backup debe incluir downloadId para descarga directa");
+
+                        String downloadId = location.substring(location.indexOf("downloadId=") + "downloadId=".length());
+                        if (downloadId.contains("&")) {
+                                downloadId = downloadId.substring(0, downloadId.indexOf("&"));
+                        }
+                        downloadId = java.net.URLDecoder.decode(downloadId, java.nio.charset.StandardCharsets.UTF_8);
+
+                        // 2. Descargar el archivo de respaldo (.jbk)
+                        HttpResponse<byte[]> dlRes = getBytes("/backups/download?id="
+                                        + java.net.URLEncoder.encode(downloadId, java.nio.charset.StandardCharsets.UTF_8));
+                        JettraAssert.assertEquals(200, dlRes.statusCode(),
+                                        "GET /backups/download debe responder HTTP 200");
+                        String contentDisp = dlRes.headers().firstValue("Content-Disposition").orElse("");
+                        JettraAssert.assertTrue(contentDisp.contains("attachment") && contentDisp.contains(".jbk"),
+                                        "Debe enviar Content-Disposition attachment con archivo .jbk");
+                        byte[] backupBytes = dlRes.body();
+                        JettraAssert.assertTrue(backupBytes != null && backupBytes.length > 20,
+                                        "El archivo de respaldo descargado debe contener bytes válidos");
+
+                        // 3. Eliminar BD y explorar el directorio para restaurar desde ruta
+                        plugin.deleteDatabase(dbName);
+                        JettraAssert.assertFalse(plugin.getDatabaseNames().contains(dbName),
+                                        "La base debe haberse eliminado antes de restaurar");
+
+                        HttpResponse<String> listRes = post("/backups", "action=list_dir&scan_dir="
+                                        + java.net.URLEncoder.encode(tempBackupDir.toAbsolutePath().toString(),
+                                                        java.nio.charset.StandardCharsets.UTF_8));
+                        JettraAssert.assertEquals(302, listRes.statusCode(),
+                                        "POST /backups list_dir debe redirigir");
+
+                        var filesInDir = plugin.listBackupFilesInDirectory(tempBackupDir.toAbsolutePath().toString());
+                        JettraAssert.assertFalse(filesInDir.isEmpty(),
+                                        "Debe detectar el archivo .jbk en el directorio");
+                        String selectedPath = filesInDir.get(0).fullPath();
+
+                        HttpResponse<String> restorePathRes = post("/backups",
+                                        "action=restore_path&selected_file="
+                                                        + java.net.URLEncoder.encode(selectedPath,
+                                                                        java.nio.charset.StandardCharsets.UTF_8)
+                                                        + "&target_db=" + dbName);
+                        JettraAssert.assertEquals(302, restorePathRes.statusCode(),
+                                        "POST /backups restore_path debe redirigir");
+                        JettraAssert.assertTrue(plugin.getDatabaseNames().contains(dbName),
+                                        "La base '" + dbName + "' debe existir tras restaurar desde directorio");
+                        var restoredRecords = plugin.getDriverClient().findAllBucketRecords(dbName, "Clientes");
+                        JettraAssert.assertFalse(restoredRecords.isEmpty(),
+                                        "Los registros del bucket Clientes deben restaurarse");
+
+                        // 4. Restaurar mediante subida multipart de archivo (.jbk) en otra BD destino
+                        java.util.Map<String, String> uploadFields = new java.util.LinkedHashMap<>();
+                        uploadFields.put("action", "restore_upload");
+                        uploadFields.put("target_db", uploadedDb);
+                        HttpResponse<String> restoreUploadRes = postMultipart("/backups", uploadFields,
+                                        "backup_file", "respaldo_cliente.jbk", backupBytes);
+                        JettraAssert.assertEquals(302, restoreUploadRes.statusCode(),
+                                        "POST /backups restore_upload multipart debe redirigir");
+                        JettraAssert.assertTrue(plugin.getDatabaseNames().contains(uploadedDb),
+                                        "La base '" + uploadedDb + "' debe haberse creado tras subir archivo .jbk");
+                        var uploadedRecords = plugin.getDriverClient().findAllBucketRecords(uploadedDb, "Clientes");
+                        JettraAssert.assertFalse(uploadedRecords.isEmpty(),
+                                        "Los registros subidos en el archivo .jbk deben existir en la BD restaurada");
+                } finally {
+                        plugin.deleteDatabase(dbName);
+                        plugin.deleteDatabase(uploadedDb);
+                        if (prevBackupProp == null) {
+                                System.clearProperty("jettra.backups.dir");
+                        } else {
+                                System.setProperty("jettra.backups.dir", prevBackupProp);
+                        }
+                        JettraExplorerTestCleanup.deleteRecursively(tempBackupDir);
+                }
+        }
+
+        @Test
+        @DisplayName("RF-52: Migrador PostgreSQL carga script .sql, lo analiza y crea la base de datos en JettraStore")
+        public void testMigratorSqlScriptUploadAnalyzeAndCreateDatabase() throws Exception {
+                ensureSharedServer();
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                String targetDb = "pg_sql_migrated_test_db";
+                plugin.deleteDatabase(targetDb);
+                try {
+                        String sqlScript = """
+                                -- Script de prueba PostgreSQL
+                                CREATE DATABASE ventas_pg;
+                                CREATE TABLE categorias (
+                                    id SERIAL PRIMARY KEY,
+                                    nombre VARCHAR(80) NOT NULL
+                                );
+                                CREATE TABLE productos (
+                                    id BIGSERIAL PRIMARY KEY,
+                                    codigo VARCHAR(30) NOT NULL UNIQUE,
+                                    precio NUMERIC(12,2) NOT NULL,
+                                    fecha_alta DATE
+                                );
+                                CREATE INDEX idx_prod_precio ON productos (precio);
+                                INSERT INTO categorias (id, nombre) VALUES (1, 'Electrónica'), (2, 'Hogar');
+                                COPY productos (id, codigo, precio, fecha_alta) FROM stdin;
+                                10	SKU-001	199.95	2026-11-01
+                                11	SKU-002	49.50	2026-11-15
+                                \\.
+                                """;
+
+                        // 1. Subir y analizar script SQL (action=analyze_sql)
+                        java.util.Map<String, String> analyzeFields = new java.util.LinkedHashMap<>();
+                        analyzeFields.put("action", "analyze_sql");
+                        analyzeFields.put("targetDatabase", targetDb);
+                        analyzeFields.put("targetEngine", "DOCUMENT");
+                        analyzeFields.put("backendPackageName", "io.jettra.migrated.test");
+                        analyzeFields.put("generateBackend", "true");
+
+                        HttpResponse<String> analyzeRes = postMultipart("/migrator", analyzeFields,
+                                        "sql_file", "ventas_pg.sql",
+                                        sqlScript.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        JettraAssert.assertEquals(302, analyzeRes.statusCode(),
+                                        "POST /migrator analyze_sql debe redirigir con 302");
+
+                        HttpResponse<String> pageAfterAnalyze = get("/migrator");
+                        JettraAssert.assertEquals(200, pageAfterAnalyze.statusCode());
+                        String analyzeHtml = pageAfterAnalyze.body();
+                        JettraAssert.assertTrue(analyzeHtml.contains("categorias") && analyzeHtml.contains("productos"),
+                                        "La vista debe mostrar las tablas analizadas desde el script .sql");
+                        JettraAssert.assertTrue(analyzeHtml.contains("BigDecimal"),
+                                        "Debe mostrar el mapeo NUMERIC -> BigDecimal");
+                        JettraAssert.assertTrue(analyzeHtml.contains("ventas_pg.sql"),
+                                        "Debe mostrar el nombre del script SQL cargado");
+
+                        // 2. Migrar y crear la base de datos en JettraStore (action=migrate_sql)
+                        java.util.Map<String, String> migrateFields = new java.util.LinkedHashMap<>();
+                        migrateFields.put("action", "migrate_sql");
+                        migrateFields.put("targetDatabase", targetDb);
+                        migrateFields.put("targetEngine", "DOCUMENT");
+                        migrateFields.put("backendPackageName", "io.jettra.migrated.test");
+                        migrateFields.put("generateBackend", "true");
+
+                        HttpResponse<String> migrateRes = postForm("/migrator",
+                                        "action=migrate_sql&targetDatabase=" + targetDb
+                                                        + "&targetEngine=DOCUMENT&backendPackageName=io.jettra.migrated.test&generateBackend=true");
+                        JettraAssert.assertEquals(302, migrateRes.statusCode(),
+                                        "POST /migrator migrate_sql debe redirigir con 302");
+
+                        JettraAssert.assertTrue(plugin.getDatabaseNames().contains(targetDb),
+                                        "La base de datos '" + targetDb + "' debe haberse creado en JettraStore");
+                        var categorias = plugin.getDriverClient().findAllBucketRecords(targetDb, "categorias");
+                        var productos = plugin.getDriverClient().findAllBucketRecords(targetDb, "productos");
+                        JettraAssert.assertEquals(2, categorias.size(),
+                                        "El bucket 'categorias' debe contener los 2 registros INSERT del script SQL");
+                        JettraAssert.assertEquals(2, productos.size(),
+                                        "El bucket 'productos' debe contener los 2 registros COPY del script SQL");
+
+                        // 3. Verificar descarga de backend .zip generado a partir del script SQL
+                        HttpResponse<byte[]> zipRes = getBytes("/api/migrator/download");
+                        JettraAssert.assertEquals(200, zipRes.statusCode(),
+                                        "El backend .zip generado desde script SQL debe descargarse con HTTP 200");
+                        JettraAssert.assertTrue(zipRes.body().length > 100 && zipRes.body()[0] == 'P' && zipRes.body()[1] == 'K',
+                                        "El artefacto descargado debe ser un archivo ZIP válido");
+                } finally {
+                        plugin.deleteDatabase(targetDb);
+                }
         }
 }
