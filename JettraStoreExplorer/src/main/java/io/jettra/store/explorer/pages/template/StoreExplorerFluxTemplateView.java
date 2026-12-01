@@ -280,7 +280,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         Div navCatalog = Div.of(
                 createClusterDependentNavLink("/databases", "🗄️ Bases de Datos y Motores", isActive("databases", "engines"), clusterHasOnlineNodes),
                 createClusterDependentNavLink("/examples", "📚 Bases de Ejemplo", isActive("examples"), clusterHasOnlineNodes),
-                createClusterDependentNavLink("/explorer", "📦 Explorador de Registros CRUD", isActive("explorer", "records"), clusterHasOnlineNodes),
+//                createClusterDependentNavLink("/explorer", "📦 Explorador de Registros CRUD", isActive("explorer", "records"), clusterHasOnlineNodes),
                 createNavLink("/query", "💻 Consola SQL / JQL", isActive("query", "console")),
                 createClusterDependentNavLink("/migrator", "🐘 Migrador PostgreSQL", isActive("migrator"), clusterHasOnlineNodes)
         );
@@ -345,7 +345,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         tabWidgets.add(createTabLink("/status", "🩺 Estatus", isActive("status", "telemetry")));
         tabWidgets.add(createClusterDependentTabLink("/databases", "🗄️ Bases de Datos", isActive("databases", "engines"), clusterHasOnlineNodes));
         tabWidgets.add(createClusterDependentTabLink("/examples", "📚 Ejemplos", isActive("examples"), clusterHasOnlineNodes));
-        tabWidgets.add(createClusterDependentTabLink("/explorer", "📦 Registros CRUD", isActive("explorer", "records"), clusterHasOnlineNodes));
+//        tabWidgets.add(createClusterDependentTabLink("/explorer", "📦 Registros CRUD", isActive("explorer", "records"), clusterHasOnlineNodes));
         tabWidgets.add(createClusterDependentTabLink("/migrator", "🐘 Migrador", isActive("migrator"), clusterHasOnlineNodes));
         tabWidgets.add(createTabLink("/query", "💻 Consola SQL", isActive("query")));
         tabWidgets.add(createTabLink("/connections", "🔌 Conexiones", isActive("connections")));
