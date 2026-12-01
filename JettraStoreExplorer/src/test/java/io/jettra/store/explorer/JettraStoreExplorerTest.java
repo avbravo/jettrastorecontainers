@@ -574,17 +574,53 @@ public class JettraStoreExplorerTest {
                 JettraAssert.assertNull(deletedRec, "El registro debe haber sido eliminado");
         }
 
+        @FunctionalInterface
+        private interface ThrowingRunnable {
+                void run() throws Exception;
+        }
+
+        private static void withLivePrimaryNode(ThrowingRunnable action) throws Exception {
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                ServerNodeInfo primary = plugin.getNodeById("node-01");
+                if (primary == null && !plugin.getServerNodes().isEmpty()) {
+                        primary = plugin.getServerNodes().get(0);
+                }
+                int origPort = primary != null ? primary.getPort() : 59001;
+                String origRole = primary != null ? primary.getRole() : "PRIMARY";
+                boolean origOnline = primary != null && primary.isOnline();
+                String origRaft = primary != null ? primary.getRaftState() : "DISCONNECTED";
+                try (java.net.ServerSocket livePrimary = new java.net.ServerSocket(0)) {
+                        if (primary != null) {
+                                primary.setRole("PRIMARY");
+                                primary.setPort(livePrimary.getLocalPort());
+                                primary.setOnline(true);
+                                primary.setRaftState("LEADER");
+                        }
+                        plugin.refreshAllNodeStatuses(true);
+                        action.run();
+                } finally {
+                        if (primary != null) {
+                                primary.setPort(origPort);
+                                primary.setRole(origRole);
+                                primary.setOnline(origOnline);
+                                primary.setRaftState(origRaft);
+                        }
+                }
+        }
+
         @Test
         @DisplayName("8. Consola SQL / JQL: Ejecución de consultas directas y renderizado de resultados")
         public void testQueryConsoleView() throws Exception {
-                HttpResponse<String> res = get("/query?db=example_factura_db&bucket=Facturas&query=total+%3E+500");
+                withLivePrimaryNode(() -> {
+                        HttpResponse<String> res = get("/query?db=example_factura_db&bucket=Facturas&query=total+%3E+500");
 
-                JettraAssert.assertEquals(200, res.statusCode(), "La consola de consulta debe responder HTTP 200");
-                JettraAssert.assertTrue(res.body().contains("Consola de Consulta Directa"),
-                                "Debe mostrar título de consola");
-                JettraAssert.assertTrue(res.body().contains("FAC-2026-001"),
-                                "Debe mostrar registros que cumplan la condición");
-                JettraAssert.assertTrue(res.body().contains("ejecutado en"), "Debe mostrar tiempo de ejecución en µs");
+                        JettraAssert.assertEquals(200, res.statusCode(), "La consola de consulta debe responder HTTP 200");
+                        JettraAssert.assertTrue(res.body().contains("Consola de Consulta Directa"),
+                                        "Debe mostrar título de consola");
+                        JettraAssert.assertTrue(res.body().contains("FAC-2026-001"),
+                                        "Debe mostrar registros que cumplan la condición");
+                        JettraAssert.assertTrue(res.body().contains("ejecutado en"), "Debe mostrar tiempo de ejecución en µs");
+                });
         }
 
         @Test
@@ -1100,29 +1136,31 @@ public class JettraStoreExplorerTest {
         @Test
         @DisplayName("20. Consola Interactiva JettraStoreShell y Modal Ayuda (Help) en /query")
         public void testInteractiveShellConsoleAndHelpModalOnQueryPage() throws Exception {
-                // 1. SHOW DATABASES
-                HttpResponse<String> showDbs = postForm("/query",
-                                "db=example_factura_db&bucket=Facturas&query=SHOW+DATABASES");
-                JettraAssert.assertEquals(200, showDbs.statusCode(), "SHOW DATABASES debe responder HTTP 200");
-                JettraAssert.assertTrue(showDbs.body().contains("example_factura_db"),
-                                "Debe listar example_factura_db en salida Shell");
-                JettraAssert.assertTrue(showDbs.body().contains("queryHelpBtn"), "Debe incluir el botón Ayuda (Help)");
-                JettraAssert.assertTrue(showDbs.body().contains("queryHelpModal"),
-                                "Debe incluir el modal JettraFlux de Ayuda");
-                JettraAssert.assertTrue(showDbs.body().contains("espresso-accordion"),
-                                "La ayuda debe usar Accordion de JettraFlux");
+                withLivePrimaryNode(() -> {
+                        // 1. SHOW DATABASES
+                        HttpResponse<String> showDbs = postForm("/query",
+                                        "db=example_factura_db&bucket=Facturas&query=SHOW+DATABASES");
+                        JettraAssert.assertEquals(200, showDbs.statusCode(), "SHOW DATABASES debe responder HTTP 200");
+                        JettraAssert.assertTrue(showDbs.body().contains("example_factura_db"),
+                                        "Debe listar example_factura_db en salida Shell");
+                        JettraAssert.assertTrue(showDbs.body().contains("queryHelpBtn"), "Debe incluir el botón Ayuda (Help)");
+                        JettraAssert.assertTrue(showDbs.body().contains("queryHelpModal"),
+                                        "Debe incluir el modal JettraFlux de Ayuda");
+                        JettraAssert.assertTrue(showDbs.body().contains("espresso-accordion"),
+                                        "La ayuda debe usar Accordion de JettraFlux");
 
-                // 2. MATH
-                HttpResponse<String> mathRes = postForm("/query",
-                                "db=example_factura_db&bucket=Facturas&query=MATH+sqrt(144)+%2B+8+*+2");
-                JettraAssert.assertTrue(mathRes.body().contains("= 28"),
-                                "Debe calcular sqrt(144) + 8 * 2 = 28 correctamente");
+                        // 2. MATH
+                        HttpResponse<String> mathRes = postForm("/query",
+                                        "db=example_factura_db&bucket=Facturas&query=MATH+sqrt(144)+%2B+8+*+2");
+                        JettraAssert.assertTrue(mathRes.body().contains("= 28"),
+                                        "Debe calcular sqrt(144) + 8 * 2 = 28 correctamente");
 
-                // 3. Comando erróneo
-                HttpResponse<String> errRes = postForm("/query",
-                                "db=example_factura_db&bucket=Facturas&query=FOOBAR_COMANDO_INEXISTENTE");
-                JettraAssert.assertTrue(errRes.body().contains("[ERROR] Comando desconocido"),
-                                "Comando desconocido debe reportar error estructurado de JettraStoreShell");
+                        // 3. Comando erróneo
+                        HttpResponse<String> errRes = postForm("/query",
+                                        "db=example_factura_db&bucket=Facturas&query=FOOBAR_COMANDO_INEXISTENTE");
+                        JettraAssert.assertTrue(errRes.body().contains("[ERROR] Comando desconocido"),
+                                        "Comando desconocido debe reportar error estructurado de JettraStoreShell");
+                });
         }
 
         @Test
@@ -4028,5 +4066,164 @@ public class JettraStoreExplorerTest {
                 int jJdbcIdx = jdbcHtml.indexOf("id=\"migrator-tab-panel-jdbc\"");
                 JettraAssert.assertTrue(jdbcHtml.substring(jSqlIdx, jdbcHtml.indexOf(">", jSqlIdx)).replace(" ", "").contains("display:none;"));
                 JettraAssert.assertTrue(jdbcHtml.substring(jJdbcIdx, jdbcHtml.indexOf(">", jJdbcIdx)).replace(" ", "").contains("display:block;"));
+        }
+
+        @Test
+        @DisplayName("RF-58: Consola SQL requiere nodo PRIMARY sano; evita falsos positivos SECONDARY y bloquea /query ante failover/caída")
+        public void testSqlConsoleButtonAndRouteRequireHealthyPrimaryNodeRf58() throws Exception {
+                ensureSharedServer();
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                ServerNodeInfo node01 = plugin.getNodeById("node-01");
+                ServerNodeInfo node02 = plugin.getNodeById("node-02");
+                ServerNodeInfo node03 = plugin.getNodeById("node-03");
+
+                int origPort1 = node01.getPort();
+                int origPort2 = node02.getPort();
+                int origPort3 = node03 != null ? node03.getPort() : 59003;
+                int origRest2 = node02.getRestPort();
+                String origRole1 = node01.getRole();
+                String origRole2 = node02.getRole();
+                boolean origOn1 = node01.isOnline();
+                boolean origOn2 = node02.isOnline();
+                boolean origOn3 = node03 != null && node03.isOnline();
+                String origRaft1 = node01.getRaftState();
+                String origRaft2 = node02.getRaftState();
+
+                int closedPort1;
+                int closedPort3;
+                try (java.net.ServerSocket s1 = new java.net.ServerSocket(0);
+                     java.net.ServerSocket s3 = new java.net.ServerSocket(0)) {
+                        closedPort1 = s1.getLocalPort();
+                        closedPort3 = s3.getLocalPort();
+                }
+
+                java.util.concurrent.atomic.AtomicReference<String> healthRoleNode2 =
+                                new java.util.concurrent.atomic.AtomicReference<>("SECONDARY");
+                com.sun.net.httpserver.HttpServer mockHealth2 = null;
+                try (java.net.ServerSocket mockNode1Tcp = new java.net.ServerSocket(0);
+                     java.net.ServerSocket mockNode2Tcp = new java.net.ServerSocket(0)) {
+                        mockHealth2 = com.sun.net.httpserver.HttpServer
+                                        .create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+                        mockHealth2.createContext("/api/v1/health", exchange -> {
+                                String r = healthRoleNode2.get();
+                                byte[] body = ("{\"status\":\"UP\",\"role\":\"" + r
+                                                + "\",\"raft_term\":9,\"node_id\":\"node-02\"}")
+                                                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                                exchange.sendResponseHeaders(200, body.length);
+                                exchange.getResponseBody().write(body);
+                                exchange.close();
+                        });
+                        mockHealth2.start();
+                        int mockRest2 = mockHealth2.getAddress().getPort();
+
+                        // Escenario 1: PRIMARY node-01 activo y sano -> Consola SQL habilitada y ejecutando
+                        node01.setRole("PRIMARY");
+                        node01.setPort(mockNode1Tcp.getLocalPort());
+                        node01.setOnline(true);
+                        node01.setRaftState("LEADER");
+                        node02.setRole("SECONDARY");
+                        node02.setPort(mockNode2Tcp.getLocalPort());
+                        node02.setRestPort(mockRest2);
+                        node02.setOnline(true);
+                        if (node03 != null) {
+                                node03.setPort(closedPort3);
+                                node03.setOnline(false);
+                        }
+                        plugin.refreshAllNodeStatuses(true);
+
+                        JettraAssert.assertTrue(plugin.hasActivePrimaryNode(), "PRIMARY sano debe habilitar hasActivePrimaryNode");
+                        HttpResponse<String> clusterWithPrimary = get("/cluster");
+                        JettraAssert.assertEquals(200, clusterWithPrimary.statusCode());
+                        String topHtml = clusterWithPrimary.body();
+                        int tabIdx = topHtml.indexOf("id=\"topbar-query-console-btn\"");
+                        JettraAssert.assertTrue(tabIdx > 0, "Debe existir botón topbar Consola SQL");
+                        String tabTag = topHtml.substring(tabIdx, topHtml.indexOf("</a>", tabIdx) + 4);
+                        JettraAssert.assertTrue(tabTag.contains("href=\"/query\"") && !tabTag.contains("flux-tab-disabled")
+                                        && !tabTag.contains("disabled=\"disabled\""),
+                                        "Con PRIMARY activo Consola SQL debe estar habilitado: " + tabTag);
+
+                        HttpResponse<String> okSql = postForm("/query",
+                                        "db=example_factura_db&bucket=Facturas&query=MATH+sqrt(144)+%2B+8+*+2");
+                        JettraAssert.assertTrue(okSql.body().contains("= 28"),
+                                        "Con PRIMARY activo /query debe ejecutar comandos normalmente");
+
+                        // Escenario 2: PRIMARY caído y solo SECONDARY activo (node-02 responde SECONDARY) -> Sin falso positivo
+                        node01.setPort(closedPort1);
+                        node01.setOnline(false);
+                        plugin.refreshAllNodeStatuses(true);
+
+                        JettraAssert.assertFalse(plugin.hasActivePrimaryNode(),
+                                        "Con solo SECONDARY activo hasActivePrimaryNode() debe ser false (sin falso positivo)");
+                        JettraAssert.assertEquals("SECONDARY", node02.getRole(),
+                                        "node-02 no debe ser promovido falsamente si su salud reporta SECONDARY");
+
+                        HttpResponse<String> statusOnlySec = get("/api/cluster/status");
+                        JettraAssert.assertTrue(statusOnlySec.body().contains("\"primaryOnline\":false")
+                                        && statusOnlySec.body().contains("\"sqlConsoleEnabled\":false"),
+                                        "JSON de estado debe reflejar sin PRIMARY disponible: " + statusOnlySec.body());
+
+                        HttpResponse<String> pageOnlySec = get("/cluster");
+                        int secTabIdx = pageOnlySec.body().indexOf("id=\"topbar-query-console-btn\"");
+                        String secTabTag = pageOnlySec.body().substring(secTabIdx, pageOnlySec.body().indexOf("</a>", secTabIdx) + 4);
+                        JettraAssert.assertTrue(secTabTag.contains("disabled=\"disabled\"")
+                                        && secTabTag.contains("aria-disabled=\"true\"")
+                                        && secTabTag.contains("Sin PRIMARY")
+                                        && secTabTag.contains("flux-tab-disabled"),
+                                        "Sin PRIMARY, Consola SQL debe quedar deshabilitada e indicar Sin PRIMARY: " + secTabTag);
+
+                        HttpResponse<String> blockedQueryPost = postForm("/query",
+                                        "db=example_factura_db&bucket=Facturas&query=MATH+sqrt(144)+%2B+8+*+2");
+                        JettraAssert.assertEquals(200, blockedQueryPost.statusCode());
+                        JettraAssert.assertFalse(blockedQueryPost.body().contains("= 28"),
+                                        "Sin PRIMARY activo, POST /query debe bloquear la ejecución de consultas");
+                        JettraAssert.assertTrue(blockedQueryPost.body().contains("queryPrimaryBlockedAlert")
+                                        && blockedQueryPost.body().contains("Ejecución SQL bloqueada"),
+                                        "Debe mostrar alerta clara de bloqueo en /query sin errores no controlados");
+
+                        // Escenario 3: Failover real — node-02 promovido a PRIMARY en /api/v1/health
+                        healthRoleNode2.set("PRIMARY");
+                        plugin.refreshAllNodeStatuses(true);
+
+                        JettraAssert.assertTrue(plugin.hasActivePrimaryNode(),
+                                        "Al promover node-02 a PRIMARY, hasActivePrimaryNode() debe volver a true");
+                        JettraAssert.assertEquals("node-02", plugin.getActivePrimaryNode().getId());
+
+                        HttpResponse<String> statusPromoted = get("/api/cluster/status");
+                        JettraAssert.assertTrue(statusPromoted.body().contains("\"primaryNodeId\":\"node-02\"")
+                                        && statusPromoted.body().contains("\"sqlConsoleEnabled\":true"),
+                                        "Estado tras failover debe habilitar Consola SQL con node-02: " + statusPromoted.body());
+
+                        HttpResponse<String> resumedQueryPost = postForm("/query",
+                                        "db=example_factura_db&bucket=Facturas&query=MATH+sqrt(144)+%2B+8+*+2");
+                        JettraAssert.assertTrue(resumedQueryPost.body().contains("= 28"),
+                                        "Tras promoción a PRIMARY, Consola SQL debe permitir ejecutar consultas nuevamente");
+
+                        // Escenario 4: Clúster en transición (PRIMARY reportando ELECTION) debe bloquear ejecución SQL
+                        node02.setRaftState("ELECTION");
+                        JettraAssert.assertFalse(plugin.hasActivePrimaryNode(),
+                                        "Durante estado ELECTION el PRIMARY no debe considerarse saludable para Consola SQL");
+                        HttpResponse<String> transitionQuery = get("/query");
+                        JettraAssert.assertTrue(transitionQuery.body().contains("CONSOLA SQL BLOQUEADA")
+                                        || transitionQuery.body().contains("Ejecución SQL bloqueada"),
+                                        "En transición ELECTION debe bloquearse la vista /query");
+                } finally {
+                        if (mockHealth2 != null) {
+                                mockHealth2.stop(0);
+                        }
+                        node01.setPort(origPort1);
+                        node01.setRole(origRole1);
+                        node01.setOnline(origOn1);
+                        node01.setRaftState(origRaft1);
+                        node02.setPort(origPort2);
+                        node02.setRestPort(origRest2);
+                        node02.setRole(origRole2);
+                        node02.setOnline(origOn2);
+                        node02.setRaftState(origRaft2);
+                        if (node03 != null) {
+                                node03.setPort(origPort3);
+                                node03.setOnline(origOn3);
+                        }
+                }
         }
 }

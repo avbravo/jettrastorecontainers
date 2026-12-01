@@ -1363,6 +1363,7 @@ public class App {
     private static void handleQueryGet(HttpRequest req, HttpResponse resp, JettraServer server) {
         if (!requireAuth(req, resp))
             return;
+        JettraStorePlugin.getInstance().refreshAllNodeStatusesIfStale(250L);
         String db = req.getQueryParam("db");
         String bucket = req.getQueryParam("bucket");
         String query = req.getQueryParam("query");
@@ -1374,6 +1375,7 @@ public class App {
     private static void handleQueryPost(HttpRequest req, HttpResponse resp, JettraServer server) {
         if (!requireAuth(req, resp))
             return;
+        JettraStorePlugin.getInstance().refreshAllNodeStatuses(true);
         Map<String, String> form = parseFormBody(req.getBodyAsString());
         String db = form.get("db");
         String bucket = form.get("bucket");
@@ -1794,13 +1796,15 @@ public class App {
 
     private static String buildClusterStatusJson(JettraStorePlugin plugin) {
         List<ServerNodeInfo> nodes = plugin.getServerNodes();
-        ServerNodeInfo primary = plugin.getPrimaryNode();
+        ServerNodeInfo activePrimary = plugin.getActivePrimaryNode();
+        ServerNodeInfo primary = activePrimary != null ? activePrimary : plugin.getPrimaryNode();
 
-        boolean primaryOnline = primary != null && primary.isOnline();
-        boolean primaryActive = primary != null && primary.isActive();
+        boolean primaryOnline = activePrimary != null;
+        boolean primaryActive = primaryOnline;
         String primaryNodeId = primary != null ? primary.getId() : "";
         String primaryNodeName = primary != null ? primary.getName() : "";
-        String primaryRole = primary != null ? primary.getRole() : "PRIMARY";
+        String primaryRole = primary != null ? primary.getRole() : "NONE";
+        String primaryStatusReason = primaryOnline ? "" : plugin.getPrimaryUnavailableReason();
         long activeCount = nodes.stream().filter(ServerNodeInfo::isActive).count();
         long onlineCount = activeCount;
         long inactiveCount = nodes.size() - activeCount;
@@ -1832,6 +1836,8 @@ public class App {
         json.append("\"primaryRole\":\"").append(escapeJson(primaryRole)).append("\",");
         json.append("\"primaryActive\":").append(primaryActive).append(",");
         json.append("\"primaryOnline\":").append(primaryOnline).append(",");
+        json.append("\"sqlConsoleEnabled\":").append(primaryOnline).append(",");
+        json.append("\"primaryStatusReason\":\"").append(escapeJson(primaryStatusReason)).append("\",");
         json.append("\"activeCount\":").append(activeCount).append(",");
         json.append("\"onlineCount\":").append(onlineCount).append(",");
         json.append("\"inactiveCount\":").append(inactiveCount).append(",");

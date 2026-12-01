@@ -844,3 +844,19 @@ Desde la vista `/cluster` (`Apagar Nodo` -> `POST /api/cluster/nodes/shutdown` o
 4. **Cobertura de pruebas (`JettraTestRunner`):**
    - `ClusterStateExplorerTest.testShutdownPrimaryNodeStopsServerAndMarksOffline`: valida apagado real del `PRIMARY` y persistencia del estado `OFFLINE / DISCONNECTED` tras `refreshAllNodeStatuses(true)`.
    - `ClusterStateExplorerTest.testShutdownPrimaryPromotesSecondaryToPrimaryAndIgnoresStaleDockerFallback`: valida el failover completo (`node-01` `PRIMARY` -> detenido -> `node-02` promovido a `PRIMARY / LEADER`) incluso en presencia de un contenedor Docker obsoleto que no cierra el puerto objetivo.
+
+---
+
+## Habilitación Reactiva y Protección de "Consola SQL" según Nodo `PRIMARY` (RF-58)
+
+El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-btn`) y al enlace lateral **"💻 Consola SQL / JQL"** (`#sidebar-query-console-link`) está gobernado estrictamente por la disponibilidad real y saludable de un nodo **`PRIMARY`** en el clúster (`JettraStorePlugin.hasActivePrimaryNode()`):
+
+1. **Detección estricta sin falsos positivos:**
+   - Un nodo solo se considera `PRIMARY` saludable cuando está activo/alcanzable (`isActive()`), su rol real reportado por el clúster (`/api/v1/health` / `cluster-state.config`) es `PRIMARY`/`LEADER` y su estado Raft no está en `DISCONNECTED`, `ELECTION`, `TRANSITIONING`, `STANDBY` o `CANDIDATE`.
+   - `JettraStorePlugin.reconcilePrimaryLeadership()` y `getPrimaryNode()` no promueven en memoria a un nodo `SECONDARY` cuando el `PRIMARY` está caído o en transición sin confirmación real del clúster.
+2. **Reactividad en tiempo real en la barra superior:**
+   - Cuando no existe un nodo `PRIMARY` disponible, el botón **"Consola SQL"** permanece deshabilitado (`disabled`, `aria-disabled="true"`, clase `flux-tab-disabled`), con etiqueta visual **`(Sin PRIMARY)`** y `title` explicando el estado del clúster.
+   - Tanto el flujo SSE (`/api/cluster/events`) como el sondeo `/api/cluster/status` (`sqlConsoleEnabled`, `primaryOnline`, `primaryStatusReason`) actualizan instantáneamente el estado del botón y del chip `[node-id]` ante failover, promoción `SECONDARY -> PRIMARY`, caída del líder o pérdida de conectividad.
+3. **Protección de ruta y sesión en `/query`:**
+   - Si el usuario ya se encuentra dentro de `/query` y el `PRIMARY` deja de estar disponible o entra en transición, tanto el servidor (`GET /query`, `POST /query`, `QueryConsoleFluxView`) como el cliente reactivo bloquean la ejecución de consultas SQL, deshabilitan el botón de envío y muestran la alerta `#queryPrimaryBlockedAlert` sin producir errores no controlados.
+

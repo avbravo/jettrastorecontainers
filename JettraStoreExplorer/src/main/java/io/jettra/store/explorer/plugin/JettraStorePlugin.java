@@ -1627,15 +1627,27 @@ public class JettraStorePlugin {
         }
 
         if (activePrimary == null) {
-            for (ServerNodeInfo n : activeNodes) {
-                if (!"EDGE".equalsIgnoreCase(n.getRole())) {
-                    activePrimary = n;
-                    break;
+            // Consistencia estricta con el estado real del clúster: nunca promover
+            // un SECONDARY de forma ficticia en memoria cuando no existe PRIMARY confirmado.
+            for (ServerNodeInfo n : serverNodes) {
+                if (!n.isActive()) {
+                    if (!"DISCONNECTED".equalsIgnoreCase(n.getRaftState())) {
+                        n.setRaftState("DISCONNECTED");
+                        changed = true;
+                    }
+                } else if (!isPrimaryRole(n.getRole())) {
+                    String expectedRaft = ("STANDBY".equalsIgnoreCase(n.getRaftState())
+                            || "ELECTION".equalsIgnoreCase(n.getRaftState())
+                            || "TRANSITIONING".equalsIgnoreCase(n.getRaftState()))
+                                    ? n.getRaftState()
+                                    : "FOLLOWER";
+                    if (!expectedRaft.equalsIgnoreCase(n.getRaftState())) {
+                        n.setRaftState(expectedRaft);
+                        changed = true;
+                    }
                 }
             }
-            if (activePrimary == null) {
-                activePrimary = activeNodes.get(0);
-            }
+            return changed;
         }
 
         for (ServerNodeInfo n : serverNodes) {
@@ -1668,24 +1680,71 @@ public class JettraStorePlugin {
     }
 
     /**
-     * Devuelve el nodo PRIMARY vigente (priorizando el nodo activo con liderazgo
-     * Raft).
+     * Devuelve el nodo PRIMARY vigente (únicamente nodos con rol PRIMARY/LEADER real;
+     * nunca devuelve un SECONDARY como falso PRIMARY).
      */
     public ServerNodeInfo getPrimaryNode() {
-        for (ServerNodeInfo n : serverNodes) {
-            if (n.isActive() && isPrimaryRole(n.getRole())) {
-                return n;
-            }
+        ServerNodeInfo activePrimary = getActivePrimaryNode();
+        if (activePrimary != null) {
+            return activePrimary;
         }
         for (ServerNodeInfo n : serverNodes) {
             if (isPrimaryRole(n.getRole())) {
                 return n;
             }
         }
-        ServerNodeInfo node01 = getNodeById("node-01");
-        if (node01 != null)
-            return node01;
-        return serverNodes.isEmpty() ? null : serverNodes.get(0);
+        return null;
+    }
+
+    /**
+     * Devuelve el nodo PRIMARY únicamente si está activo, alcanzable y con liderazgo sano
+     * (no desconectado, ni en transición/elección/standby).
+     */
+    public ServerNodeInfo getActivePrimaryNode() {
+        for (ServerNodeInfo n : serverNodes) {
+            if (n != null && n.isActive() && isPrimaryRole(n.getRole()) && isHealthyLeaderState(n)) {
+                return n;
+            }
+        }
+        return null;
+    }
+
+    public boolean hasActivePrimaryNode() {
+        return getActivePrimaryNode() != null;
+    }
+
+    private static boolean isHealthyLeaderState(ServerNodeInfo node) {
+        String rs = node.getRaftState();
+        if (rs == null || rs.isBlank()) {
+            return true;
+        }
+        String up = rs.trim().toUpperCase(Locale.ROOT);
+        return !"DISCONNECTED".equals(up)
+                && !"ELECTION".equals(up)
+                && !"TRANSITIONING".equals(up)
+                && !"STANDBY".equals(up)
+                && !"CANDIDATE".equals(up);
+    }
+
+    /**
+     * Describe el motivo por el cual no existe un nodo PRIMARY saludable disponible.
+     */
+    public String getPrimaryUnavailableReason() {
+        if (hasActivePrimaryNode()) {
+            return "";
+        }
+        for (ServerNodeInfo n : serverNodes) {
+            if (n != null && n.isActive() && isPrimaryRole(n.getRole()) && !isHealthyLeaderState(n)) {
+                return "Clúster en transición de liderazgo Raft (" + n.getId() + ": " + n.getRaftState()
+                        + "). Ejecución SQL bloqueada hasta confirmar un nodo PRIMARY activo.";
+            }
+        }
+        boolean hasActiveSecondary = serverNodes.stream()
+                .anyMatch(n -> n != null && n.isActive() && !isPrimaryRole(n.getRole()));
+        if (hasActiveSecondary) {
+            return "No hay nodo PRIMARY activo en el clúster (solo nodos SECONDARY activos o en espera).";
+        }
+        return "No hay ningún nodo PRIMARY activo ni conexión saludable con el clúster.";
     }
 
     public List<ServerNodeInfo> getServerNodes() {

@@ -16,6 +16,7 @@ import io.jettra.flux.widgets.Modal;
 import io.jettra.flux.widgets.Paragraph;
 import io.jettra.flux.widgets.RawScript;
 import io.jettra.flux.widgets.Row;
+import io.jettra.flux.widgets.Span;
 import io.jettra.flux.widgets.Text;
 import io.jettra.flux.widgets.TextArea;
 import io.jettra.store.explorer.model.EngineBucketInfo;
@@ -64,7 +65,21 @@ public class QueryConsoleFluxView extends FluxView {
                 : (initialBuckets.isEmpty() ? "Facturas" : initialBuckets.get(0).getBucketName());
 
         String q = (queryText != null && !queryText.isBlank()) ? queryText : "total > 500";
-        ShellExecutionResult shellResult = shell.execute(plugin, initialDb, initialBucket, q);
+        boolean primaryAvailable = plugin.hasActivePrimaryNode();
+        String primaryBlockedReason = plugin.getPrimaryUnavailableReason();
+        ShellExecutionResult shellResult = primaryAvailable
+                ? shell.execute(plugin, initialDb, initialBucket, q)
+                : new ShellExecutionResult(
+                        false,
+                        q,
+                        initialDb,
+                        initialBucket,
+                        "Ejecución SQL bloqueada: " + primaryBlockedReason,
+                        "[BLOCKED] Consola SQL bloqueada porque no existe un nodo PRIMARY activo y saludable.\n"
+                                + "Detalle del clúster: " + primaryBlockedReason + "\n"
+                                + "Verifique el estado de los nodos en /cluster o espere a que concluya la promoción Raft.",
+                        List.of(),
+                        0L);
 
         // Si un comando USE <db> o CREATE DATABASE cambió el contexto activo, actualizar selectores
         String activeDb = plugin.getDatabasesCatalog().containsKey(shellResult.resolvedDb())
@@ -133,13 +148,24 @@ public class QueryConsoleFluxView extends FluxView {
                 quickCmdBtn("MATH sqrt(144)", "MATH sqrt(144) + 8 * 2", "#e9d5ff", "rgba(168,85,247,0.15)")
         ).modifier(new Modifier().style("font-size: 0.78rem; color: var(--text-muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center;"));
 
-        Widget actionsBar = Div.of(quickBtns, FluxUi.submitButton("⚡ Ejecutar Comando / Consulta", "app-btn-primary", null))
+        Widget actionsBar = Div.of(quickBtns, submitQueryButton(primaryAvailable, primaryBlockedReason))
                 .modifier(new Modifier().style("display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;"));
 
         Form queryForm = Form.of(selectorsRow, cmdGroup, actionsBar).action("/query").method("POST");
         queryForm.id("queryShellForm");
+        queryForm.modifier(new Modifier().attribute("data-primary-available", String.valueOf(primaryAvailable)));
 
-        Div consoleCard = Div.of(headerRow, queryForm);
+        Div primaryBlockedAlert = Div.of(
+                FluxUi.coloredSpan("⚠️ CONSOLA SQL BLOQUEADA — SIN NODO PRIMARY ACTIVO: ", "font-weight: 800; color: #fecaca;"),
+                Span.of(primaryBlockedReason).modifier(new Modifier().attribute("id", "queryPrimaryBlockedText"))
+        );
+        primaryBlockedAlert.id("queryPrimaryBlockedAlert");
+        primaryBlockedAlert.modifier(new Modifier()
+                .attribute("role", "alert")
+                .style((primaryAvailable ? "display:none; " : "display:block; ")
+                        + "background:rgba(239,68,68,0.18); border:1px solid #ef4444; color:#fca5a5; padding:0.75rem 1rem; border-radius:8px; margin-bottom:1rem; font-size:0.86rem;"));
+
+        Div consoleCard = Div.of(headerRow, primaryBlockedAlert, queryForm);
         consoleCard.modifier(new Modifier().cssClass("ui-card").style("margin-bottom: 1.5rem;"));
 
         // Banner de resultado (Verde si éxito, Rojo si error de comando/sintaxis)
@@ -204,9 +230,25 @@ public class QueryConsoleFluxView extends FluxView {
         return Div.of(consoleCard, resultCard, helpModal, shellScripts);
     }
 
+    private static Button submitQueryButton(boolean primaryAvailable, String primaryBlockedReason) {
+        Button btn = FluxUi.submitButton("⚡ Ejecutar Comando / Consulta", "app-btn-primary", null);
+        btn.id("querySubmitBtn");
+        Modifier mod = new Modifier()
+                .cssClass("app-btn-primary" + (primaryAvailable ? "" : " flux-tab-disabled"))
+                .attribute("type", "submit");
+        if (!primaryAvailable) {
+            mod.attribute("disabled", "disabled")
+               .attribute("aria-disabled", "true")
+               .attribute("title", primaryBlockedReason);
+        }
+        btn.modifier(mod);
+        return btn;
+    }
+
     private static Button quickCmdBtn(String label, String cmd, String color, String bg) {
         Button btn = Button.of(label);
         btn.modifier(new Modifier().attribute("type", "button")
+                .attribute("data-requires-primary-action", "true")
                 .attribute("onclick", "runShellExample('" + cmd + "')")
                 .style("background: " + bg + "; border:1px solid " + color + "; color:" + color + "; border-radius:6px; padding:2px 8px; cursor:pointer; font-family:monospace;"));
         return btn;
@@ -268,6 +310,10 @@ public class QueryConsoleFluxView extends FluxView {
 
     private RawScript buildShellScripts() {
         return RawScript.of("""
+            function isQueryPrimaryAvailable() {
+                var form = document.getElementById('queryShellForm');
+                return !form || form.getAttribute('data-primary-available') !== 'false';
+            }
             function openQueryHelpModal() {
                 var modal = document.getElementById('queryHelpModal');
                 if (modal) { modal.style.display = 'flex'; }
@@ -277,6 +323,7 @@ public class QueryConsoleFluxView extends FluxView {
                 if (modal) { modal.style.display = 'none'; }
             }
             function runShellExample(cmd) {
+                if (!isQueryPrimaryAvailable()) { return; }
                 var input = document.getElementById('queryCommandInput');
                 var form = document.getElementById('queryShellForm');
                 if (input && form) {
@@ -292,6 +339,65 @@ public class QueryConsoleFluxView extends FluxView {
                 }
                 closeQueryHelpModal();
             }
+            document.addEventListener('DOMContentLoaded', function() {
+                var form = document.getElementById('queryShellForm');
+                if (form) {
+                    form.addEventListener('submit', function(ev) {
+                        if (!isQueryPrimaryAvailable()) {
+                            ev.preventDefault();
+                        }
+                    });
+                }
+            });
+            window.applyClusterLiveData = function(data) {
+                if (!data) return;
+                var role = String(data.primaryRole || '').toUpperCase();
+                var hasPrimaryNode = Array.isArray(data.nodes) && data.nodes.some(function(n) {
+                    var nRole = String(n.role || '').toUpperCase();
+                    var nRaft = String(n.raftState || 'LEADER').toUpperCase();
+                    return (nRole === 'PRIMARY' || nRole === 'LEADER')
+                        && Boolean(n.online || n.active)
+                        && nRaft !== 'DISCONNECTED' && nRaft !== 'ELECTION'
+                        && nRaft !== 'TRANSITIONING' && nRaft !== 'STANDBY' && nRaft !== 'CANDIDATE';
+                });
+                var primaryOk = Boolean(data.primaryOnline && data.primaryActive && (role === 'PRIMARY' || role === 'LEADER') && hasPrimaryNode);
+                var reason = data.primaryStatusReason || 'El nodo PRIMARY dejó de estar disponible o cambió de rol. Ejecución SQL bloqueada.';
+                var form = document.getElementById('queryShellForm');
+                var alertBox = document.getElementById('queryPrimaryBlockedAlert');
+                var alertTxt = document.getElementById('queryPrimaryBlockedText');
+                var submitBtn = document.getElementById('querySubmitBtn');
+                if (form) {
+                    form.setAttribute('data-primary-available', String(primaryOk));
+                }
+                if (alertBox) {
+                    alertBox.style.display = primaryOk ? 'none' : 'block';
+                }
+                if (alertTxt && !primaryOk) {
+                    alertTxt.textContent = reason;
+                }
+                if (submitBtn) {
+                    if (primaryOk) {
+                        submitBtn.removeAttribute('disabled');
+                        submitBtn.removeAttribute('aria-disabled');
+                        submitBtn.classList.remove('flux-tab-disabled');
+                        submitBtn.removeAttribute('title');
+                    } else {
+                        submitBtn.setAttribute('disabled', 'disabled');
+                        submitBtn.setAttribute('aria-disabled', 'true');
+                        submitBtn.classList.add('flux-tab-disabled');
+                        submitBtn.setAttribute('title', reason);
+                    }
+                }
+                document.querySelectorAll('[data-requires-primary-action="true"]').forEach(function(btn) {
+                    if (primaryOk) {
+                        btn.removeAttribute('disabled');
+                        btn.classList.remove('flux-tab-disabled');
+                    } else {
+                        btn.setAttribute('disabled', 'disabled');
+                        btn.classList.add('flux-tab-disabled');
+                    }
+                });
+            };
             """);
     }
 
