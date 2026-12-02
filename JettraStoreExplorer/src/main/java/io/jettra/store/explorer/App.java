@@ -24,6 +24,7 @@ import io.jettra.store.explorer.pages.examples.ExamplesFluxView;
 import io.jettra.store.explorer.pages.explorer.RecordExplorerFluxView;
 import io.jettra.store.explorer.pages.login.LoginFluxView;
 import io.jettra.store.explorer.pages.map.TransferMapFluxView;
+import io.jettra.store.explorer.pages.real.RealTimeGraph3DFluxView;
 import io.jettra.store.explorer.pages.migrator.MigratorFluxView;
 import io.jettra.store.explorer.pages.police.PoliceMonitorFluxView;
 import io.jettra.store.explorer.pages.query.QueryConsoleFluxView;
@@ -444,6 +445,7 @@ public class App {
         server.get("/cluster-config", (req, resp) -> handleClusterConfigGet(req, resp, server));
         server.post("/cluster-config", (req, resp) -> handleClusterConfigPost(req, resp, server));
         server.get("/map", (req, resp) -> handleMapGet(req, resp, server));
+        server.get("/real", (req, resp) -> handleReal3DGet(req, resp, server));
         server.get("/examples", (req, resp) -> handleExamplesGet(req, resp, server));
         server.post("/examples", (req, resp) -> handleExamplesPost(req, resp));
         server.get("/dashboard", (req, resp) -> handleClusterGet(req, resp, server));
@@ -498,6 +500,7 @@ public class App {
 
         // 11. Endpoints JSON/SSE de Sondeo y Ciclo de Vida de Nodos del Clúster
         server.get("/api/cluster/status", (req, resp) -> handleClusterStatusJson(req, resp));
+        server.get("/api/cluster/real/telemetry", (req, resp) -> handleRealTelemetryJson(req, resp));
         server.get("/api/cluster/events", (req, resp) -> handleClusterEventsSse(req, resp));
         server.post("/api/cluster/nodes/shutdown", (req, resp) -> handleNodeShutdownApi(req, resp));
         server.post("/api/cluster/nodes/start", (req, resp) -> handleNodeStartApi(req, resp));
@@ -756,6 +759,145 @@ public class App {
             return;
         Widget content = new TransferMapFluxView();
         renderTemplate(resp, server, getLoggedUser(req), "Mapa de Transferencia en Tiempo Real", "map", content);
+    }
+
+    // --- RF-60: Grafo 3D del Clúster en Tiempo Real (/real) ---
+    private static void handleReal3DGet(HttpRequest req, HttpResponse resp, JettraServer server) {
+        if (!requireAuth(req, resp))
+            return;
+        Widget content = new RealTimeGraph3DFluxView();
+        renderTemplate(resp, server, getLoggedUser(req), "Grafo 3D en Tiempo Real (/real)", "real", content);
+    }
+
+    // --- RF-60: Telemetría 3D agregada en tiempo real (/api/cluster/real/telemetry) ---
+    private static void handleRealTelemetryJson(HttpRequest req, HttpResponse resp) {
+        if (getLoggedUser(req) == null) {
+            resp.status(HttpStatus.UNAUTHORIZED)
+                    .contentType("application/json; charset=UTF-8")
+                    .body("{\"error\":\"unauthorized\"}");
+            return;
+        }
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        plugin.refreshAllNodeStatusesIfStale(300L);
+        List<ServerNodeInfo> nodes = plugin.getServerNodes();
+        ServerNodeInfo primaryNode = plugin.getPrimaryNode();
+        String primaryId = primaryNode != null ? primaryNode.getId() : "";
+
+        Map<String, String> liveMetricsByNode = new java.util.concurrent.ConcurrentHashMap<>();
+        try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            List<java.util.concurrent.Future<?>> futs = new ArrayList<>();
+            for (ServerNodeInfo n : nodes) {
+                if (n.isActive()) {
+                    futs.add(exec.submit(() -> {
+                        int restPort = n.getRestPort() > 0 ? n.getRestPort()
+                                : (n.getPort() >= 50001 && n.getPort() <= 50099 ? 60000 + (n.getPort() - 50000) : 60001);
+                        String json = plugin.getDriverClient().fetchNodeSyncMetricsJson(n.getHost(), restPort, 600);
+                        if (json != null && !json.isBlank()) {
+                            liveMetricsByNode.put(n.getId(), json);
+                        }
+                    }));
+                }
+            }
+            for (var f : futs) {
+                try { f.get(); } catch (Exception ignored) {}
+            }
+        }
+
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        StringBuilder nodesJson = new StringBuilder("[");
+        StringBuilder procsJson = new StringBuilder("[");
+        int procCount = 0;
+
+        for (int i = 0; i < nodes.size(); i++) {
+            ServerNodeInfo n = nodes.get(i);
+            if (i > 0) nodesJson.append(",");
+            int restPort = n.getRestPort() > 0 ? n.getRestPort()
+                    : (n.getPort() >= 50001 && n.getPort() <= 50099 ? 60000 + (n.getPort() - 50000) : 60001);
+            String syncState = n.isActive() ? "ONLINE" : "OFFLINE";
+            long dbCount = 0, bucketCount = 0, recordCount = 0, totalBytes = 0;
+            String dbsArray = "[]";
+            String raw = liveMetricsByNode.get(n.getId());
+            if (raw != null) {
+                try {
+                    var tree = mapper.readTree(raw);
+                    if (tree.has("syncState")) syncState = tree.path("syncState").asText(syncState);
+                    dbCount = tree.path("databaseCount").asLong(0);
+                    bucketCount = tree.path("totalBuckets").asLong(0);
+                    recordCount = tree.path("totalRecords").asLong(0);
+                    totalBytes = tree.path("totalBytes").asLong(0);
+                    if (tree.has("databases") && tree.get("databases").isArray()) {
+                        dbsArray = tree.get("databases").toString();
+                    }
+                    if (tree.has("activeProcesses") && tree.get("activeProcesses").isArray()) {
+                        for (var p : tree.get("activeProcesses")) {
+                            if (procCount++ > 0) procsJson.append(",");
+                            procsJson.append("{")
+                                     .append("\"nodeId\":\"").append(escapeJson(n.getId())).append("\",")
+                                     .append("\"stage\":\"").append(escapeJson(p.path("stage").asText(""))).append("\",")
+                                     .append("\"target\":\"").append(escapeJson(p.path("target").asText(""))).append("\",")
+                                     .append("\"details\":\"").append(escapeJson(p.path("details").asText(""))).append("\",")
+                                     .append("\"progress\":").append(p.path("progress").asInt(100)).append(",")
+                                     .append("\"timestamp\":").append(p.path("timestamp").asLong(0))
+                                     .append("}");
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            nodesJson.append("{")
+                     .append("\"id\":\"").append(escapeJson(n.getId())).append("\",")
+                     .append("\"name\":\"").append(escapeJson(n.getName())).append("\",")
+                     .append("\"role\":\"").append(escapeJson(n.getRole())).append("\",")
+                     .append("\"host\":\"").append(escapeJson(n.getHost())).append("\",")
+                     .append("\"port\":").append(n.getPort()).append(",")
+                     .append("\"restPort\":").append(restPort).append(",")
+                     .append("\"active\":").append(n.isActive()).append(",")
+                     .append("\"syncState\":\"").append(escapeJson(syncState)).append("\",")
+                     .append("\"latencyMs\":").append(String.format(java.util.Locale.US, "%.2f", n.getLatencyMs())).append(",")
+                     .append("\"raftTerm\":").append(n.getRaftTerm()).append(",")
+                     .append("\"databaseCount\":").append(dbCount).append(",")
+                     .append("\"totalBuckets\":").append(bucketCount).append(",")
+                     .append("\"totalRecords\":").append(recordCount).append(",")
+                     .append("\"totalBytes\":").append(totalBytes).append(",")
+                     .append("\"databases\":").append(dbsArray)
+                     .append("}");
+        }
+        nodesJson.append("]");
+        procsJson.append("]");
+
+        StringBuilder linksJson = new StringBuilder("[");
+        int linkIdx = 0;
+        for (ServerNodeInfo n : nodes) {
+            if (!primaryId.isEmpty() && !n.getId().equalsIgnoreCase(primaryId)) {
+                if (linkIdx++ > 0) linksJson.append(",");
+                boolean linkActive = (primaryNode != null && primaryNode.isActive() && n.isActive());
+                linksJson.append("{")
+                         .append("\"source\":\"").append(escapeJson(primaryId)).append("\",")
+                         .append("\"target\":\"").append(escapeJson(n.getId())).append("\",")
+                         .append("\"status\":\"").append(linkActive ? "ACTIVE" : "OFFLINE").append("\"")
+                         .append("}");
+            }
+        }
+        linksJson.append("]");
+
+        StringBuilder transfersJson = new StringBuilder("[");
+        try {
+            var evs = io.jettra.store.cluster.JettraClusterEventBus.getInstance().getRecentEvents(20);
+            for (int i = 0; i < evs.size(); i++) {
+                if (i > 0) transfersJson.append(",");
+                transfersJson.append(evs.get(i).toJson());
+            }
+        } catch (Throwable ignored) {}
+        transfersJson.append("]");
+
+        String body = "{\"timestamp\":" + System.currentTimeMillis()
+                + ",\"primaryNodeId\":\"" + escapeJson(primaryId) + "\""
+                + ",\"nodes\":" + nodesJson
+                + ",\"links\":" + linksJson
+                + ",\"processes\":" + procsJson
+                + ",\"transfers\":" + transfersJson + "}";
+        resp.contentType("application/json; charset=UTF-8")
+            .header("Cache-Control", "no-store, no-cache, must-revalidate")
+            .body(body);
     }
 
     // --- Administración de Bases de Datos de Ejemplo (/examples) ---

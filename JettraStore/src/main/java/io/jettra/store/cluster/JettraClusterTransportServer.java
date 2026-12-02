@@ -323,7 +323,12 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                             io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
                                 }
                             }
-                            db.saveToDisk();
+                            if (db.isPersistentDiskMode() && engineName != null && !engineName.isBlank()) {
+                                Files.createDirectories(Path.of(server.getConfig().getStoragePath(), dbName, engineName));
+                            }
+                            db.flushPersistentStorage();
+                            server.recordSyncProcess("Replicating Bucket", dbName + "/" + engineName,
+                                    "Tipo " + engineType + " desde " + frame.senderNodeId(), 100);
                         }
                         if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
                                 || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
@@ -364,7 +369,9 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
                         if (db != null) {
                             db.dropBucket(engineType, engineName);
-                            db.saveToDisk();
+                            db.flushPersistentStorage();
+                            server.recordSyncProcess("Replicating Bucket Drop", dbName + "/" + engineName,
+                                    "Eliminado desde " + frame.senderNodeId(), 100);
                         }
                         if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
                                 || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
@@ -372,6 +379,13 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             server.replicateDropEngine(dbName, engineName, engineType);
                         }
                     }
+                    JettraClusterEventBus.getInstance().publish(
+                        ClusterLiveEvent.TYPE_DATA_TRANSFER,
+                        frame.senderNodeId(),
+                        server != null ? server.getConfig().getNodeId() : "local",
+                        String.format("Eliminación de bucket '%s' [%s] en '%s' replicada", engineName, engineType, dbName),
+                        "db=" + dbName + ",engine=" + engineName
+                    );
                     return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
                         server != null ? server.getConfig().getNodeId() : "local",
                         "Bucket '" + engineName + "' [" + engineType + "] eliminado de base '" + dbName + "'");
@@ -429,7 +443,9 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
                         if (db != null) {
                             db.getKeyValueEngine(colName != null && !colName.isEmpty() ? colName : "default").applyReplicatedRemove(key);
-                            db.saveToDisk();
+                            db.flushPersistentStorage();
+                            server.recordSyncProcess("Transferring .jettra page", dbName + "/" + colName,
+                                    "DELETE KV key=" + key + " desde " + frame.senderNodeId(), 100);
                         }
                         if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
                                 || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
@@ -437,6 +453,13 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             server.replicateDeleteRecord(dbName, colName, key);
                         }
                     }
+                    JettraClusterEventBus.getInstance().publish(
+                        ClusterLiveEvent.TYPE_DATA_TRANSFER,
+                        frame.senderNodeId(),
+                        server != null ? server.getConfig().getNodeId() : "local",
+                        String.format("Eliminación de registro KV '%s' en '%s' de base '%s' replicada", key, colName, dbName),
+                        "db=" + dbName + ",ns=" + colName + ",key=" + key
+                    );
                     return JettraRaftFrame.ack(frame.term(), frame.logIndex(), 
                         server != null ? server.getConfig().getNodeId() : "local", "Record deleted");
                 } catch (Exception ex) {
@@ -458,6 +481,8 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             db.getDocumentEngine(colName).applyReplicatedInsert(id, doc);
                             db.getIndexManager().onDocumentInsert(colName, id, doc);
                             db.flushPersistentStorage();
+                            server.recordSyncProcess("Transferring .jettra page", dbName + "/" + colName,
+                                    "PUT doc=" + id + " (" + (frame.payload() != null ? frame.payload().length : 0) + " B) desde " + frame.senderNodeId(), 100);
                         }
                         if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
                                 || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
@@ -498,6 +523,8 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             db.getDocumentEngine(colName).applyReplicatedDelete(id);
                             db.getIndexManager().onDocumentDelete(colName, id, null);
                             db.flushPersistentStorage();
+                            server.recordSyncProcess("Transferring .jettra page", dbName + "/" + colName,
+                                    "DELETE doc=" + id + " desde " + frame.senderNodeId(), 100);
                         }
                         if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
                                 || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
@@ -505,6 +532,13 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             server.replicateDeleteDocument(dbName, colName, id);
                         }
                     }
+                    JettraClusterEventBus.getInstance().publish(
+                        ClusterLiveEvent.TYPE_DATA_TRANSFER,
+                        frame.senderNodeId(),
+                        server != null ? server.getConfig().getNodeId() : "local",
+                        String.format("Eliminación de documento '%s' en '%s' de base '%s' replicada", id, colName, dbName),
+                        "db=" + dbName + ",col=" + colName + ",id=" + id
+                    );
                     return JettraRaftFrame.ack(frame.term(), frame.logIndex(), 
                         server != null ? server.getConfig().getNodeId() : "local", "Document deleted");
                 } catch (Exception ex) {
@@ -529,7 +563,9 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             if (db.getIndexManager().getIndex(indexName) == null) {
                                 db.getIndexManager().applyReplicatedIndex(colName, indexName, field, type, unique, db.getDocumentEngine(colName));
                             }
-                            db.saveToDisk();
+                            db.flushPersistentStorage();
+                            server.recordSyncProcess("Replicating Index", dbName + "/" + colName + "." + indexName,
+                                    "Índice " + type + " desde " + frame.senderNodeId(), 100);
                             if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
                                     || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
                                     && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
@@ -672,6 +708,14 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> parsedNodes =
                             io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(syncedProps);
                         if (!parsedNodes.isEmpty()) {
+                            long incomingVersion = io.jettra.store.core.JettraConfigValidator.parseClusterStateVersion(syncedProps);
+                            long localVersion = server != null ? server.getConfig().getClusterStateVersion() : 0L;
+                            if (server != null && localVersion > 0L && incomingVersion > 0L && incomingVersion < localVersion) {
+                                System.out.printf("[JettraClusterTransport] ⏭️ Ignorado cluster-state.config obsoleto (v%d < local v%d) desde '%s'.%n",
+                                    incomingVersion, localVersion, frame.senderNodeId());
+                                return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
+                                    server.getConfig().getNodeId(), "Ignored stale cluster state version");
+                            }
                             boolean written = io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(target, cfgBytes);
                             if (written) {
                                 System.out.printf("[JettraClusterTransport] ✅ Archivo cluster-state.config sincronizado atómicamente (%d bytes, %d nodos) en '%s' desde '%s'.%n",
@@ -681,12 +725,17 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                 String localId = server.getConfig().getNodeId();
                                 boolean wasStandby = server.getConfig().isStandbyMode();
 
-                                // 1. Conciliar rol local con el cluster-state.config canónico para evitar split-brain
-                                boolean otherPrimaryExists = parsedNodes.stream().anyMatch(n ->
-                                    "PRIMARY".equalsIgnoreCase(n.role()) && !n.id().equalsIgnoreCase(localId));
+                                // 1. Conciliar rol local con el cluster-state.config canónico para evitar split-brain,
+                                // pero NUNCA degradar un PRIMARY activo a SECONDARY si el otro PRIMARY figura STOPPED.
+                                java.util.Map<String, String> syncedStatuses =
+                                    io.jettra.store.core.JettraConfigValidator.parseClusterNodeStatuses(syncedProps);
+                                boolean otherActivePrimaryExists = parsedNodes.stream().anyMatch(n ->
+                                    "PRIMARY".equalsIgnoreCase(n.role())
+                                        && !n.id().equalsIgnoreCase(localId)
+                                        && !"STOPPED".equalsIgnoreCase(syncedStatuses.get(n.id().toLowerCase(java.util.Locale.ROOT))));
                                 boolean selfMarkedSecondary = parsedNodes.stream().anyMatch(n ->
                                     n.id().equalsIgnoreCase(localId) && !"PRIMARY".equalsIgnoreCase(n.role()));
-                                if (otherPrimaryExists && selfMarkedSecondary
+                                if (otherActivePrimaryExists && selfMarkedSecondary
                                         && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
                                     server.getConfig().setNodeRole(ClusterNode.Role.SECONDARY);
                                     server.recordLeaderHeartbeat(frame.senderNodeId());

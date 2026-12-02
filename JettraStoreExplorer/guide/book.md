@@ -870,3 +870,17 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
    - La tabla de `Bucket`s por motor en `/databases` (`DatabasesFluxView`) muestra `<N> pág .jettra` debajo de la capacidad y conteo de objetos de cada bucket.
    - La cabecera contextual de `/explorer` (`RecordExplorerFluxView`) muestra el badge de páginas `.jettra` y el directorio físico del `Bucket` junto a su estructura, registros e índices activos.
 3. **Cobertura `JettraTestRunner`:** `BucketPageAndIndexExplorerTest` valida la sincronización de `EngineBucketInfo`, la presencia de índices persistidos y el renderizado HTML de páginas `.jettra` en `DatabasesFluxView` y `RecordExplorerFluxView`.
+
+
+---
+
+## Grafo 3D del Clúster en Tiempo Real `/real` (RF-60)
+
+1. **Nueva ruta `/real` y acceso en navegación (sin modificar `/map`):**
+   - Registrada en `App.java` (`GET /real` y `GET /api/cluster/real/telemetry`) y accesible desde el menú lateral y la barra de pestañas como **🧊 Grafo 3D Tiempo Real**. La vista existente `/map` (`TransferMapFluxView`) permanece intacta.
+2. **WebComponent 3D interactivo (`<jettra-cluster-graph-3d>` en `RealTimeGraph3DFluxView`):**
+   - Renderiza cada nodo del clúster en 3D con código de color por rol/estado (`PRIMARY` dorado, `SECONDARY` cian, `SYNCING` ámbar, `OFFLINE`/`DEGRADED` rojo), enlaces 3D `PRIMARY -> SECONDARY` con partículas direccionales animadas durante transferencias de datos, rotación por arrastre, zoom con rueda y selección por clic.
+3. **Inspector de nodo y panel de procesos en vivo:**
+   - Al seleccionar un nodo en el grafo 3D se muestra su inventario local real en vivo (bases de datos, cantidad de buckets, cantidad de registros y bytes en disco).
+   - El panel inferior muestra en tiempo real los procesos activos de replicación (`Syncing DB`, `Replicating Bucket`, `Transferring .jettra page`, `Catch-up completed`) alimentados por SSE (`/api/cluster/events`) y `/api/cluster/real/telemetry`.
+4. **Cobertura `JettraTestRunner`:** `ClusterStateExplorerTest.testReal3DViewAndMapNonRegression` valida el renderizado del WebComponent `<jettra-cluster-graph-3d>`, los paneles de inspección/procesos y la no regresión de `/map`.

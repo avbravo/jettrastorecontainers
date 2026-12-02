@@ -2246,7 +2246,23 @@ public class JettraStorePlugin {
         if (peers.isEmpty()) {
             return;
         }
-        long deadline = System.currentTimeMillis() + 1200L;
+        // Notificar también a los pares vivos que el PRIMARY se detuvo (útil en paradas abruptas / Docker stop)
+        for (ServerNodeInfo peer : peers) {
+            try (java.net.Socket s = new java.net.Socket()) {
+                s.setTcpNoDelay(true);
+                s.connect(new java.net.InetSocketAddress(peer.getHost(), peer.getPort()), 250);
+                s.setSoTimeout(350);
+                try (var bos = new java.io.BufferedOutputStream(s.getOutputStream(), 4096);
+                     var bis = new java.io.BufferedInputStream(s.getInputStream(), 4096)) {
+                    var frame = io.jettra.store.cluster.JettraRaftFrame.nodeStopping(
+                            1L, stoppedPrimaryId, "PRIMARY", "Stopped from JettraStoreExplorer");
+                    io.jettra.store.cluster.JettraClusterProtocol.writeFrame(bos, frame);
+                    io.jettra.store.cluster.JettraClusterProtocol.readFrame(bis);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        long deadline = System.currentTimeMillis() + 1500L;
         int probeTimeout = Math.min(350, Math.max(120, this.healthCheckTimeoutMs));
         while (System.currentTimeMillis() < deadline) {
             boolean promotedDetected = false;

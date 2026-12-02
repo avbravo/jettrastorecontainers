@@ -3711,3 +3711,16 @@ Para garantizar persistencia binaria consistente y trazable por cada `Bucket` e 
    - Al abrir o recuperar una base de datos (`JettraDatabase.loadBucketRecordsFromDiskIfNeeded()` + `synchronizeLoadedIndexesWithEngines()`), `JettraStore` recupera los registros desde las páginas `.jettra` verificadas y reconstruye/sincroniza las estructuras de índice en memoria y las secuencias `AUTO_INCREMENT`.
 3. **Verificación automatizada (`JettraTestRunner`):**
    - `BucketDirectoryPageAndIndexTest` valida creación de directorios de bucket, particionamiento en múltiples páginas `.jettra`, detección de corrupción CRC32, recuperación completa tras reinicio sin JSON heredados y ausencia de escritura en disco bajo `JVM-RAM`.
+
+
+---
+
+### 7.10 Sincronización Total Multi-Nodo, Catch-Up y Telemetría en Tiempo Real `/api/v1/cluster/metrics` (RF-60)
+
+1. **Replicación integral y persistencia en `SECONDARY` (`JettraClusterTransportServer`):**
+   - Toda creación/eliminación de bases de datos, creación/eliminación de buckets (creando su directorio en disco en modos persistentes `OFF-HEAP`/`DISK-MEMORY`), operaciones CRUD de registros (`PUT`/`DELETE` KV y Documentos) e índices invoca `db.flushPersistentStorage()` en cada réplica `SECONDARY` y emite eventos `ClusterLiveEvent.TYPE_DATA_TRANSFER` junto con procesos vivos de replicación (`Replicating Bucket`, `Transferring .jettra page`, `Replicating Index`).
+2. **Catch-up automático y estado de sincronización (`JettraStoreServer`):**
+   - Al incorporarse o reconectarse un nodo `SECONDARY`, marca su estado como `SYNCING`, solicita el catálogo e instantáneas completas al `PRIMARY`, registra `Catch-up completed` y vuelve a `ONLINE`.
+3. **Endpoint de telemetría por nodo (`GET /api/v1/cluster/metrics`):**
+   - Expone en tiempo real el rol, estado (`ONLINE`/`SYNCING`/`DEGRADED`), inventario local completo (`databaseCount`, `totalBuckets`, `totalRecords`, `totalBytes`, detalle por base de datos y bucket), procesos activos (`activeProcesses`) y eventos recientes (`recentEvents`).
+4. **Cobertura `JettraTestRunner`:** `RealTimeSyncAndMetricsTest` verifica replicación completa en un clúster de 3 nodos (`PRIMARY` + 2 `SECONDARY`), paridad de conteos en `/api/v1/cluster/metrics` y catch-up automático tras caída y reconexión de `node-03`.

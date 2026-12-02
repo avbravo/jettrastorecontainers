@@ -3567,4 +3567,89 @@ public final class JettraClient implements AutoCloseable {
             }
         } catch (Exception ignored) {}
     }
+
+    /**
+     * RF-60: Consulta de forma no bloqueante las métricas en tiempo real de sincronización e inventario
+     * (bases de datos, cantidad de buckets, cantidad de registros, procesos activos) de un nodo JettraStore
+     * a través de {@code GET /api/v1/cluster/metrics}.
+     */
+    public String fetchNodeSyncMetricsJson(String host, int restPort, int timeoutMs) {
+        if (host == null || host.isBlank() || restPort <= 0 || restPort > 65535) {
+            return null;
+        }
+        int effectiveTimeout = Math.max(200, timeoutMs > 0 ? timeoutMs : 1200);
+        try {
+            java.net.http.HttpClient hc = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofMillis(effectiveTimeout))
+                    .build();
+            java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://" + host.trim() + ":" + restPort + "/api/v1/cluster/metrics"))
+                    .timeout(java.time.Duration.ofMillis(effectiveTimeout))
+                    .GET()
+                    .build();
+            var resp = hc.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200 && resp.body() != null && !resp.body().isBlank()) {
+                return resp.body();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * RF-60: Suscribe un consumidor asíncrono (Virtual Thread) al stream SSE {@code /api/v1/cluster/live?stream=true}
+     * de eventos de replicación en tiempo real sin bloquear operaciones de lectura/escritura.
+     *
+     * @return Handle {@link AutoCloseable} para cerrar la suscripción limpiamente.
+     */
+    public AutoCloseable subscribeReplicationEvents(
+            String host,
+            int restPort,
+            java.util.function.Consumer<String> onEventJson) {
+        if (host == null || host.isBlank() || restPort <= 0 || onEventJson == null) {
+            return () -> {};
+        }
+        java.util.concurrent.atomic.AtomicBoolean active = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicReference<java.io.InputStream> streamRef = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread worker = Thread.ofVirtual().name("jettra-rf60-sse-" + host + "-" + restPort).start(() -> {
+            try {
+                java.net.http.HttpClient hc = java.net.http.HttpClient.newBuilder()
+                        .connectTimeout(java.time.Duration.ofMillis(1500))
+                        .build();
+                java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                        .uri(java.net.URI.create("http://" + host.trim() + ":" + restPort + "/api/v1/cluster/live?stream=true"))
+                        .header("Accept", "text/event-stream")
+                        .GET()
+                        .build();
+                var resp = hc.send(req, java.net.http.HttpResponse.BodyHandlers.ofInputStream());
+                if (resp.statusCode() != 200) {
+                    return;
+                }
+                try (java.io.InputStream is = resp.body();
+                     var br = new java.io.BufferedReader(new java.io.InputStreamReader(is, java.nio.charset.StandardCharsets.UTF_8))) {
+                    streamRef.set(is);
+                    String line;
+                    while (active.get() && (line = br.readLine()) != null) {
+                        if (line.startsWith("data:")) {
+                            String json = line.substring("data:".length()).trim();
+                            if (!json.isEmpty()) {
+                                try {
+                                    onEventJson.accept(json);
+                                } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        });
+        return () -> {
+            active.set(false);
+            java.io.InputStream is = streamRef.getAndSet(null);
+            if (is != null) {
+                try { is.close(); } catch (Exception ignored) {}
+            }
+            worker.interrupt();
+        };
+    }
 }

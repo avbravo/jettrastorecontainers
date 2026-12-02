@@ -274,6 +274,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         Div navCluster = Div.of(
                 createNavLink("/cluster", "🌐 Nodos del Clúster", isActive("cluster", "nodes")),
                 createNavLink("/map", "🗺️ Mapa de Transferencia", isActive("map", "transfer")),
+                createNavLink("/real", "🧊 Grafo 3D Tiempo Real", isActive("real")),
                 createNavLink("/status", "🩺 Estatus y Telemetría", isActive("status", "telemetry")),
                 createNavLink("/police", "🚨 Centinelas Police", isActive("police", "sentinels"))
         );
@@ -346,6 +347,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         List<Widget> tabWidgets = new ArrayList<>();
         tabWidgets.add(createTabLink("/cluster", "🌐 Nodos", isActive("cluster", "nodes")));
         tabWidgets.add(createTabLink("/map", "🗺️ Mapa", isActive("map", "transfer")));
+        tabWidgets.add(createTabLink("/real", "🧊 Grafo 3D", isActive("real")));
         tabWidgets.add(createTabLink("/status", "🩺 Estatus", isActive("status", "telemetry")));
         tabWidgets.add(createClusterDependentTabLink("/databases", "🗄️ Bases de Datos", isActive("databases", "engines"), clusterHasOnlineNodes));
         tabWidgets.add(createClusterDependentTabLink("/examples", "📚 Ejemplos", isActive("examples"), clusterHasOnlineNodes));

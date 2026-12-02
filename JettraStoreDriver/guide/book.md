@@ -1563,3 +1563,11 @@ En el modelo de arranque desacoplado de **JettraStore**:
 * **`JettraClient.getBucketPageStats(databaseName, bucketName)` y `listBucketPageStats(databaseName)`:** Exponen desde el almacenamiento local o desde instantáneas Raft remotas (`bucketPageStats` en `JettraDatabase`) la ruta real del directorio del `Bucket`, la cantidad de páginas `.jettra`, el total de bytes persistidos, los nombres de página (`page_000001.jettra`, ...) y el estado de verificación CRC32.
 * **Sincronización tras creación/eliminación de índices y reinicios:** `JettraClient.createIndex(...)` y `dropIndex(...)` persisten los metadatos y archivos `.idx.jettra` por bucket cuando el modo de almacenamiento es persistente (`OFF-HEAP` / `DISK-MEMORY`), garantizando que tras un reinicio del servidor `findIdsByBucketIndex` y `findIdsByNumericRange` operen con índices sincronizados.
 * **Cobertura `JettraTestRunner`:** `BucketPageAndIndexDriverTest` verifica la persistencia de páginas `.jettra`, el reporte de `BucketPageStats` y la consulta indexada tras reinicio completo del servidor `JettraStoreServer`.
+
+
+---
+
+## Métricas de Sincronización y Suscripción de Eventos en Tiempo Real (RF-60)
+
+* **`JettraClient.fetchNodeSyncMetricsJson(host, restPort, timeoutMs)`:** Consulta de forma no bloqueante `GET /api/v1/cluster/metrics` en cualquier nodo del clúster para obtener su inventario local en vivo (bases de datos, cantidad de buckets, cantidad de registros, tamaño en bytes y procesos activos de sincronización).
+* **`JettraClient.subscribeReplicationEvents(host, restPort, onEventJson)`:** Abre una suscripción asíncrona en un **Virtual Thread** hacia el stream SSE `GET /api/v1/cluster/live?stream=true` y entrega cada evento de replicación en tiempo real sin bloquear lecturas ni escrituras, devolviendo un `AutoCloseable` para cierre limpio.

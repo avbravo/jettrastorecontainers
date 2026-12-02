@@ -95,6 +95,37 @@ public final class JettraStoreServer implements AutoCloseable {
         return resolveClusterStateFile();
     }
 
+    public record SyncProcessEntry(String stage, String target, String details, int progress, long timestamp) {}
+
+    private volatile String syncState = "ONLINE";
+    private final java.util.Deque<SyncProcessEntry> recentSyncProcesses = new java.util.concurrent.ConcurrentLinkedDeque<>();
+
+    public String getSyncState() {
+        return syncState;
+    }
+
+    public void setSyncState(String state) {
+        if (state != null && !state.isBlank()) {
+            this.syncState = state.trim().toUpperCase(java.util.Locale.ROOT);
+        }
+    }
+
+    public void recordSyncProcess(String stage, String target, String details, int progress) {
+        recentSyncProcesses.addFirst(new SyncProcessEntry(
+                stage != null ? stage : "Sync",
+                target != null ? target : "",
+                details != null ? details : "",
+                Math.max(0, Math.min(100, progress)),
+                System.currentTimeMillis()));
+        while (recentSyncProcesses.size() > 30) {
+            recentSyncProcesses.pollLast();
+        }
+    }
+
+    public List<SyncProcessEntry> getRecentSyncProcesses() {
+        return new ArrayList<>(recentSyncProcesses);
+    }
+
     public synchronized byte[] readLiveClusterStateBytes() {
         try {
             Path stateFile = resolveClusterStateFile();
@@ -216,6 +247,7 @@ public final class JettraStoreServer implements AutoCloseable {
         httpServer.createContext("/api/v1/cluster/replicate", new ReplicateHandler());
         httpServer.createContext("/api/v1/cluster/events", new ClusterEventsHandler());
         httpServer.createContext("/api/v1/cluster/live", new ClusterLiveHandler());
+        httpServer.createContext("/api/v1/cluster/metrics", new ClusterMetricsHandler());
         httpServer.createContext("/api/v1/police/alerts", new PoliceHandler());
         httpServer.start();
 
@@ -918,6 +950,146 @@ public final class JettraStoreServer implements AutoCloseable {
         }
     }
 
+    private class ClusterMetricsHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendResponse(exchange, 405, "{\"error\":\"Method not allowed\"}");
+                return;
+            }
+            sendResponse(exchange, 200, buildNodeMetricsJson());
+        }
+    }
+
+    public String buildNodeMetricsJson() {
+        List<String> dbNames = listDatabaseNames();
+        long totalBuckets = 0;
+        long totalRecords = 0;
+        long totalBytes = 0;
+        StringBuilder dbsJson = new StringBuilder("[");
+        for (int i = 0; i < dbNames.size(); i++) {
+            String dbName = dbNames.get(i);
+            JettraDatabase db = databases.get(dbName);
+            if (db == null) {
+                try {
+                    db = getOrCreateDatabaseInternal(dbName, false);
+                } catch (Exception ignored) {
+                }
+            }
+            Set<String> buckets = db != null ? db.getAllBucketNames() : Set.of();
+            long bucketCount = buckets.size();
+            long recordCount = db != null ? db.getAllRecordCount() : 0L;
+            long dbBytes = computeDatabaseStorageBytes(dbName);
+            String storageMode = db != null ? db.getStorageMode().getCode() : getDatabaseStorageMode(dbName).getCode();
+            totalBuckets += bucketCount;
+            totalRecords += recordCount;
+            totalBytes += dbBytes;
+
+            if (i > 0) dbsJson.append(",");
+            dbsJson.append("{")
+                   .append("\"name\":\"").append(escapeMetricsJson(dbName)).append("\",")
+                   .append("\"storageMode\":\"").append(escapeMetricsJson(storageMode)).append("\",")
+                   .append("\"bucketCount\":").append(bucketCount).append(",")
+                   .append("\"recordCount\":").append(recordCount).append(",")
+                   .append("\"bytes\":").append(dbBytes).append(",")
+                   .append("\"buckets\":[");
+            int bi = 0;
+            for (String bName : buckets) {
+                if (bi++ > 0) dbsJson.append(",");
+                long bRecs = 0;
+                if (db != null) {
+                    var docEng = db.getDocumentEngineIfPresent(bName);
+                    if (docEng != null) bRecs += docEng.count();
+                    if (db.getKeyValueEngineNames().contains(bName)) {
+                        bRecs += db.getKeyValueEngine(bName).size();
+                    }
+                }
+                dbsJson.append("{\"name\":\"").append(escapeMetricsJson(bName)).append("\",\"records\":").append(bRecs).append("}");
+            }
+            dbsJson.append("]}");
+        }
+        dbsJson.append("]");
+
+        List<SyncProcessEntry> procs = getRecentSyncProcesses();
+        StringBuilder procsJson = new StringBuilder("[");
+        for (int i = 0; i < procs.size(); i++) {
+            SyncProcessEntry p = procs.get(i);
+            if (i > 0) procsJson.append(",");
+            procsJson.append("{")
+                     .append("\"stage\":\"").append(escapeMetricsJson(p.stage())).append("\",")
+                     .append("\"target\":\"").append(escapeMetricsJson(p.target())).append("\",")
+                     .append("\"details\":\"").append(escapeMetricsJson(p.details())).append("\",")
+                     .append("\"progress\":").append(p.progress()).append(",")
+                     .append("\"timestamp\":").append(p.timestamp())
+                     .append("}");
+        }
+        procsJson.append("]");
+
+        List<ClusterLiveEvent> events = JettraClusterEventBus.getInstance().getRecentEvents(15);
+        StringBuilder evJson = new StringBuilder("[");
+        for (int i = 0; i < events.size(); i++) {
+            if (i > 0) evJson.append(",");
+            evJson.append(events.get(i).toJson());
+        }
+        evJson.append("]");
+
+        long term = Math.max(1L, config.getClusterStateVersion());
+        return "{"
+                + "\"nodeId\":\"" + escapeMetricsJson(config.getNodeId()) + "\","
+                + "\"role\":\"" + escapeMetricsJson(config.getNodeRole().name()) + "\","
+                + "\"syncState\":\"" + escapeMetricsJson(syncState) + "\","
+                + "\"ip\":\"" + escapeMetricsJson(config.getNodeIp()) + "\","
+                + "\"grpcPort\":" + config.getGrpcPort() + ","
+                + "\"restPort\":" + (boundRestPort > 0 ? boundRestPort : config.getRestPort()) + ","
+                + "\"raftTerm\":" + term + ","
+                + "\"databaseCount\":" + dbNames.size() + ","
+                + "\"totalBuckets\":" + totalBuckets + ","
+                + "\"totalRecords\":" + totalRecords + ","
+                + "\"totalBytes\":" + totalBytes + ","
+                + "\"timestamp\":" + System.currentTimeMillis() + ","
+                + "\"databases\":" + dbsJson + ","
+                + "\"activeProcesses\":" + procsJson + ","
+                + "\"recentEvents\":" + evJson
+                + "}";
+    }
+
+    private long computeDatabaseStorageBytes(String dbName) {
+        try {
+            Path storageDir = Path.of(config.getStoragePath());
+            long sum = 0L;
+            Path meta = storageDir.resolve(dbName + "_meta.json");
+            if (Files.exists(meta)) sum += Files.size(meta);
+            Path dbDir = storageDir.resolve(dbName);
+            if (Files.isDirectory(dbDir)) {
+                try (var stream = Files.walk(dbDir)) {
+                    sum += stream.filter(Files::isRegularFile).mapToLong(p -> {
+                        try { return Files.size(p); } catch (IOException e) { return 0L; }
+                    }).sum();
+                }
+            }
+            return sum;
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
+
+    private static String escapeMetricsJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "");
+    }
+
+    private static boolean isPeerTcpReachable(String host, int port, int timeoutMs) {
+        if (host == null || host.isBlank() || port <= 0 || port > 65535) {
+            return false;
+        }
+        try (java.net.Socket s = new java.net.Socket()) {
+            s.connect(new java.net.InetSocketAddress(host.trim(), port), Math.max(80, timeoutMs));
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public static JettraStoreServer getActiveInstance() {
         return activeInstance;
     }
@@ -1323,11 +1495,13 @@ public final class JettraStoreServer implements AutoCloseable {
             String.format("Nodo '%s' notificó parada controlada.", senderNodeId),
             details
         );
-        boolean wasPrimary = false;
-        for (ClusterNode p : ringEngine.getPeers()) {
-            if (p.getId().equalsIgnoreCase(senderNodeId) && p.getRole() == ClusterNode.Role.PRIMARY) {
-                wasPrimary = true;
-                break;
+        boolean wasPrimary = details != null && details.toUpperCase(java.util.Locale.ROOT).startsWith("PRIMARY:");
+        if (!wasPrimary && ringEngine != null) {
+            for (ClusterNode p : ringEngine.getPeers()) {
+                if (p.getId().equalsIgnoreCase(senderNodeId) && p.getRole() == ClusterNode.Role.PRIMARY) {
+                    wasPrimary = true;
+                    break;
+                }
             }
         }
         if (wasPrimary || "node-01".equalsIgnoreCase(senderNodeId)) {
@@ -1366,6 +1540,7 @@ public final class JettraStoreServer implements AutoCloseable {
             config.setNodeRole(ClusterNode.Role.SECONDARY);
             lastLeaderHeartbeatTime = System.currentTimeMillis();
         }
+        failoverInProgress.set(false);
         JettraClusterEventBus.getInstance().publish(
             ClusterLiveEvent.TYPE_LEADER_PROMOTED,
             newLeaderId, "cluster",
@@ -1529,13 +1704,23 @@ public final class JettraStoreServer implements AutoCloseable {
         } catch (Exception ignored) {}
     }
 
+    private volatile String lastFailoverDeadLeaderId = "";
+    private volatile long lastFailoverEpochMs = 0L;
+
     public synchronized void initiateFailover(String deadLeaderId, String reason) {
         if (config.getNodeRole() == ClusterNode.Role.PRIMARY) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        String deadKey = deadLeaderId != null ? deadLeaderId.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        if (!deadKey.isEmpty() && deadKey.equals(lastFailoverDeadLeaderId) && (now - lastFailoverEpochMs) < 1500L) {
             return;
         }
         if (!failoverInProgress.compareAndSet(false, true)) {
             return;
         }
+        lastFailoverDeadLeaderId = deadKey;
+        lastFailoverEpochMs = now;
         try {
             if (ringEngine != null) {
                 ClusterNode deadPeer = ringEngine.getPeer(deadLeaderId);
@@ -1555,9 +1740,23 @@ public final class JettraStoreServer implements AutoCloseable {
             candidates.add(config.getNodeId());
 
             if (ringEngine != null) {
+                Map<String, String> knownStatuses = config.getClusterNodeStatuses();
                 for (ClusterNode peer : ringEngine.getPeers()) {
-                    if (!peer.getId().equalsIgnoreCase(deadLeaderId) && peer.getStatus() != ClusterNode.NodeStatus.OFFLINE) {
+                    if (peer.getId().equalsIgnoreCase(deadLeaderId)) {
+                        peer.markOffline();
+                        continue;
+                    }
+                    String st = knownStatuses != null ? knownStatuses.get(peer.getId().toLowerCase(java.util.Locale.ROOT)) : null;
+                    if ("STOPPED".equalsIgnoreCase(st) || peer.getStatus() == ClusterNode.NodeStatus.OFFLINE) {
+                        peer.markOffline();
+                        continue;
+                    }
+                    // Verificar alcanzabilidad TCP real antes de incluir un par como candidato elegible
+                    // para evitar que un ex-PRIMARY caído (ej. node-01) bloquee la promoción de node-03.
+                    if (isPeerTcpReachable(peer.getIp(), peer.getPort(), 250)) {
                         candidates.add(peer.getId());
+                    } else {
+                        peer.markOffline();
                     }
                 }
             }
@@ -1593,10 +1792,7 @@ public final class JettraStoreServer implements AutoCloseable {
                 System.out.printf("[JettraStoreServer] ℹ️ Esperando asunción de PRIMARY por nodo candidato '%s'...%n", chosen);
             }
         } finally {
-            Thread.ofVirtual().start(() -> {
-                try { Thread.sleep(3000); } catch (Exception ignored) {}
-                failoverInProgress.set(false);
-            });
+            failoverInProgress.set(false);
         }
     }
 
@@ -1669,6 +1865,9 @@ public final class JettraStoreServer implements AutoCloseable {
             return false;
         }
 
+        setSyncState("SYNCING");
+        recordSyncProcess("Syncing DB", primaryPeer.getId(),
+                "Solicitando catálogo e instantáneas completas al PRIMARY " + primaryPeer.getId(), 15);
         System.out.printf("[JettraStoreServer] 🔄 [SYNC] Nodo SECUNDARIO '%s' solicitando catálogo e instantáneas completas al PRIMARY '%s' (%s:%d)...%n",
             config.getNodeId(), primaryPeer.getId(), primaryPeer.getIp(), primaryPeer.getPort());
 
@@ -1731,6 +1930,9 @@ public final class JettraStoreServer implements AutoCloseable {
             "synced_dbs=" + String.join(",", primaryDbs)
         );
 
+        recordSyncProcess("Catch-up completed", config.getNodeId(),
+                syncCount + " base(s) sincronizadas desde PRIMARY " + primaryPeer.getId(), 100);
+        setSyncState("ONLINE");
         System.out.printf("[JettraStoreServer] ✅ [SYNC] Nodo SECUNDARIO '%s' sincronizado formalmente con el estado del clúster (%d bases de datos procesadas).%n",
             config.getNodeId(), syncCount);
         return true;
