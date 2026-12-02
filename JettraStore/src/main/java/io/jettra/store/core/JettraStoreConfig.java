@@ -271,8 +271,10 @@ public final class JettraStoreConfig {
         }
 
         this.storagePath = effectivePath;
-        this.memTableSizeMb = Integer.parseInt(props.getProperty("jettra.storage.memtable.size.mb", "16"));
-        this.ramGlobalLimitMb = Integer.parseInt(props.getProperty("jettra.storage.ram.global.limit.mb", "512"));
+        this.memTableSizeMb = Integer.parseInt(getPropOrEnv(
+            props, "jettra.storage.memtable.size.mb", "JETTRA_MEMTABLE_SIZE_MB", "128"));
+        this.ramGlobalLimitMb = Integer.parseInt(getPropOrEnv(
+            props, "jettra.storage.ram.global.limit.mb", "JETTRA_RAM_GLOBAL_LIMIT_MB", "2048"));
         this.offHeapDirect = Boolean.parseBoolean(props.getProperty("jettra.storage.offheap.direct", "true"));
         this.fileExtension = props.getProperty("jettra.storage.file.extension", ".jettra");
         String modeStr = getPropOrEnv(props, 

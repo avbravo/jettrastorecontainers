@@ -78,7 +78,8 @@ for candidate in "JettraStore-1.0-SNAPSHOT-uber.jar" "target/JettraStore-1.0-SNA
     fi
 done
 
-JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms128m -Xmx512m -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=256m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2}"
+#JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms128m -Xmx512m -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=256m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2}"
+ JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"
 CLUSTER_FLAG=""
 [ -n "${CLUSTER_CONFIG}" ] && [ -f "${CLUSTER_CONFIG}" ] && CLUSTER_FLAG="-Dcluster.config.path=${CLUSTER_CONFIG}"
 

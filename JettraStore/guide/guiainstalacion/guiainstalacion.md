@@ -66,6 +66,13 @@ Ejecute el nodo
 ./start-node.sh
 ``` 
 
+Verifica en start-node.sh las configuraciones de la memoria RAM para el JETTRA_JAVA_OPTS
+
+``` 
+JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"
+``` 
+
+
 Se muestra la salida en consola
 
 ![](images/03-start.png)

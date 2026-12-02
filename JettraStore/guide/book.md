@@ -53,6 +53,7 @@
    - [7.5 Consolidación Operativa en Contenedores, Script `start-node.sh` y Cierre Limpio en Pruebas (RF-36)](#75-consolidación-operativa-en-contenedores-script-start-nodesh-y-cierre-limpio-en-pruebas-rf-36)
    - [7.6 Arranque por Endpoints en `microprofile-config.properties`, Eventos `PRIMARY`/`SECONDARY` y Diagnóstico Interactivo (RF-37)](#76-arranque-por-endpoints-en-microprofile-configproperties-eventos-primarysecondary-y-diagnóstico-interactivo-rf-37)
    - [7.11 Ajuste de Memoria JVM (`2 GB` Heap) en Docker Compose para `JettraStoreShell` y `JettraStoreExplorer` (RF-61)](#711-ajuste-de-memoria-jvm-2-gb-heap-en-docker-compose-para-jettrastoreshell-y-jettrastoreexplorer-rf-61)
+   - [7.12 Parámetros `2 GB` en `microprofile-config.properties`, Dimensionamiento de `MemTable` y Precedencia (`java -jar` vs `start-node.sh`)](#712-parámetros-2-gb-en-microprofile-configproperties-dimensionamiento-de-memtable-y-precedencia-java--jar-vs-start-nodesh)
 
 ---
 
@@ -3787,3 +3788,47 @@ $$\text{Memoria Contenedor} \ge \text{Heap } (-Xmx) + \text{Metaspace} + \text{D
 1. **Validación sintáctica y resolución de variables:** Ejecutar `docker compose config` (o validador YAML equivalente) en `JettraStoreShell/`, `JettraStoreExplorer/` y la raíz del repositorio antes de levantar servicios.
 2. **Inspección en tiempo de ejecución:** Verificar que los contenedores reciben el heap y el GC esperados (`docker exec <contenedor> jcmd 1 VM.flags` o logs de inicio).
 3. **Respeto de presupuesto del host:** Asegurar que en despliegues combinados en el mismo host (`3 nodos JettraStore + Explorer + Shell`) la suma de `mem_limit` no supere la RAM física disponible, pudiendo acotar temporalmente mediante variables `JETTRA_SHELL_MEM_LIMIT`, `JETTRA_EXPLORER_MEM_LIMIT`, `JETTRA_SHELL_JAVA_OPTS` o `JETTRA_EXPLORER_JAVA_OPTS`.
+
+
+---
+
+### 7.12 Parámetros `2 GB` en `microprofile-config.properties`, Dimensionamiento de `MemTable` y Precedencia (`java -jar` vs `start-node.sh`)
+
+#### 1. Actualización de `microprofile-config.properties` a 2 GB y Evaluación de `MemTable`
+
+En [`JettraStore/src/main/resources/META-INF/microprofile-config.properties`](../src/main/resources/META-INF/microprofile-config.properties) se actualizaron los parámetros de memoria del motor:
+
+```properties
+# MemTable y Memoria Off-Heap (Panama FFM)
+# Configuración anterior: jettra.storage.memtable.size.mb=16 / jettra.storage.ram.global.limit.mb=512
+jettra.storage.memtable.size.mb=128
+jettra.storage.ram.global.limit.mb=2048
+```
+
+* **¿Es adecuado el tamaño de `MemTable` (`16 MB` vs `128 MB`) para un límite global de `2 GB` (`2048 MB`)?**
+  * **`16 MB` quedaba subdimensionado (`0.78%` de 2 GB):** `NativeMemTable` reserva memoria nativa fuera del heap (`Arena.ofShared()`) **por cada base de datos abierta** al recibir la primera escritura. Con `16 MB`, lotes de ingesta o migraciones SQL saturan la MemTable prematuramente provocando *flushes* frecuentes hacia `.jettra`.
+  * **`128 MB` es el tamaño recomendado (`6.25%` de 2 GB):** Coincide con la plantilla interna de `JettraConfigValidator`, multiplica por `8x` el búfer por base de datos para absorber picos de escritura y, al asignarse de forma perezosa (*lazy*) al primer `append(...)`, permite mantener múltiples bases activas simultáneamente dentro del presupuesto de `2048 MB` sin saturar la memoria Off-Heap ni competir con el heap de `2 GB` (`-Xmx2g`).
+  * Además, `JettraStoreConfig` admite sobrescritura por `-Djettra.storage.memtable.size.mb`, `-Djettra.storage.ram.global.limit.mb`, o variables `JETTRA_MEMTABLE_SIZE_MB` / `JETTRA_RAM_GLOBAL_LIMIT_MB`.
+
+#### 2. Jerarquía de Privilegios: Ejecución Directa `java -jar` vs `start-node.sh`
+
+Es fundamental distinguir **dos planos distintos** de configuración: **parámetros de la JVM** (reservados antes de arrancar Java) y **propiedades de aplicación** (leídas por `JettraStoreConfig`).
+
+| Plano / Parámetro | Ejecución directa `java -jar JettraStore-1.0-SNAPSHOT-uber.jar` | Ejecución mediante `./start-node.sh` | ¿Quién tiene privilegio efectivo? |
+| :--- | :--- | :--- | :--- |
+| **Memoria JVM (`-Xms`, `-Xmx2g`, `MaxMetaspaceSize`, `MaxDirectMemorySize`, `-XX:+UseZGC`, `-XX:+UseCompactObjectHeaders`)** | `microprofile-config.properties` **NO** controla el Heap JVM. Si no pasas `-Xmx2g` ni flags GC en el comando `java` (o vía `JAVA_OPTS`/`JAVA_TOOL_OPTIONS` exportadas), la JVM usa sus valores ergonómicos por defecto. | `start-node.sh` define `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` y arranca la JVM con esos flags (`--enable-preview`, `--enable-native-access=ALL-UNNAMED`). | **`start-node.sh`** (o `JAVA_OPTS` del entorno si ya está exportada antes de ejecutar `start-node.sh`). Nunca `microprofile-config.properties`. |
+| **Identidad, Red y Directorio de Estado** (`cluster.node.id`, `cluster.node.role`, `cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port`, `jettra.cluster_state_config_dir`) | `JettraStoreConfig` aplica: **1)** `-D...` en línea de comandos, **2)** Variables de entorno (`CLUSTER_NODE_*`, `JETTRA_*`), **3)** `microprofile-config.properties`, **4)** Valores por defecto. | `start-node.sh` resuelve `arg CLI ($1/$2/$3/$4)` > `ENV` > `microprofile-config.properties` y **los inyecta como `-D...`** al ejecutar `java`. Por ello, dentro de Java prevalecen los `-D...` de `start-node.sh`. | **Flags `-D` / argumentos de `start-node.sh`** > **Variables de entorno** > **`microprofile-config.properties`**. |
+| **Motor de Almacenamiento y Memoria Interna** (`jettra.storage.memtable.size.mb`, `jettra.storage.ram.global.limit.mb`, `jettra.storage.mode`, `jettra.storage.path`, `jettrapolice.*`, `jettra.index.*`) | Se leen en orden `-D...` > `ENV` (`JETTRA_*`) > `microprofile-config.properties` (`-Dmicroprofile.config.file=...` o archivo ubicado por `JettraConfigValidator`). | `start-node.sh` pasa `-Dmicroprofile.config.file="${MP_CONFIG}"` pero **no** sobrescribe con `-D` estas claves por defecto, por lo que toma directamente los valores de `microprofile-config.properties` (ej. `128` MB y `2048` MB), salvo que el operador añada `-D` o variables de entorno. | **`-D...` / `ENV` explícitos > `microprofile-config.properties`** (con `start-node.sh` respetando `microprofile-config.properties` en estas claves). |
+
+#### 3. Resumen Operativo para Despliegue con `2 GB` de Heap
+
+* **Con `./start-node.sh`:** Obtienes automáticamente `-Xms512m -Xmx2g`, ZGC Generacional, Compact Object Headers, `Panama FFM` habilitado, más `memtable=128 MB` y `ram.global.limit=2048 MB` desde `microprofile-config.properties`.
+* **Con `java -jar` directo:** Si requieres exactamente los mismos `2 GB` de Heap y flags Java 25+, debes pasarlos explícitamente en la invocación porque `microprofile-config.properties` solo gobierna la configuración interna de JettraStore:
+
+```bash
+java --enable-preview --enable-native-access=ALL-UNNAMED \
+     -Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m \
+     -XX:+UseZGC -XX:+UseCompactObjectHeaders \
+     -Dmicroprofile.config.file=config/microprofile-config.properties \
+     -jar JettraStore-1.0-SNAPSHOT-uber.jar
+```
