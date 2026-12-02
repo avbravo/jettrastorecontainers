@@ -56,6 +56,7 @@
    - [7.12 Parámetros `2 GB` en `microprofile-config.properties`, Dimensionamiento de `MemTable` y Precedencia (`java -jar` vs `start-node.sh`)](#712-parámetros-2-gb-en-microprofile-configproperties-dimensionamiento-de-memtable-y-precedencia-java--jar-vs-start-nodesh)
    - [7.13 Despliegue de `docker-compose.yml` por Nodo con `create-nodes.sh` (RF-63)](#713-despliegue-de-docker-composeyml-por-nodo-con-create-nodessh-rf-63)
    - [7.14 Selección Interactiva de Puertos gRPC/REST en `create-nodes.sh` (RF-64)](#714-selección-interactiva-de-puertos-grpcrest-en-create-nodessh-rf-64)
+   - [7.15 Configuración Interactiva de `cluster.node.ip` en `create-nodes.sh` (RF-65)](#715-configuración-interactiva-de-clusternodeip-en-create-nodessh-rf-65)
 
 ---
 
@@ -3861,3 +3862,20 @@ Ingrese 1 o 2?
 
 * **Opción `1` (por defecto al presionar Enter):** Incrementa automáticamente ambos puertos a partir de los valores base leídos de `microprofile-config.properties` (ej. `node-01`: `50001`/`60001`, `node-02`: `50002`/`60002`, `node-03`: `50003`/`60003`) para ejecutar varios nodos en una misma máquina.
 * **Opción `2`:** Conserva idénticos `cluster.node.grpc.port` y `cluster.node.rest.port` (`50001`/`60001` o los definidos en el `microprofile-config.properties` origen) en el nodo `PRIMARY` y en todos los nodos `SECONDARY` (útil cuando cada nodo se despliega en hosts o contenedores separados con distinta IP).
+
+
+---
+
+### 7.15 Configuración Interactiva de `cluster.node.ip` en `create-nodes.sh` (RF-65)
+
+Adicionalmente al selector de puertos (**RF-64**), [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) solicita al operador cómo asignar el parámetro `cluster.node.ip` en el `config/microprofile-config.properties` de cada nodo generado:
+
+```text
+Modificar cluster.node.ip de microprofile-config.properties
+1. Conservar el establecido en cluster.node.ip
+2. Reemplazarlo por el IP del computador actual
+Seleccione 1 o 2.
+```
+
+* **Opción `1` (por defecto al presionar Enter):** Conserva el valor configurado en `cluster.node.ip` dentro de `src/main/resources/META-INF/microprofile-config.properties` (por defecto `127.0.0.1`).
+* **Opción `2`:** Detecta automáticamente la IP de red activa del equipo actual mediante `ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}'` (con respaldo `hostname -I`) y la escribe en `cluster.node.ip` de cada nodo creado.

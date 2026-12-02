@@ -54,12 +54,14 @@ read_property_from_file() {
 
 # -----------------------------------------------------------------------------
 # FUNCIÓN 2: Crea el directorio, copia los archivos y configura el nodo
-# Parámetros: 1) Número de nodo, 2) Rol del nodo (ej: PRIMARY, SECONDARY), 3) Modo puertos (1 o 2)
+# Parámetros: 1) Número de nodo, 2) Rol del nodo (ej: PRIMARY, SECONDARY),
+#             3) Modo puertos (1 o 2), 4) IP del nodo (opcional)
 # -----------------------------------------------------------------------------
 setup_node() {
     local node_num="$1"
     local node_role="$2"
     local port_mode="${3:-1}"
+    local override_ip="${4:-}"
     local node_suffix="${node_num#node-}"
     local node_dir="$HOME/jettra-$node_num"
     local storage_fs_path="$HOME/jettra-storage-${node_suffix}/data"
@@ -123,9 +125,12 @@ setup_node() {
         grpc_port=$((base_grpc_port + node_idx_num - 1))
         rest_port=$((base_rest_port + node_idx_num - 1))
     fi
+    local base_ip
+    base_ip=$(read_property_from_file "$mp_source" 'cluster\.node\.ip' "127.0.0.1")
+    local effective_ip="${override_ip:-$base_ip}"
     update_property "$config_file" "cluster.node.id" "$node_num" "="
     update_property "$config_file" "cluster.node.role" "$node_role" "="
-    update_property "$config_file" "cluster.node.ip" "127.0.0.1" " = "
+    update_property "$config_file" "cluster.node.ip" "$effective_ip" " = "
     update_property "$config_file" "cluster.node.grpc.port" "$grpc_port" " = "
     update_property "$config_file" "cluster.node.rest.port" "$rest_port" " = "
     update_property "$config_file" "jettra.storage.path" "$storage_prop_path" " = "
@@ -135,7 +140,7 @@ setup_node() {
     chmod +x "$start_node_file"
 
     echo "... Directorio de trabajo [$node_dir]"
-    echo "... Puertos [gRPC: $grpc_port | REST: $rest_port]"
+    echo "... IP Nodo  [$effective_ip] | Puertos [gRPC: $grpc_port | REST: $rest_port]"
     echo "... Ruta de almacenamiento [$storage_prop_path]"
 }
 
@@ -162,6 +167,31 @@ if [ "$port_mode" != "1" ] && [ "$port_mode" != "2" ]; then
     exit 1
 fi
 
+echo ""
+echo "Modificar cluster.node.ip de microprofile-config.properties"
+echo "1. Conservar el establecido en cluster.node.ip"
+echo "2. Reemplazarlo por el IP del computador actual"
+read -r -p "Seleccione 1 o 2. " ip_mode
+ip_mode="${ip_mode:-1}"
+
+if [ "$ip_mode" != "1" ] && [ "$ip_mode" != "2" ]; then
+    echo "Error: Opcion invalida '$ip_mode'. Debe ingresar 1 o 2."
+    exit 1
+fi
+
+node_ip_override=""
+if [ "$ip_mode" = "2" ]; then
+    node_ip_override=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
+    if [ -z "$node_ip_override" ]; then
+        node_ip_override=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if [ -z "$node_ip_override" ]; then
+        echo "Advertencia: No se pudo detectar una IP de red activa; se conservara cluster.node.ip de microprofile-config.properties."
+    else
+        echo "... IP detectada del computador actual: $node_ip_override"
+    fi
+fi
+
 for (( i=1; i<=num_nodes; i++ )); do
     printf -v node_id "node-%02d" "$i"
     if [ "$i" -eq 1 ]; then
@@ -169,7 +199,7 @@ for (( i=1; i<=num_nodes; i++ )); do
     else
         role="SECONDARY"
     fi
-    setup_node "$node_id" "$role" "$port_mode"
+    setup_node "$node_id" "$role" "$port_mode" "$node_ip_override"
 done
 
 echo ""
