@@ -68,9 +68,26 @@ Ejecute el nodo
 
 Verifica en start-node.sh las configuraciones de la memoria RAM para el JETTRA_JAVA_OPTS
 
-``` 
+**Ajustes parametros de la maquina Virtual**
+
+
 JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"
-``` 
+
+
+Desglose de cada parámetro para una configuración con menos requerimientos:
+
+${JAVA_OPTS:-...}: Sintaxis de shell que aplica el valor por defecto solo cuando JAVA_OPTS no está definida o está vacía.
+
+-Xms96m: Tamaño inicial del heap de Java fijado en 96 MB. Evita que la JVM tenga que redimensionar el heap repetidamente al arrancar.
+
+-Xmx384m: Tamaño máximo del heap de Java fijado en 384 MB, donde viven los objetos de tu aplicación. Si se supera, se produce OutOfMemoryError: Java heap space.
+
+-XX:MaxMetaspaceSize=192m: Límite máximo para la memoria Metaspace (fuera del heap), usada para metadatos de clases cargadas. Evita que la carga dinámica de clases o classloaders consuman toda la RAM del host.
+
+-XX:MaxDirectMemorySize=192m: Límite máximo para la memoria directa (off-heap, como ByteBuffer.allocateDirect()), habitual en E/S de red, buffers y frameworks reactivos o servidores HTTP.
+
+
+
 
 
 Se muestra la salida en consola
@@ -576,7 +593,7 @@ volumes:
 ```
 
 
-scp -r ~/jettra-node-02 desarrollador@192.168.60.246:/home/desarrollador/jettra-node-02
+
 
 ejecute
 ```bash
@@ -621,20 +638,8 @@ docker compose stop
 
 
 
-# Ajustes parametros de la maquina Virtual
+## Copiar directorios mediante ssh
 
-- JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
-
-
-Desglose de cada parámetro
-${JAVA_OPTS:-...}: Sintaxis de shell que aplica el valor por defecto solo cuando JAVA_OPTS no está definida o está vacía.
-
--Xms96m: Tamaño inicial del heap de Java fijado en 96 MB. Evita que la JVM tenga que redimensionar el heap repetidamente al arrancar.
-
--Xmx384m: Tamaño máximo del heap de Java fijado en 384 MB, donde viven los objetos de tu aplicación. Si se supera, se produce OutOfMemoryError: Java heap space.
-
--XX:MaxMetaspaceSize=192m: Límite máximo para la memoria Metaspace (fuera del heap), usada para metadatos de clases cargadas. Evita que la carga dinámica de clases o classloaders consuman toda la RAM del host.
-
--XX:MaxDirectMemorySize=192m: Límite máximo para la memoria directa (off-heap, como ByteBuffer.allocateDirect()), habitual en E/S de red, buffers y frameworks reactivos o servidores HTTP.
-
-
+```
+scp -r ~/jettra-node-02 desarrollador@192.168.60.246:/home/desarrollador/jettra-node-02
+```

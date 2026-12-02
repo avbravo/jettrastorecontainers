@@ -54,6 +54,7 @@
    - [7.6 Arranque por Endpoints en `microprofile-config.properties`, Eventos `PRIMARY`/`SECONDARY` y Diagnóstico Interactivo (RF-37)](#76-arranque-por-endpoints-en-microprofile-configproperties-eventos-primarysecondary-y-diagnóstico-interactivo-rf-37)
    - [7.11 Ajuste de Memoria JVM (`2 GB` Heap) en Docker Compose para `JettraStoreShell` y `JettraStoreExplorer` (RF-61)](#711-ajuste-de-memoria-jvm-2-gb-heap-en-docker-compose-para-jettrastoreshell-y-jettrastoreexplorer-rf-61)
    - [7.12 Parámetros `2 GB` en `microprofile-config.properties`, Dimensionamiento de `MemTable` y Precedencia (`java -jar` vs `start-node.sh`)](#712-parámetros-2-gb-en-microprofile-configproperties-dimensionamiento-de-memtable-y-precedencia-java--jar-vs-start-nodesh)
+   - [7.13 Despliegue de `docker-compose.yml` por Nodo con `create-nodes.sh` (RF-63)](#713-despliegue-de-docker-composeyml-por-nodo-con-create-nodessh-rf-63)
 
 ---
 
@@ -3832,3 +3833,13 @@ java --enable-preview --enable-native-access=ALL-UNNAMED \
      -Dmicroprofile.config.file=config/microprofile-config.properties \
      -jar JettraStore-1.0-SNAPSHOT-uber.jar
 ```
+
+
+---
+
+### 7.13 Despliegue de `docker-compose.yml` por Nodo con `create-nodes.sh` (RF-63)
+
+El script [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) copia ahora el archivo `JettraStore/docker-compose.yml` dentro de cada directorio generado (`~/jettra-node-01`, `~/jettra-node-02`, `~/jettra-node-03`, ...) sin alterar nunca el archivo `docker-compose.yml` original del repositorio:
+
+* **Nodo `PRIMARY` (`node-01`):** Conserva una copia intacta de `JettraStore/docker-compose.yml`.
+* **Nodos `SECONDARY` (`node-02`, `node-03`, ...):** Reemplaza únicamente en la copia local del nodo las referencias de identidad y rol por defecto (`node-01` → `node-<NN>` y `PRIMARY` → `SECONDARY` en `CLUSTER_NODE_ID`, `CLUSTER_NODE_ROLE`, `JETTRA_NODE_ID`, `JETTRA_NODE_ROLE`, `NODE_ID_VAL` y `ROLE_UPPER`), manteniendo intactos el `docker-compose.yml` origen y la lógica condicional de arranque.

@@ -74,6 +74,20 @@ setup_node() {
         sed -i 's|-jar target/|-jar |g' "$start_node_file"
     fi
 
+    # 3b. Copiar docker-compose.yml a cada nodo sin modificar el archivo original
+    #     En PRIMARY se conserva intacto; en nodos SECONDARY se sustituye node-01 -> node-# y PRIMARY -> SECONDARY
+    local source_compose="$PROJECT_ROOT/docker-compose.yml"
+    local node_compose="$node_dir/docker-compose.yml"
+    if [ -f "$source_compose" ]; then
+        cp "$source_compose" "$node_compose"
+        if [ "$node_role" != "PRIMARY" ]; then
+            sed -i -E \
+                -e "/^[[:space:]]*#/! s~([[:space:]:=-])node-01([^0-9]|$)~\\1${node_num}\\2~g" \
+                -e "/^[[:space:]]*#/! s~(:|=|:-)PRIMARY([^A-Z_\"']|$)~\\1${node_role}\\2~g" \
+                "$node_compose"
+        fi
+    fi
+
     # 4. Copiar el archivo uber jar desde la carpeta target/
     cp "$PROJECT_ROOT/target/JettraStore-1.0-SNAPSHOT-uber.jar" "$node_dir/"
 
