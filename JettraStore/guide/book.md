@@ -52,6 +52,7 @@
    - [7.4 Pruebas Automatizadas Exclusivas con `JettraTest`](#74-pruebas-automatizadas-exclusivas-con-jettratest)
    - [7.5 Consolidación Operativa en Contenedores, Script `start-node.sh` y Cierre Limpio en Pruebas (RF-36)](#75-consolidación-operativa-en-contenedores-script-start-nodesh-y-cierre-limpio-en-pruebas-rf-36)
    - [7.6 Arranque por Endpoints en `microprofile-config.properties`, Eventos `PRIMARY`/`SECONDARY` y Diagnóstico Interactivo (RF-37)](#76-arranque-por-endpoints-en-microprofile-configproperties-eventos-primarysecondary-y-diagnóstico-interactivo-rf-37)
+   - [7.11 Ajuste de Memoria JVM (`2 GB` Heap) en Docker Compose para `JettraStoreShell` y `JettraStoreExplorer` (RF-61)](#711-ajuste-de-memoria-jvm-2-gb-heap-en-docker-compose-para-jettrastoreshell-y-jettrastoreexplorer-rf-61)
 
 ---
 
@@ -3724,3 +3725,65 @@ Para garantizar persistencia binaria consistente y trazable por cada `Bucket` e 
 3. **Endpoint de telemetría por nodo (`GET /api/v1/cluster/metrics`):**
    - Expone en tiempo real el rol, estado (`ONLINE`/`SYNCING`/`DEGRADED`), inventario local completo (`databaseCount`, `totalBuckets`, `totalRecords`, `totalBytes`, detalle por base de datos y bucket), procesos activos (`activeProcesses`) y eventos recientes (`recentEvents`).
 4. **Cobertura `JettraTestRunner`:** `RealTimeSyncAndMetricsTest` verifica replicación completa en un clúster de 3 nodos (`PRIMARY` + 2 `SECONDARY`), paridad de conteos en `/api/v1/cluster/metrics` y catch-up automático tras caída y reconexión de `node-03`.
+
+
+---
+
+### 7.11 Ajuste de Memoria JVM (`2 GB` Heap) en Docker Compose para `JettraStoreShell` y `JettraStoreExplorer` (RF-61)
+
+Para soportar instantáneas remotas extensas (`TYPE_SYNC_DATA_RESP`), importación y análisis de scripts `.sql` de PostgreSQL (`/migrator` e `import`), consultas analíticas y exploración web/CLI de buckets con alto volumen de páginas `.jettra` sin riesgo de `OutOfMemoryError`, **RF-61** eleva la reserva máxima de Heap a **`2 GB` (`-Xmx2g`)** en los descriptores Docker Compose de **`JettraStoreShell`** y **`JettraStoreExplorer`**, ajustando proporcionalmente Metaspace, memoria directa (*Off-Heap* / Project Panama FFM) y los límites cgroup del contenedor.
+
+#### 1. Configuración Anterior vs. Nueva Configuración (`JAVA_OPTS` y Límites de Contenedor)
+
+| Servicio / Archivo | Configuración Anterior (Comentada) | Nueva Configuración JVM (`JAVA_OPTS`) | Límite de Contenedor (`mem_limit` / `mem_reservation`) | Flags Java 25+ / TTY |
+| :--- | :--- | :--- | :---: | :--- |
+| **`jettra-shell`** (`JettraStoreShell/docker-compose.yml`) | `# - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}` | `-Xms512m -Xmx2g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders` | `3200m` / `512m` | `stdin_open: true`, `tty: true`, Generational ZGC + Compact Object Headers |
+| **`jettrastore-explorer`** (`JettraStoreExplorer/docker-compose.yml`) | `# - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}` | `-Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders` | `3584m` / `512m` | `restart: unless-stopped`, Generational ZGC + Compact Object Headers |
+| **Compose raíz (`docker-compose.yml`, `docker-compose-single-node.yml`)** | `-Xms48m/-Xmx192m` (Shell) y `-Xms96m/-Xmx384m` (Explorer) | Mismos perfiles de `2g` heap (sobrescribibles mediante `JETTRA_SHELL_JAVA_OPTS` y `JETTRA_EXPLORER_JAVA_OPTS`) + flags `-D` de red del clúster | `3200m` (Shell) / `3584m` (Explorer) | Preserva red interna del clúster y modo interactivo en Shell |
+
+#### 2. Presupuesto Total de Memoria del Contenedor (Evitando OOM Kill)
+
+En contenedores Linux con `mem_limit`, Docker cuenta la **memoria total del proceso** (no solo el Heap `-Xmx`), por lo que el límite del servicio debe cubrir la suma de todas las regiones de la JVM 25+:
+
+$$\text{Memoria Contenedor} \ge \text{Heap } (-Xmx) + \text{Metaspace} + \text{DirectMemory} + \text{Overhead Nativo (CodeCache, Stacks, ZGC, musl)}$$
+
+* **JettraStoreShell (`mem_limit: 3200m`):** `2048 MB` (Heap máx.) + `256 MB` (Metaspace) + `512 MB` (Direct Memory FFM/gRPC) + `~384 MB` (CodeCache/Threads/ZGC) = **`3200 MB`**. Con `-Xms512m`, el arranque en modo interactivo (`stdin_open: true`, `tty: true`) sigue siendo inmediato y solo expande memoria según demanda.
+* **JettraStoreExplorer (`mem_limit: 3584m`):** `2048 MB` (Heap máx.) + `384 MB` (Metaspace para CDI/Weld, JettraFlux, Jackson y migrador) + `512 MB` (Direct Memory) + `~640 MB` (CodeCache/Virtual Threads/buffers HTTP/ZGC) = **`3584 MB`**.
+* **Nota técnica Java 25+:** En JDK 25 (`bellsoft/liberica-runtime-container:jre-25-stream-musl`), **`-XX:+UseZGC`** activa **Generational ZGC** de forma predeterminada (la opción `-XX:+ZGenerational` fue retirada en JDK 24 y emite advertencia si se especifica), operando junto a `-XX:+UseCompactObjectHeaders` (y `--enable-preview --enable-native-access=ALL-UNNAMED` heredados vía `JAVA_TOOL_OPTIONS` del `Dockerfile`).
+
+#### 3. Fragmentos de Configuración Aplicados
+
+**`JettraStoreShell/docker-compose.yml`:**
+```yaml
+    stdin_open: true
+    tty: true
+    restart: "no"
+    # mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
+    # mem_reservation: 48m
+    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-3200m}
+    mem_reservation: 512m
+    cpus: ${JETTRA_SHELL_CPUS:-1.0}
+    environment:
+      ...
+      # - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}
+```
+
+**`JettraStoreExplorer/docker-compose.yml`:**
+```yaml
+    environment:
+      ...
+      # - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}
+    # mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-512m}
+    # mem_reservation: 128m
+    mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-3584m}
+    mem_reservation: 512m
+    cpus: ${JETTRA_EXPLORER_CPUS:-1.5}
+```
+
+#### 4. Criterios de Validación Operativa
+
+1. **Validación sintáctica y resolución de variables:** Ejecutar `docker compose config` (o validador YAML equivalente) en `JettraStoreShell/`, `JettraStoreExplorer/` y la raíz del repositorio antes de levantar servicios.
+2. **Inspección en tiempo de ejecución:** Verificar que los contenedores reciben el heap y el GC esperados (`docker exec <contenedor> jcmd 1 VM.flags` o logs de inicio).
+3. **Respeto de presupuesto del host:** Asegurar que en despliegues combinados en el mismo host (`3 nodos JettraStore + Explorer + Shell`) la suma de `mem_limit` no supere la RAM física disponible, pudiendo acotar temporalmente mediante variables `JETTRA_SHELL_MEM_LIMIT`, `JETTRA_EXPLORER_MEM_LIMIT`, `JETTRA_SHELL_JAVA_OPTS` o `JETTRA_EXPLORER_JAVA_OPTS`.

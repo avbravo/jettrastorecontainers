@@ -22,9 +22,11 @@ services:
     stdin_open: true
     tty: true
     restart: "no"
-    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
-    mem_reservation: 48m
-    cpus: ${JETTRA_SHELL_CPUS:-0.5}
+    # mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-320m}
+    # mem_reservation: 48m
+    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-3200m}
+    mem_reservation: 512m
+    cpus: ${JETTRA_SHELL_CPUS:-1.0}
     environment:
       - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
       - JETTRA_CONNECTION_CONFIG_DIR=/app/config
@@ -32,7 +34,8 @@ services:
       - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
       - JETTRA_HOST=${JETTRA_HOST:-127.0.0.1}
       - JETTRA_PORT=${JETTRA_PORT:-50001}
-      - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
+      # - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}
     volumes:
       - jettra_shell_data:/home/jettra/.jettra
       - jettra_shell_config:/app/config

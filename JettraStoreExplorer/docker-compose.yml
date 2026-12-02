@@ -32,10 +32,13 @@ services:
       - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
       - JETTRA_ADMIN_USERNAME=${JETTRA_ADMIN_USERNAME:-admin}
       - JETTRA_ADMIN_PASSWORD=${JETTRA_ADMIN_PASSWORD:-admin-jettra}
-      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}
-    mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-512m}
-    mem_reservation: 128m
-    cpus: ${JETTRA_EXPLORER_CPUS:-1.0}
+      # - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m}
+      - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}
+    # mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-512m}
+    # mem_reservation: 128m
+    mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-3584m}
+    mem_reservation: 512m
+    cpus: ${JETTRA_EXPLORER_CPUS:-1.5}
     volumes:
       - jettra_explorer_config:/app/config
       - jettra_explorer_memory:/app/memory

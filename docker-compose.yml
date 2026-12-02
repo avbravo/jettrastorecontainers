@@ -172,10 +172,13 @@ services:
       - JETTRA_CONNECTION_CONFIG_DIR=/app/config
       - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
       - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-jettra-node-01:50001}
-      - JAVA_OPTS=-Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m -Djettra.cluster_state_config_dir=/app/cluster-state -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-jettra-node-01:50001}
-    mem_limit: 320m
-    mem_reservation: 48m
-    cpus: 0.5
+      # - JAVA_OPTS=-Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m -Djettra.cluster_state_config_dir=/app/cluster-state -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-jettra-node-01:50001}
+      - JAVA_OPTS=${JETTRA_SHELL_JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders} -Djettra.cluster_state_config_dir=/app/cluster-state -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-jettra-node-01:50001}
+    # mem_limit: 320m
+    # mem_reservation: 48m
+    mem_limit: ${JETTRA_SHELL_MEM_LIMIT:-3200m}
+    mem_reservation: 512m
+    cpus: ${JETTRA_SHELL_CPUS:-1.0}
     volumes:
       - jettra_shell_data:/home/jettra/.jettra
       - jettra_shell_config:/app/config
@@ -205,10 +208,13 @@ services:
       - JETTRA_CONNECTION_CONFIG_DIR=/app/config
       - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
       - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-jettra-node-01:50001}
-      - JAVA_OPTS=-Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m -Djettra.cluster_state_config_dir=/app/cluster-state -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-jettra-node-01:50001}
-    mem_limit: 512m
-    mem_reservation: 128m
-    cpus: 1.0
+      # - JAVA_OPTS=-Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m -Djettra.cluster_state_config_dir=/app/cluster-state -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-jettra-node-01:50001}
+      - JAVA_OPTS=${JETTRA_EXPLORER_JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders} -Djettra.cluster_state_config_dir=/app/cluster-state -Dcluster.ip.nodes=${CLUSTER_IP_NODES:-jettra-node-01:50001}
+    # mem_limit: 512m
+    # mem_reservation: 128m
+    mem_limit: ${JETTRA_EXPLORER_MEM_LIMIT:-3584m}
+    mem_reservation: 512m
+    cpus: ${JETTRA_EXPLORER_CPUS:-1.5}
     volumes:
       - jettra_explorer_memory:/app/memory
       - jettra_explorer_config:/app/config
