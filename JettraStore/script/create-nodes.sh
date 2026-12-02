@@ -37,13 +37,29 @@ update_property() {
     fi
 }
 
+read_property_from_file() {
+    local file="$1"
+    local key="$2"
+    local default_val="$3"
+    if [ -f "$file" ]; then
+        local found
+        found=$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$file" | tail -n 1 | cut -d'=' -f2- | xargs 2>/dev/null || true)
+        if [ -n "$found" ]; then
+            echo "$found"
+            return
+        fi
+    fi
+    echo "$default_val"
+}
+
 # -----------------------------------------------------------------------------
 # FUNCIÓN 2: Crea el directorio, copia los archivos y configura el nodo
-# Parámetros: 1) Número de nodo, 2) Rol del nodo (ej: PRIMARY, SECONDARY)
+# Parámetros: 1) Número de nodo, 2) Rol del nodo (ej: PRIMARY, SECONDARY), 3) Modo puertos (1 o 2)
 # -----------------------------------------------------------------------------
 setup_node() {
     local node_num="$1"
     local node_role="$2"
+    local port_mode="${3:-1}"
     local node_suffix="${node_num#node-}"
     local node_dir="$HOME/jettra-$node_num"
     local storage_fs_path="$HOME/jettra-storage-${node_suffix}/data"
@@ -93,8 +109,20 @@ setup_node() {
 
     # 5. Actualizar propiedades en microprofile-config.properties dentro del nodo
     local node_idx_num=$((10#$node_suffix))
-    local grpc_port=$((50000 + node_idx_num))
-    local rest_port=$((60000 + node_idx_num))
+    local mp_source="$PROJECT_ROOT/src/main/resources/META-INF/microprofile-config.properties"
+    local base_grpc_port
+    local base_rest_port
+    base_grpc_port=$(read_property_from_file "$mp_source" 'cluster\.node\.grpc\.port' "50001")
+    base_rest_port=$(read_property_from_file "$mp_source" 'cluster\.node\.rest\.port' "60001")
+    local grpc_port
+    local rest_port
+    if [ "$port_mode" = "2" ]; then
+        grpc_port="$base_grpc_port"
+        rest_port="$base_rest_port"
+    else
+        grpc_port=$((base_grpc_port + node_idx_num - 1))
+        rest_port=$((base_rest_port + node_idx_num - 1))
+    fi
     update_property "$config_file" "cluster.node.id" "$node_num" "="
     update_property "$config_file" "cluster.node.role" "$node_role" "="
     update_property "$config_file" "cluster.node.ip" "127.0.0.1" " = "
@@ -107,6 +135,7 @@ setup_node() {
     chmod +x "$start_node_file"
 
     echo "... Directorio de trabajo [$node_dir]"
+    echo "... Puertos [gRPC: $grpc_port | REST: $rest_port]"
     echo "... Ruta de almacenamiento [$storage_prop_path]"
 }
 
@@ -121,6 +150,18 @@ if ! [[ "$num_nodes" =~ ^[0-9]+$ ]] || [ "$num_nodes" -lt 1 ]; then
     exit 1
 fi
 
+echo ""
+echo "   Configurar Puertos grpc/rest de microprofile-config.properties"
+echo "1. Incrementar automaticamente los puertos con cada nodo"
+echo "2. Usar los mismos puertos para todos los nodos"
+read -r -p "Ingrese 1 o 2? " port_mode
+port_mode="${port_mode:-1}"
+
+if [ "$port_mode" != "1" ] && [ "$port_mode" != "2" ]; then
+    echo "Error: Opcion invalida '$port_mode'. Debe ingresar 1 o 2."
+    exit 1
+fi
+
 for (( i=1; i<=num_nodes; i++ )); do
     printf -v node_id "node-%02d" "$i"
     if [ "$i" -eq 1 ]; then
@@ -128,7 +169,7 @@ for (( i=1; i<=num_nodes; i++ )); do
     else
         role="SECONDARY"
     fi
-    setup_node "$node_id" "$role"
+    setup_node "$node_id" "$role" "$port_mode"
 done
 
 echo ""

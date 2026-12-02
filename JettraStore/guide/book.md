@@ -55,6 +55,7 @@
    - [7.11 Ajuste de Memoria JVM (`2 GB` Heap) en Docker Compose para `JettraStoreShell` y `JettraStoreExplorer` (RF-61)](#711-ajuste-de-memoria-jvm-2-gb-heap-en-docker-compose-para-jettrastoreshell-y-jettrastoreexplorer-rf-61)
    - [7.12 Parámetros `2 GB` en `microprofile-config.properties`, Dimensionamiento de `MemTable` y Precedencia (`java -jar` vs `start-node.sh`)](#712-parámetros-2-gb-en-microprofile-configproperties-dimensionamiento-de-memtable-y-precedencia-java--jar-vs-start-nodesh)
    - [7.13 Despliegue de `docker-compose.yml` por Nodo con `create-nodes.sh` (RF-63)](#713-despliegue-de-docker-composeyml-por-nodo-con-create-nodessh-rf-63)
+   - [7.14 Selección Interactiva de Puertos gRPC/REST en `create-nodes.sh` (RF-64)](#714-selección-interactiva-de-puertos-grpcrest-en-create-nodessh-rf-64)
 
 ---
 
@@ -3843,3 +3844,20 @@ El script [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) copi
 
 * **Nodo `PRIMARY` (`node-01`):** Conserva una copia intacta de `JettraStore/docker-compose.yml`.
 * **Nodos `SECONDARY` (`node-02`, `node-03`, ...):** Reemplaza únicamente en la copia local del nodo las referencias de identidad y rol por defecto (`node-01` → `node-<NN>` y `PRIMARY` → `SECONDARY` en `CLUSTER_NODE_ID`, `CLUSTER_NODE_ROLE`, `JETTRA_NODE_ID`, `JETTRA_NODE_ROLE`, `NODE_ID_VAL` y `ROLE_UPPER`), manteniendo intactos el `docker-compose.yml` origen y la lógica condicional de arranque.
+
+
+---
+
+### 7.14 Selección Interactiva de Puertos gRPC/REST en `create-nodes.sh` (RF-64)
+
+Al ejecutar [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh), tras indicar la cantidad de nodos, el script presenta un menú interactivo para configurar `cluster.node.grpc.port` y `cluster.node.rest.port` dentro del archivo `config/microprofile-config.properties` de cada nodo:
+
+```text
+   Configurar Puertos grpc/rest de microprofile-config.properties
+1. Incrementar automaticamente los puertos con cada nodo
+2. Usar los mismos puertos para todos los nodos
+Ingrese 1 o 2?
+```
+
+* **Opción `1` (por defecto al presionar Enter):** Incrementa automáticamente ambos puertos a partir de los valores base leídos de `microprofile-config.properties` (ej. `node-01`: `50001`/`60001`, `node-02`: `50002`/`60002`, `node-03`: `50003`/`60003`) para ejecutar varios nodos en una misma máquina.
+* **Opción `2`:** Conserva idénticos `cluster.node.grpc.port` y `cluster.node.rest.port` (`50001`/`60001` o los definidos en el `microprofile-config.properties` origen) en el nodo `PRIMARY` y en todos los nodos `SECONDARY` (útil cuando cada nodo se despliega en hosts o contenedores separados con distinta IP).
