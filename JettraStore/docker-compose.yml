@@ -29,7 +29,8 @@
 # EJEMPLO 2: Nodo SECONDARY en Máquina 2 (ej. IP 192.168.60.246 — sin cluster.config)
 # ------------------------------------------------------------------------------
 #   JETTRA_CONTAINER_NAME=jettra-node-02 \
-#   CLUSTER_NODE_ID=node-02 CLUSTER_NODE_ROLE=SECONDARY \
+#   CLUSTER_NODE_ID=node-02 
+#   CLUSTER_NODE_ROLE=SECONDARY \
 #   JETTRA_MULTINODE_ACTIVE=on \
 #   docker compose up -d
 #
