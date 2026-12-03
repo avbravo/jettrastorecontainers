@@ -259,7 +259,8 @@ setup_node() {
     base_rest_port=$(read_property_from_file "$mp_source" 'cluster\.node\.rest\.port' "60001")
     local grpc_port
     local rest_port
-    if [ "$port_mode" = "2" ]; then
+# cambia aristides
+    if [ "$port_mode" = "1" ]; then
         grpc_port="$base_grpc_port"
         rest_port="$base_rest_port"
     else
@@ -344,8 +345,9 @@ port_mode="${ARG_PORT_MODE:-${JETTRA_PORT_MODE:-}}"
 if [ -z "$port_mode" ]; then
     echo ""
     echo "   Configurar Puertos grpc/rest de microprofile-config.properties"
-    echo "1. Incrementar automaticamente los puertos con cada nodo"
-    echo "2. Usar los mismos puertos para todos los nodos"
+    echo "1. Usar los mismos puertos para todos los nodos"
+    echo "2. Incrementar automaticamente los puertos con cada nodo"
+  
     read -r -p "Ingrese 1 o 2? " port_mode || port_mode=""
     port_mode="${port_mode:-1}"
 fi
