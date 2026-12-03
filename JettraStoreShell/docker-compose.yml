@@ -31,7 +31,7 @@ services:
       - MICROPROFILE_CONFIG_FILE=${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}
       - JETTRA_CONNECTION_CONFIG_DIR=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}
       - JETTRA_CLUSTER_STATE_CONFIG_DIR=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}
-      - JETTRA_SHELL_CONNECTIONS_DIR=${JETTRA_SHELL_CONNECTIONS_DIR:-/app/conecction}
+      - JETTRA_SHELL_CONNECTIONS_DIR=${JETTRA_SHELL_CONNECTIONS_DIR:-/app/connection}
       - JETTRA_SHELL_CONNECTIONS_FILE=${JETTRA_SHELL_CONNECTIONS_FILE:-/app/config/connections.properties}
       - CLUSTER_MULTINODE_ACTIVE=${CLUSTER_MULTINODE_ACTIVE:-on}
       - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
@@ -43,7 +43,7 @@ services:
       - jettra_shell_data:/home/jettra/.jettra
       - jettra_shell_config:/app/config
       - jettra_shell_state:/app/cluster-state
-      - jettra_shell_conecction:/app/conecction
+      - jettra_shell_connection:/app/connection
 
 volumes:
   jettra_shell_data:
@@ -55,6 +55,6 @@ volumes:
   jettra_shell_state:
     name: jettra_shell_state
     driver: local
-  jettra_shell_conecction:
-    name: jettra_shell_conecction
+  jettra_shell_connection:
+    name: jettra_shell_connection
     driver: local

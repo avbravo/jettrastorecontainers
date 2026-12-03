@@ -227,9 +227,20 @@ public class JettraStorePlugin {
         if (connectionId == null || connectionId.isBlank()) {
             return null;
         }
-        return getConnectionsConfigRootDir()
-                .resolve(sanitizeConnectionDirName(connectionId))
+        String dirName = sanitizeConnectionDirName(connectionId);
+        Path primary = getConnectionsConfigRootDir()
+                .resolve(dirName)
                 .resolve(io.jettra.store.core.JettraConfigValidator.CLUSTER_STATE_FILENAME);
+        if (!Files.exists(primary)
+                && System.getProperty("jettra.explorer.connections.dir") == null
+                && System.getenv("JETTRA_EXPLORER_CONNECTIONS_DIR") == null) {
+            Path alt = Path.of("connection", dirName, io.jettra.store.core.JettraConfigValidator.CLUSTER_STATE_FILENAME)
+                    .toAbsolutePath().normalize();
+            if (Files.exists(alt)) {
+                return alt;
+            }
+        }
+        return primary;
     }
 
     /**
@@ -811,6 +822,7 @@ public class JettraStorePlugin {
             first.setName("JettraStore Cluster (" + activeClusterConnectionState.clusterIpNodes() + ")");
             first.setUsername(activeClusterConnectionState.username());
         }
+        discoverPersistedConnectionProfiles();
         if (connectionProfiles.stream().noneMatch(ConnectionProfile::isDefault) && !connectionProfiles.isEmpty()) {
             connectionProfiles.get(0).setDefault(true);
         }
@@ -818,6 +830,38 @@ public class JettraStorePlugin {
                 .orElse(connectionProfiles.get(0));
         for (ConnectionProfile cp : connectionProfiles) {
             ensureConnectionClusterStateDirectory(cp, false);
+        }
+    }
+
+    private void discoverPersistedConnectionProfiles() {
+        Path root = getConnectionsConfigRootDir();
+        if (root == null || !Files.isDirectory(root)) {
+            return;
+        }
+        try (var stream = Files.list(root)) {
+            stream.filter(Files::isDirectory).sorted().forEach(dir -> {
+                Path stateFile = dir.resolve(io.jettra.store.core.JettraConfigValidator.CLUSTER_STATE_FILENAME);
+                if (!Files.exists(stateFile)) {
+                    return;
+                }
+                String connId = dir.getFileName().toString();
+                if (findConnectionProfile(connId) != null) {
+                    return;
+                }
+                List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> nodes = parseNodesFromConnectionStateFile(
+                        stateFile, null);
+                if (nodes.isEmpty()) {
+                    return;
+                }
+                List<String> seeds = buildOrderedCandidateSeeds(null, nodes);
+                if (seeds.isEmpty()) {
+                    return;
+                }
+                String url = "tcp://" + String.join(",", seeds);
+                connectionProfiles.add(new ConnectionProfile(
+                        connId, "JettraStore Cluster (" + connId + ")", url, "admin", "admin-jettra", false));
+            });
+        } catch (Exception ignored) {
         }
     }
 
@@ -1143,13 +1187,34 @@ public class JettraStorePlugin {
             loadMicroprofileConfig();
         }
 
+        // 0. Priorizar nodos persistidos en /connection/<activeConnection>/cluster-state.config (RF-77)
+        if (this.activeConnection != null) {
+            Path activeConnStateFile = resolveConnectionClusterStateFile(this.activeConnection.getId());
+            Map<String, String> localStatuses = new HashMap<>();
+            List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> activeFileNodes =
+                    parseNodesFromConnectionStateFile(activeConnStateFile, localStatuses);
+            if (!activeFileNodes.isEmpty()) {
+                for (var cn : activeFileNodes) {
+                    ServerNodeInfo info = new ServerNodeInfo(
+                            cn.id(), cn.id(), cn.role(), cn.ip(), cn.grpcPort(),
+                            18.0f, 380, 2048, 980, 12000, 240, 14000, 0.0f, 8, false);
+                    info.setRestPort(cn.restPort());
+                    if ("STOPPED".equalsIgnoreCase(localStatuses.get(cn.id().toLowerCase(Locale.ROOT)))) {
+                        info.setRaftState("DISCONNECTED");
+                        lifecycleManager.markStopped(info.getId());
+                    }
+                    serverNodes.add(info);
+                }
+            }
+        }
+
         // 1. Conexión inicial al clúster tomada desde conecction.config o
         // cluster.ip.nodes
         var connState = getClusterConnectionState();
         boolean hasSeedEndpoints = connState != null && connState.endpoints() != null
                 && !connState.endpoints().isEmpty();
 
-        if (hasSeedEndpoints) {
+        if (serverNodes.isEmpty() && hasSeedEndpoints) {
             int idx = 1;
             for (var ep : connState.endpoints()) {
                 String id = String.format("node-%02d", idx);
@@ -1776,6 +1841,16 @@ public class JettraStorePlugin {
                     && this.activeClusterConnectionState.endpoints() != null) {
                 for (var ep : this.activeClusterConnectionState.endpoints()) {
                     String hp = ep.toHostPort();
+                    if (!seeds.contains(hp)) {
+                        seeds.add(hp);
+                    }
+                }
+            }
+            if (includeConnSeeds && this.activeConnection != null) {
+                Path activeConnStateFile = resolveConnectionClusterStateFile(this.activeConnection.getId());
+                List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> fileNodes =
+                        parseNodesFromConnectionStateFile(activeConnStateFile, null);
+                for (String hp : buildOrderedCandidateSeeds(this.activeConnection, fileNodes)) {
                     if (!seeds.contains(hp)) {
                         seeds.add(hp);
                     }

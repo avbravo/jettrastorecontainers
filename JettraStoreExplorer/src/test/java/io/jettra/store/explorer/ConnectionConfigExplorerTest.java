@@ -922,4 +922,98 @@ public class ConnectionConfigExplorerTest {
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", gB1, 2000));
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", rB1, 2000));
     }
+
+    @Test
+    @DisplayName("RF-77: Volumen /connection conserva cluster-state.config tras reinicio de Explorer y lo actualiza desde PRIMARY")
+    public void testDockerVolumeRestartPreservesAndSyncsConnectionClusterStateRF77() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_rf77_explorer_vol_");
+        Path volumeConnDir = tmp.resolve("connection");
+        Path connJson = tmp.resolve("connections.json");
+        Path nodesJson = tmp.resolve("cluster_nodes.json");
+        Path connCfg = tmp.resolve(JettraConnectionConfigManager.CONNECTION_CONFIG_FILENAME);
+        Path stateLive = tmp.resolve("state-live");
+        Path seedLive = tmp.resolve("live-cluster.config");
+
+        int g1 = freePort(), r1 = freePort();
+        int g2 = freePort(), r2 = freePort();
+        int g3 = freePort(), r3 = freePort();
+
+        String liveSeed = "cluster.name=explorer-rf77\n"
+                + "cluster.node.1.id=node-01\ncluster.node.1.role=PRIMARY\ncluster.node.1.ip=127.0.0.1\ncluster.node.1.grpc.port=" + g1 + "\ncluster.node.1.rest.port=" + r1 + "\n"
+                + "cluster.node.2.id=node-02\ncluster.node.2.role=SECONDARY\ncluster.node.2.ip=127.0.0.1\ncluster.node.2.grpc.port=" + g2 + "\ncluster.node.2.rest.port=" + r2 + "\n";
+        Files.writeString(seedLive, liveSeed, StandardCharsets.UTF_8);
+
+        JettraStoreServer n1 = null;
+        JettraStoreServer n2 = null;
+        String prevConnDir = System.getProperty("jettra.explorer.connections.dir");
+        String prevConnJson = System.getProperty("jettra.explorer.connections.file");
+        String prevNodesJson = System.getProperty("jettra.explorer.cluster.nodes.file");
+        String prevConnFile = System.getProperty("jettra.connection.config.file");
+        String prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
+
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        var originalNodes = new java.util.ArrayList<>(plugin.getServerNodes());
+        try {
+            System.setProperty("jettra.explorer.connections.dir", volumeConnDir.toAbsolutePath().toString());
+            System.setProperty("jettra.explorer.connections.file", connJson.toAbsolutePath().toString());
+            System.setProperty("jettra.explorer.cluster.nodes.file", nodesJson.toAbsolutePath().toString());
+            System.setProperty("jettra.connection.config.file", connCfg.toAbsolutePath().toString());
+            System.setProperty("jettra.cluster_state_config_dir", tmp.resolve("explorer-state").toAbsolutePath().toString());
+            plugin.reloadRuntimeConfiguration();
+
+            Properties liveProps = new Properties();
+            try (var in = Files.newInputStream(seedLive)) { liveProps.load(in); }
+            n1 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-01", "PRIMARY", g1, r1, tmp.resolve("d1"), stateLive.resolve("n1")), liveProps, new Properties()));
+            n1.setClusterStateFilePath(stateLive.resolve("n1").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n1.setClusterConfigFilePath(seedLive);
+            n1.start();
+
+            n2 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-02", "SECONDARY", g2, r2, tmp.resolve("d2"), stateLive.resolve("n2")), liveProps, new Properties()));
+            n2.setClusterStateFilePath(stateLive.resolve("n2").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n2.setClusterConfigFilePath(seedLive);
+            n2.start();
+
+            // 1. Primera ejecución: guardar perfil y sincronizar /connection/docker_exp/cluster-state.config
+            plugin.saveOrUpdateProfile(new ConnectionProfile("docker_exp", "Docker Explorer",
+                    "tcp://127.0.0.1:" + g1 + ",127.0.0.1:" + g2, "admin", "admin-jettra", true), "conn_local");
+            Path expConnFile = volumeConnDir.resolve("docker_exp").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
+            JettraAssert.assertTrue(Files.exists(expConnFile), "Debe persistir /connection/docker_exp/cluster-state.config");
+            plugin.connectProfile("docker_exp");
+            JettraAssert.assertFalse(Files.readString(expConnFile, StandardCharsets.UTF_8).contains("node-03"));
+
+            // 2. Actualizar topología en PRIMARY mientras contenedor se reinicia (agregar node-03)
+            try (var adminClient = io.jettra.driver.JettraClient.connect("127.0.0.1", g1, "admin", "admin-jettra")) {
+                JettraAssert.assertTrue(adminClient.addClusterNode("node-03", "127.0.0.1", g3, r3, "SECONDARY"));
+            }
+
+            // 3. Simular reinicio de contenedor conservando volumen /connection y conexiones.json
+            plugin.reloadRuntimeConfiguration();
+            String reloadedFile = Files.readString(expConnFile, StandardCharsets.UTF_8);
+            JettraAssert.assertTrue(reloadedFile.contains("node-01") && reloadedFile.contains("node-03"),
+                    "Al reiniciar con volumen /connection debe conservar y actualizar cluster-state.config desde PRIMARY:\n" + reloadedFile);
+            JettraAssert.assertTrue(plugin.getServerNodes().stream().anyMatch(sn -> "node-03".equalsIgnoreCase(sn.getId())),
+                    "El clúster activo tras reinicio debe reflejar node-03");
+        } finally {
+            plugin.restoreServerNodes(originalNodes);
+            if (n2 != null) try { n2.stop(); } catch (Exception ignored) {}
+            if (n1 != null) try { n1.stop(); } catch (Exception ignored) {}
+            if (prevConnDir == null) System.clearProperty("jettra.explorer.connections.dir");
+            else System.setProperty("jettra.explorer.connections.dir", prevConnDir);
+            if (prevConnJson == null) System.clearProperty("jettra.explorer.connections.file");
+            else System.setProperty("jettra.explorer.connections.file", prevConnJson);
+            if (prevNodesJson == null) System.clearProperty("jettra.explorer.cluster.nodes.file");
+            else System.setProperty("jettra.explorer.cluster.nodes.file", prevNodesJson);
+            if (prevConnFile == null) System.clearProperty("jettra.connection.config.file");
+            else System.setProperty("jettra.connection.config.file", prevConnFile);
+            if (prevStateDir == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateDir);
+            plugin.reloadRuntimeConfiguration();
+            plugin.restoreServerNodes(originalNodes);
+            JettraExplorerTestCleanup.deleteRecursively(tmp);
+        }
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g2, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r2, 2000));
+    }
 }

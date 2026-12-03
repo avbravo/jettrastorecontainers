@@ -3291,3 +3291,37 @@ Cuando **JettraStoreShell** se conecta a un servidor o clúster remoto (`CONNECT
    - Las operaciones administrativas emitidas desde **JettraStoreShell** (`ADD NODE`, `STOP NODE`, `START NODE`, `REMOVE NODE`, `SYNC CLUSTER STATE`) envían la actualización al clúster y, tras ser procesada, vuelven a actualizar `conecction/<id>/cluster-state.config` y refrescan en tiempo real el anillo interno y el prompt/interfaz interactiva (`[CLUSTER SYNC - REALTIME]`).
    - Los eventos externos en el clúster (`NODE_ONLINE`, `NODE_OFFLINE`, `NODE_STOPPED`, `LEADER_ELECTION`, `LEADER_PROMOTED`, `DATA_TRANSFER` sobre `cluster-state.config`) se reflejan en tiempo real mediante `handleClusterLiveEvent(...)` y el trabajador de sincronización en segundo plano (`startClusterStatusSyncWorker`), actualizando `conecction/<id>/cluster-state.config` y notificando inmediatamente en la consola interactiva.
 
+---
+
+## Reconexión con Comando `CONNECT <nombre-conexion>`, Fallback `PRIMARY -> SECONDARY` y Bloqueo de Bases de Datos sin Clúster Activo (RF-75)
+
+1. **Lectura secuencial desde `conecction/<nombre-conexion>/cluster-state.config` (o `connection/<nombre-conexion>/cluster-state.config`):**
+   - Al ejecutar `CONNECT <nombre-conexion>`, **JettraStoreShell** lee `cluster-state.config` correspondiente a esa conexión, intenta conectarse primero al nodo con rol `PRIMARY` y, si no logra conexión, recorre secuencialmente los nodos `SECONDARY` declarados en dicho archivo hasta ubicar el primer nodo activo en el clúster.
+2. **Sincronización automática con el `PRIMARY` en tiempo real:**
+   - En cuanto encuentra el primer nodo activo, resuelve al `PRIMARY` vigente del clúster, descarga en tiempo real su `cluster-state.config` actualizado y lo guarda atómicamente en `conecction/<nombre-conexion>/cluster-state.config` para mantener la topología sincronizada siempre.
+3. **Bloqueo estricto cuando ningún nodo está conectado:**
+   - Si ningún nodo (`PRIMARY` ni `SECONDARY`) responde, el shell muestra `[ERROR] No hay conexión al clúster '<nombre-conexion>'... No se permiten acciones sobre bases de datos.` y bloquea toda operación sobre bases de datos (`SHOW DATABASES`, `CREATE DATABASE`, `USE`, `INSERT`, `FIND`, `DROP DATABASE`, etc.) mientras no exista conexión activa con el clúster.
+
+---
+
+## Validación de Conexiones Existentes, Reemplazo de `cluster-state.config` y Bloqueo de `SHOW NODES` / Aplicaciones sin Nodos (RF-76)
+
+1. **Búsqueda de conexión existente en `/connection/<nombre-conexion>/cluster-state.config` (y compatibilidad `/conecction/...`):**
+   - Al conectar a una conexión existente mediante `CONNECT <nombre-conexion>`, **JettraStoreShell** ubica el archivo `cluster-state.config` correspondiente y verifica conectividad iniciando estrictamente por el nodo `PRIMARY` y continuando secuencialmente con los nodos `SECONDARY` hasta contactar el primer nodo activo en la red (descartando puertos cerrados o listeners que no respondan el protocolo de JettraStore).
+2. **Descarga y reemplazo atómico desde `PRIMARY`:**
+   - En cuanto detecta un nodo disponible en la red, consulta y resuelve al `PRIMARY` vigente, descarga su `cluster-state.config` en tiempo real y reemplaza atómicamente `/connection/<nombre-conexion>/cluster-state.config` (o `/conecction/<nombre-conexion>/cluster-state.config`).
+3. **Notificación y bloqueo de `SHOW NODES` y aplicaciones sin nodos disponibles:**
+   - Si ningún nodo del clúster está disponible o todos los nodos quedan detenidos, el shell emite un mensaje notificando la falta de conexión, **no muestra nodos** al ejecutar `SHOW NODES` / `LIST NODES` / `NODES` y bloquea cualquier otra aplicación u operación (`STATUS`, `IMPORT`, `MIGRATE`, operaciones de bases de datos, administración de clúster) mientras no existan nodos activos.
+
+---
+
+## Persistencia en Volumen Docker `/app/connection/<nombre-conexion>/cluster-state.config` y Sincronización al Reiniciar (RF-77)
+
+1. **`Dockerfile`, `docker-compose.yml` y `start.sh`:**
+   - `JettraStoreShell/Dockerfile` expone y declara el volumen permanente `/app/connection` (`VOLUME ["/home/jettra/.jettra", "/app/config", "/app/cluster-state", "/app/connection"]`) y configura `JETTRA_SHELL_CONNECTIONS_DIR=/app/connection` (`-Djettra.shell.connections.dir=/app/connection`).
+   - `JettraStoreShell/docker-compose.yml` (y los compose raíz `docker-compose.yml` / `docker-compose-single-node.yml`) montan el volumen nombrado `jettra_shell_connection:/app/connection` (y `jettra_single_shell_connection:/app/connection`).
+2. **Conservación y actualización automática al detener/reiniciar el contenedor:**
+   - Al arrancar o reiniciar **JettraStoreShell**, `discoverPersistedConnectionFolders(...)` descubre y conserva todas las conexiones existentes en `/app/connection/<nombre>/cluster-state.config` y `syncPersistedConnectionsWithActivePrimaryOnStartup()` contacta al clúster activo (`PRIMARY -> SECONDARY`) para reemplazar y mantener actualizado el archivo `cluster-state.config` desde el nodo `PRIMARY` vigente.
+
+
+

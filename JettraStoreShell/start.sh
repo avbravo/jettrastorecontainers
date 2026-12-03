@@ -41,7 +41,7 @@ if [ -n "${JETTRA_CLUSTER_STATE_CONFIG_DIR:-}" ]; then
     STATE_DIR_ARG="-Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR}"
 fi
 
-CONN_DIR_VAL="${JETTRA_SHELL_CONNECTIONS_DIR:-$SCRIPT_DIR/conecction}"
+CONN_DIR_VAL="${JETTRA_SHELL_CONNECTIONS_DIR:-$SCRIPT_DIR/connection}"
 CONN_FILE_VAL="${JETTRA_SHELL_CONNECTIONS_FILE:-$SCRIPT_DIR/config/connections.properties}"
 mkdir -p "${CONN_DIR_VAL}" "$(dirname "${CONN_FILE_VAL}")"
 

@@ -1,5 +1,6 @@
 package io.jettra.driver.config;
 
+import io.jettra.store.core.JettraConfigValidator;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,6 +14,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +28,9 @@ import java.util.Properties;
 public final class JettraConnectionConfigManager {
 
     public static final String CONNECTION_CONFIG_FILENAME = "conecction.config";
+    public static final String DEFAULT_CONNECTIONS_DIR = "connection";
+    public static final String LEGACY_CONNECTIONS_DIR = "conecction";
+    public static final String CLUSTER_STATE_FILENAME = JettraConfigValidator.CLUSTER_STATE_FILENAME;
     public static final String CLUSTER_IP_NODES_PROPERTY = "cluster.ip.nodes";
     public static final String DEFAULT_CLUSTER_IP_NODES = "127.0.0.1:50001";
 
@@ -73,6 +78,189 @@ public final class JettraConnectionConfigManager {
         }
         String workDir = System.getProperty("user.dir", ".");
         return Path.of(workDir).toAbsolutePath().normalize().resolve(CONNECTION_CONFIG_FILENAME);
+    }
+
+    /**
+     * Normaliza el identificador de una conexión para usarlo como nombre seguro de subcarpeta.
+     */
+    public static String sanitizeConnectionDirName(String connectionId) {
+        if (connectionId == null || connectionId.isBlank()) {
+            return "conn_local";
+        }
+        String sanitized = connectionId.trim().replaceAll("[^a-zA-Z0-9._-]", "-");
+        if (sanitized.isBlank() || ".".equals(sanitized) || "..".equals(sanitized)) {
+            return "conn_local";
+        }
+        return sanitized;
+    }
+
+    /**
+     * Resuelve el directorio raíz para las carpetas de conexión ({@code connection/} por defecto
+     * en JettraStoreDriver, con soporte de {@code jettra.driver.connections.dir} / {@code jettra.shell.connections.dir}).
+     */
+    public static Path resolveConnectionsRootDir(Path overrideDir) {
+        if (overrideDir != null) {
+            return overrideDir.toAbsolutePath().normalize();
+        }
+        String raw = firstNonBlank(
+                System.getProperty("jettra.driver.connections.dir"),
+                System.getenv("JETTRA_DRIVER_CONNECTIONS_DIR"),
+                System.getProperty("jettra.shell.connections.dir"),
+                System.getenv("JETTRA_SHELL_CONNECTIONS_DIR"),
+                System.getProperty("jettra.connection.config.dir"));
+        if (raw != null) {
+            return Path.of(raw).toAbsolutePath().normalize();
+        }
+        return Path.of(DEFAULT_CONNECTIONS_DIR).toAbsolutePath().normalize();
+    }
+
+    /**
+     * Resuelve {@code /connection/<nombre-coneccion>/cluster-state.config} (o {@code conecction/} si ya existe
+     * previamente en disco sin propiedad explícita).
+     */
+    public static Path resolveConnectionClusterStateFile(String connectionId, Path overrideConnectionsDir) {
+        if (connectionId == null || connectionId.isBlank()) {
+            return null;
+        }
+        String dirName = sanitizeConnectionDirName(connectionId);
+        Path primary = resolveConnectionsRootDir(overrideConnectionsDir)
+                .resolve(dirName)
+                .resolve(CLUSTER_STATE_FILENAME);
+        if (overrideConnectionsDir == null
+                && !Files.exists(primary)
+                && System.getProperty("jettra.driver.connections.dir") == null
+                && System.getenv("JETTRA_DRIVER_CONNECTIONS_DIR") == null
+                && System.getProperty("jettra.shell.connections.dir") == null
+                && System.getenv("JETTRA_SHELL_CONNECTIONS_DIR") == null) {
+            Path legacy = Path.of(LEGACY_CONNECTIONS_DIR, dirName, CLUSTER_STATE_FILENAME)
+                    .toAbsolutePath().normalize();
+            if (Files.exists(legacy)) {
+                return legacy;
+            }
+        }
+        return primary;
+    }
+
+    public static Path resolveConnectionClusterStateFile(String connectionId) {
+        return resolveConnectionClusterStateFile(connectionId, null);
+    }
+
+    /**
+     * Crea o asegura la existencia atómica de {@code /connection/<nombre-coneccion>/cluster-state.config}
+     * a partir de las direcciones semilla provistas.
+     */
+    public static synchronized Path ensureConnectionClusterStateFile(
+            String connectionId,
+            Collection<String> seedEndpoints,
+            Path overrideConnectionsDir,
+            boolean overwrite) throws IOException {
+        Path stateFile = resolveConnectionClusterStateFile(connectionId, overrideConnectionsDir);
+        if (stateFile == null) {
+            throw new IllegalArgumentException("El nombre de conexión es obligatorio.");
+        }
+        if (stateFile.getParent() != null && !Files.exists(stateFile.getParent())) {
+            Files.createDirectories(stateFile.getParent());
+        }
+        boolean missingOrEmpty = !Files.exists(stateFile) || Files.size(stateFile) == 0;
+        if (!missingOrEmpty && !overwrite) {
+            return stateFile;
+        }
+        List<Endpoint> eps = new ArrayList<>();
+        if (seedEndpoints != null) {
+            for (String raw : seedEndpoints) {
+                eps.addAll(parseEndpoints(raw));
+            }
+        }
+        if (eps.isEmpty()) {
+            eps.addAll(parseEndpoints(DEFAULT_CLUSTER_IP_NODES));
+        }
+        List<JettraConfigValidator.ClusterNodeInfo> seedNodes = new ArrayList<>();
+        Map<String, String> statuses = new LinkedHashMap<>();
+        int idx = 1;
+        for (Endpoint ep : eps) {
+            String nodeId = String.format("node-%02d", idx);
+            String role = (idx == 1) ? "PRIMARY" : "SECONDARY";
+            int restPort = deriveSafeRestPortForSeed(ep.port(), idx);
+            seedNodes.add(new JettraConfigValidator.ClusterNodeInfo(
+                    nodeId, role, ep.host(), ep.port(), restPort, "~/jettra/data", String.valueOf(idx)));
+            statuses.put(nodeId, "STOPPED");
+            idx++;
+        }
+        Properties base = new Properties();
+        base.setProperty("cluster.name", sanitizeConnectionDirName(connectionId));
+        byte[] initialBytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
+                seedNodes, statuses, base, 1L, "jettra-driver-init");
+        JettraConfigValidator.writeClusterConfigAtomically(stateFile, initialBytes);
+        return stateFile;
+    }
+
+    /**
+     * Lee {@code cluster-state.config} y retorna la lista ordenada de nodos priorizando
+     * primero {@code PRIMARY} y luego secuencialmente los nodos {@code SECONDARY}.
+     */
+    public static List<JettraConfigValidator.ClusterNodeInfo> parseOrderedNodesFromConnectionStateFile(Path stateFile) {
+        if (stateFile == null || !Files.exists(stateFile)) {
+            return List.of();
+        }
+        try {
+            if (Files.size(stateFile) == 0) {
+                return List.of();
+            }
+            Properties props = JettraConfigValidator.loadProperties(stateFile);
+            List<JettraConfigValidator.ClusterNodeInfo> parsed = JettraConfigValidator.parseExplicitClusterNodes(props);
+            if (parsed.isEmpty()) {
+                parsed = JettraConfigValidator.parseClusterNodes(props);
+            }
+            if (parsed.isEmpty()) {
+                return List.of();
+            }
+            List<JettraConfigValidator.ClusterNodeInfo> ordered = new ArrayList<>(parsed.size());
+            for (var cn : parsed) {
+                if ("PRIMARY".equalsIgnoreCase(cn.role())) {
+                    ordered.add(cn);
+                }
+            }
+            for (var cn : parsed) {
+                if (!"PRIMARY".equalsIgnoreCase(cn.role())) {
+                    ordered.add(cn);
+                }
+            }
+            return List.copyOf(ordered);
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
+    /**
+     * Reemplaza atómicamente {@code /connection/<nombre-coneccion>/cluster-state.config}
+     * tras validar integridad del contenido descargado desde el {@code PRIMARY}.
+     */
+    public static synchronized boolean replaceConnectionClusterStateAtomically(Path stateFile, byte[] clusterStateBytes) {
+        if (stateFile == null || clusterStateBytes == null || clusterStateBytes.length == 0) {
+            return false;
+        }
+        try {
+            if (!JettraConfigValidator.validateClusterConfigIntegrity(clusterStateBytes).isValid()) {
+                return false;
+            }
+            if (stateFile.getParent() != null && !Files.exists(stateFile.getParent())) {
+                Files.createDirectories(stateFile.getParent());
+            }
+            JettraConfigValidator.writeClusterConfigAtomically(stateFile, clusterStateBytes);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static int deriveSafeRestPortForSeed(int grpcPort, int index) {
+        if (grpcPort >= 50000 && grpcPort + 10000 <= 65535) {
+            return grpcPort + 10000;
+        }
+        if (grpcPort > 1000 && grpcPort + 1000 <= 65535) {
+            return grpcPort + 1000;
+        }
+        return 8080 + index;
     }
 
     /**

@@ -254,7 +254,15 @@ public final class JettraStoreServer implements AutoCloseable {
         this.boundRestPort = targetRestPort;
         ACTIVE_SERVERS.add(this);
         registerShutdownHook();
-        activeInstance = this;
+        boolean currentPrimaryActive = activeInstance != null
+                && !activeInstance.stopping
+                && activeInstance.httpServer != null
+                && activeInstance.config != null
+                && activeInstance.config.getNodeRole() == ClusterNode.Role.PRIMARY;
+        boolean thisIsPrimary = this.config != null && this.config.getNodeRole() == ClusterNode.Role.PRIMARY;
+        if (!currentPrimaryActive || thisIsPrimary) {
+            activeInstance = this;
+        }
 
         // Registrar evento de nodo en línea
         JettraClusterEventBus.getInstance().publish(
@@ -479,7 +487,7 @@ public final class JettraStoreServer implements AutoCloseable {
             JettraPolice.getInstance().stop();
         }
         if (activeInstance == this) {
-            activeInstance = null;
+            activeInstance = selectFallbackActiveInstance();
         }
         System.out.println("JettraStore Server stopped cleanly.");
     }
@@ -1101,6 +1109,57 @@ public final class JettraStoreServer implements AutoCloseable {
         return activeInstance;
     }
 
+    /**
+     * Resuelve la instancia embebida en ejecución correspondiente a los endpoints configurados por el cliente.
+     * Evita que en pruebas multi-nodo en la misma JVM una réplica SECONDARY sobreescriba al PRIMARY conectado.
+     */
+    public static JettraStoreServer resolveActiveInstance(java.util.Collection<String> endpoints) {
+        if (endpoints != null && !endpoints.isEmpty()) {
+            JettraStoreServer secondaryMatch = null;
+            for (String endpoint : endpoints) {
+                if (endpoint == null || endpoint.isBlank()) continue;
+                int colon = endpoint.lastIndexOf(':');
+                if (colon < 0) continue;
+                int port;
+                try {
+                    port = Integer.parseInt(endpoint.substring(colon + 1).trim());
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                for (JettraStoreServer candidate : ACTIVE_SERVERS) {
+                    if (candidate == null || candidate.stopping || candidate.httpServer == null) continue;
+                    boolean portMatch = candidate.boundRestPort == port
+                            || (candidate.config != null && candidate.config.getGrpcPort() == port);
+                    if (!portMatch) continue;
+                    if (candidate.config != null && candidate.config.getNodeRole() == ClusterNode.Role.PRIMARY) {
+                        return candidate;
+                    }
+                    if (secondaryMatch == null) {
+                        secondaryMatch = candidate;
+                    }
+                }
+            }
+            if (secondaryMatch != null) {
+                return secondaryMatch;
+            }
+        }
+        return activeInstance;
+    }
+
+    private static JettraStoreServer selectFallbackActiveInstance() {
+        JettraStoreServer fallback = null;
+        for (JettraStoreServer candidate : ACTIVE_SERVERS) {
+            if (candidate == null || candidate.stopping || candidate.httpServer == null) continue;
+            if (candidate.config != null && candidate.config.getNodeRole() == ClusterNode.Role.PRIMARY) {
+                return candidate;
+            }
+            if (fallback == null) {
+                fallback = candidate;
+            }
+        }
+        return fallback;
+    }
+
     public int getBoundRestPort() {
         return boundRestPort;
     }
@@ -1179,7 +1238,7 @@ public final class JettraStoreServer implements AutoCloseable {
     }
 
     public boolean isRunning() {
-        return httpServer != null && activeInstance == this;
+        return httpServer != null && !stopping && ACTIVE_SERVERS.contains(this);
     }
 
     private static String extractQueryParam(String query, String key) {

@@ -921,4 +921,15 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
    - Al seleccionar otra conexión en el combo `Cambiar conexión`, pulsar el botón `Conectar` o `Guardar Perfil` / `Actualizar Conexión` en `/connections` o hacer clic en los botones de navegación **`Conexiones`** (`/connections`) y **`Usuarios`** (`/users`), se activa automáticamente un overlay con barra de progreso indeterminada (`#jettra-operation-progress-overlay`, `role="progressbar"`) para indicar al usuario que la operación está en curso.
    - Cuando no existe ningún nodo activo en el clúster (`!hasAnyOnlineNode()`), las pestañas y enlaces de **`Nodos`** (`/cluster`), **`Mapa`** (`/map`), **`Grafo 3D`** (`/real`), **`Estatus`** (`/status`) y **`Backups`** (`/backups`) se deshabilitan (`flux-nav-disabled`, `flux-tab-disabled`, `disabled`, `aria-disabled="true"`), siguiendo exactamente el mismo comportamiento que `Bases de Datos`, `Ejemplos` y `Migrar PostgreSQL`, y se reactivan automáticamente al recuperar al menos un nodo en línea.
 
+---
+
+## Persistencia en Volumen Docker `/app/connection/<nombre-conexion>/cluster-state.config` y Sincronización al Reiniciar (RF-77)
+
+1. **`Dockerfile`, `docker-compose.yml` y `start.sh`:**
+   - `JettraStoreExplorer/Dockerfile` expone y declara el volumen permanente `/app/connection` (`VOLUME ["/app/memory", "/app/config", "/app/cluster-state", "/app/connection"]`) y configura `JETTRA_EXPLORER_CONNECTIONS_DIR=/app/connection` (`-Djettra.explorer.connections.dir=/app/connection`).
+   - `JettraStoreExplorer/docker-compose.yml` (y los compose raíz `docker-compose.yml` / `docker-compose-single-node.yml`) montan el volumen nombrado `jettra_explorer_connection:/app/connection` (y `jettra_single_explorer_connection:/app/connection`).
+2. **Conservación y actualización automática al detener/reiniciar el contenedor:**
+   - Al iniciar o reiniciar **JettraStoreExplorer**, `loadConnections()` conserva y redescubre las carpetas existentes en `/app/connection/<nombre>/cluster-state.config` mediante `discoverPersistedConnectionProfiles()`, `initServerNodesWithoutRefresh()` precarga el estado persistido y `syncTopologyFromPrimaryIfChanged(true)` sondea al clúster activo (`PRIMARY -> SECONDARY`) para descargar y actualizar inmediatamente `/app/connection/<nombre>/cluster-state.config` desde el nodo `PRIMARY` vigente.
+
+
 

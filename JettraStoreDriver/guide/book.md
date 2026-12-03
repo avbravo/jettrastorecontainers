@@ -1571,3 +1571,16 @@ En el modelo de arranque desacoplado de **JettraStore**:
 
 * **`JettraClient.fetchNodeSyncMetricsJson(host, restPort, timeoutMs)`:** Consulta de forma no bloqueante `GET /api/v1/cluster/metrics` en cualquier nodo del clúster para obtener su inventario local en vivo (bases de datos, cantidad de buckets, cantidad de registros, tamaño en bytes y procesos activos de sincronización).
 * **`JettraClient.subscribeReplicationEvents(host, restPort, onEventJson)`:** Abre una suscripción asíncrona en un **Virtual Thread** hacia el stream SSE `GET /api/v1/cluster/live?stream=true` y entrega cada evento de replicación en tiempo real sin bloquear lecturas ni escrituras, devolviendo un `AutoCloseable` para cierre limpio.
+
+---
+
+## Carpetas por Conexión (`/connection/<nombre-conexion>/cluster-state.config`), Fallback `PRIMARY -> SECONDARY` y Bloqueo sin Nodos Activos (RF-76)
+
+1. **Carpeta dedicada por conexión en `JettraConnectionConfigManager`:**
+   - Al conectar mediante `JettraClient.connectToConnection(connectionName, user, pass)` o `JettraClientConfig.builder().connectionName(nombre)...`, el driver crea o lee `/connection/<nombre-conexion>/cluster-state.config` (configurable vía `connectionsDirectory(...)` o `jettra.driver.connections.dir`).
+2. **Sondeo secuencial `PRIMARY -> SECONDARY` y reemplazo atómico:**
+   - `JettraClient.connectToConnectionProfile(...)` lee los nodos desde `/connection/<nombre-conexion>/cluster-state.config`, intenta conectarse primero al nodo `PRIMARY` y, si no hay respuesta, recorre secuencialmente los nodos `SECONDARY` hasta establecer conexión con el primer nodo activo en la red.
+   - Una vez conectado, resuelve al `PRIMARY` vigente, descarga en tiempo real el archivo `cluster-state.config` del clúster y reemplaza atómicamente `/connection/<nombre-conexion>/cluster-state.config`.
+3. **Notificación y bloqueo de `showNodes()` y operaciones sin nodos disponibles:**
+   - Si ningún nodo del clúster está disponible (durante la conexión inicial o si todos los nodos se detienen posteriormente), `JettraClient` emite notificación de error (`getLastConnectionNotification()`, `addConnectionNotificationListener(...)`), **`showNodes()` y `executeCommand("SHOW NODES")` no muestran nodos**, y las operaciones sobre bases de datos, administración de nodos o consultas quedan bloqueadas lanzando `IllegalStateException` mientras no haya nodos activos en el clúster.
+

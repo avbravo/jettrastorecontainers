@@ -1,6 +1,7 @@
 package io.jettra.driver.config;
 
 import io.jettra.store.core.StorageMode;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -15,6 +16,9 @@ public final class JettraClientConfig {
     private final boolean clusterMultinodeActive;
     private final StorageMode defaultStorageMode;
     private final String defaultDatabase;
+    private final String connectionName;
+    private final Path connectionsDirectory;
+    private final boolean requireClusterConnection;
 
     private JettraClientConfig(Builder builder) {
         this.clusterEndpoints = List.copyOf(builder.clusterEndpoints);
@@ -31,6 +35,12 @@ public final class JettraClientConfig {
         this.defaultStorageMode = builder.defaultStorageMode;
         this.defaultDatabase = builder.defaultDatabase != null && !builder.defaultDatabase.isBlank()
             ? builder.defaultDatabase : "default_db";
+        this.connectionName = (builder.connectionName != null && !builder.connectionName.isBlank())
+            ? builder.connectionName.trim() : null;
+        this.connectionsDirectory = builder.connectionsDirectory;
+        this.requireClusterConnection = builder.requireClusterConnectionExplicit != null
+            ? builder.requireClusterConnectionExplicit
+            : (this.connectionName != null);
     }
 
     public static Builder builder() {
@@ -50,6 +60,9 @@ public final class JettraClientConfig {
     public String getClusterMultinodeActive() { return clusterMultinodeActive ? "on" : "off"; }
     public StorageMode getDefaultStorageMode() { return defaultStorageMode; }
     public String getDefaultDatabase() { return defaultDatabase; }
+    public String getConnectionName() { return connectionName; }
+    public Path getConnectionsDirectory() { return connectionsDirectory; }
+    public boolean isRequireClusterConnection() { return requireClusterConnection; }
 
     public static class Builder {
         private final List<String> clusterEndpoints = new ArrayList<>();
@@ -61,6 +74,31 @@ public final class JettraClientConfig {
         private boolean clusterMultinodeActive = true;
         private StorageMode defaultStorageMode = StorageMode.OFF_HEAP;
         private String defaultDatabase = "default_db";
+        private String connectionName;
+        private Path connectionsDirectory;
+        private Boolean requireClusterConnectionExplicit;
+
+        public Builder connectionName(String connectionName) {
+            this.connectionName = connectionName;
+            return this;
+        }
+
+        public Builder connectionsDirectory(Path connectionsDirectory) {
+            this.connectionsDirectory = connectionsDirectory;
+            return this;
+        }
+
+        public Builder connectionsDirectory(String connectionsDirectory) {
+            if (connectionsDirectory != null && !connectionsDirectory.isBlank()) {
+                this.connectionsDirectory = Path.of(connectionsDirectory.trim());
+            }
+            return this;
+        }
+
+        public Builder requireClusterConnection(boolean requireClusterConnection) {
+            this.requireClusterConnectionExplicit = requireClusterConnection;
+            return this;
+        }
 
         public Builder addClusterNode(String host, int port) {
             clusterEndpoints.add(host + ":" + port);
@@ -112,7 +150,7 @@ public final class JettraClientConfig {
         }
 
         public JettraClientConfig build() {
-            if (clusterEndpoints.isEmpty()) {
+            if (clusterEndpoints.isEmpty() && (connectionName == null || connectionName.isBlank())) {
                 clusterEndpoints.add("localhost:9091");
             }
             return new JettraClientConfig(this);
