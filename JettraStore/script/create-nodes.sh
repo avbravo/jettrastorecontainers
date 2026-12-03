@@ -408,9 +408,11 @@ fi
 port_mode="${ARG_PORT_MODE:-${JETTRA_PORT_MODE:-}}"
 if [ -z "$port_mode" ]; then
     echo ""
-    echo "   Configurar Puertos grpc/rest de microprofile-config.properties"
-    echo "1. Usar los mismos puertos para todos los nodos"
-    echo "2. Incrementar automaticamente los puertos con cada nodo"
+    echo "_____________________________________________________________________"
+    echo "   Configurar Puertos grpc/rest de (microprofile-config.properties)"
+    echo " "
+    echo "     1. Usar los mismos puertos para todos los nodos"
+    echo "     2. Incrementar automaticamente los puertos con cada nodo"
   
     read -r -p "Ingrese 1 o 2? " port_mode || port_mode=""
     port_mode="${port_mode:-1}"

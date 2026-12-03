@@ -59,6 +59,7 @@
    - [7.15 Configuración Interactiva de `cluster.node.ip` en `create-nodes.sh` (RF-65)](#715-configuración-interactiva-de-clusternodeip-en-create-nodessh-rf-65)
    - [7.16 Menú "Memoria Asignada al Heap (JVM)" (`0`–`8`), Verificación de RAM del Host y Perfiles Java 25+ en `create-nodes.sh`](#716-menú-memoria-asignada-al-heap-jvm-08-verificación-de-ram-del-host-y-perfiles-java-25-en-create-nodessh)
    - [7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.cluster_state_config_dir` en `create-nodes.sh` (RF-68)](#717-ajuste-interactivo-de-jettrastoragepath-y-jettracluster_state_config_dir-en-create-nodessh-rf-68)
+   - [7.18 Selección de Memoria Heap JVM (`0`–`8`) en `generate-docker-image-to-dockerhub.sh` (RF-69)](#718-selección-de-memoria-heap-jvm-08-en-generate-docker-image-to-dockerhubsh-rf-69)
 
 ---
 
@@ -4120,3 +4121,14 @@ Seleccione 1 o 2 [2]:
   * **Nodo `node-01`:** `jettra.storage.path = ~/jettra-storage-01/data` y `jettra.cluster_state_config_dir=~/jettra-cluster-state-01/`
   * **Nodo `node-02`:** `jettra.storage.path = ~/jettra-storage-02/data` y `jettra.cluster_state_config_dir=~/jettra-cluster-state-02/`
 * **Modo no interactivo:** Soporta el flag `--path-mode 1|2` (`-d 1|2`), el quinto argumento posicional o la variable `JETTRA_PATH_MODE=1|2` (por ejemplo: `./script/create-nodes.sh --nodes 3 --port-mode 2 --ip-mode 1 --heap 2 --path-mode 2`).
+
+
+---
+
+### 7.18 Selección de Memoria Heap JVM (`0`–`8`) en `generate-docker-image-to-dockerhub.sh` (RF-69)
+
+El script [`JettraStore/script/generate-docker-image-to-dockerhub.sh`](../script/generate-docker-image-to-dockerhub.sh) incorpora el mismo menú **"Memoria Asignada al Heap (JVM)" (`0` a `8`)** que `create-nodes.sh` (con soporte opcional por variable de entorno `JETTRA_HEAP_OPTION=0..8`), permitiendo empaquetar imágenes Docker de **JettraStore** con el perfil de memoria deseado sin modificar nunca el archivo [`JettraStore/Dockerfile`](../Dockerfile) original:
+
+1. **Copia temporal en `script/Dockerfile`:** Tras compilar la selección (`0` a `8`), el script copia `JettraStore/Dockerfile` a `JettraStore/script/Dockerfile`.
+2. **Actualización limpia en la copia temporal:** Sustituye `JAVA_OPTS` en `JettraStore/script/Dockerfile` con los flags exactos del perfil elegido (`512m` a `8GB`) y ajusta `JAVA_TOOL_OPTIONS` en esa copia temporal para evitar conflictos de recolectores múltiples (`UseG1GC` vs `UseZGC`) en Java 25+.
+3. **Construcción y limpieza automática:** Ejecuta `docker build -f script/Dockerfile ... .` desde la raíz de `JettraStore`, etiqueta/sube a Docker Hub (`docker login` / `docker tag` / `docker push`) y elimina automáticamente `JettraStore/script/Dockerfile` mediante `cleanup_temp_dockerfile` y `trap EXIT INT TERM`, manteniendo intacto `JettraStore/Dockerfile`.
