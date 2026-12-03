@@ -58,6 +58,7 @@
    - [7.14 Selección Interactiva de Puertos gRPC/REST en `create-nodes.sh` (RF-64)](#714-selección-interactiva-de-puertos-grpcrest-en-create-nodessh-rf-64)
    - [7.15 Configuración Interactiva de `cluster.node.ip` en `create-nodes.sh` (RF-65)](#715-configuración-interactiva-de-clusternodeip-en-create-nodessh-rf-65)
    - [7.16 Menú "Memoria Asignada al Heap (JVM)" (`0`–`8`), Verificación de RAM del Host y Perfiles Java 25+ en `create-nodes.sh`](#716-menú-memoria-asignada-al-heap-jvm-08-verificación-de-ram-del-host-y-perfiles-java-25-en-create-nodessh)
+   - [7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.cluster_state_config_dir` en `create-nodes.sh` (RF-68)](#717-ajuste-interactivo-de-jettrastoragepath-y-jettracluster_state_config_dir-en-create-nodessh-rf-68)
 
 ---
 
@@ -4094,3 +4095,28 @@ grep JETTRA_JAVA_OPTS ~/jettra-node-01/start-node.sh
 jps -l | grep JettraStore
 jcmd <PID> VM.flags
 ```
+
+
+---
+
+### 7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.cluster_state_config_dir` en `create-nodes.sh` (RF-68)
+
+Para adaptar el despliegue tanto a clústeres multi-máquina (donde cada servidor físico usa rutas estándar idénticas) como a nodos co-ubicados en un mismo host (que requieren aislamiento estricto de datos y `cluster-state.config`), [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) añade el menú:
+
+```text
+___________________________________________________
+Ajustes del path en microprofile-config.properties
+(Ajuste jettra.store.path y jettra.cluster_state_config_dir)
+1. Mantener el mismo en todos los nodos
+2. Incrementar con el numero de nodo
+_______________________________________________________
+Seleccione 1 o 2 [2]:
+```
+
+* **Opción `1` — Mantener el mismo en todos los nodos:**
+  Conserva sin cambios los valores definidos en `src/main/resources/META-INF/microprofile-config.properties` para `jettra.storage.path` (ej. `~/jettra-storage/data`) y `jettra.cluster_state_config_dir` (ej. `~/jettra-cluster-state/`) en el `config/microprofile-config.properties` de todos los nodos creados.
+* **Opción `2` — Incrementar con el número de nodo (por defecto):**
+  Genera rutas numeradas independientes por nodo (`jettra-node-01`, `jettra-node-02`, ...) y crea los directorios correspondientes en disco:
+  * **Nodo `node-01`:** `jettra.storage.path = ~/jettra-storage-01/data` y `jettra.cluster_state_config_dir=~/jettra-cluster-state-01/`
+  * **Nodo `node-02`:** `jettra.storage.path = ~/jettra-storage-02/data` y `jettra.cluster_state_config_dir=~/jettra-cluster-state-02/`
+* **Modo no interactivo:** Soporta el flag `--path-mode 1|2` (`-d 1|2`), el quinto argumento posicional o la variable `JETTRA_PATH_MODE=1|2` (por ejemplo: `./script/create-nodes.sh --nodes 3 --port-mode 2 --ip-mode 1 --heap 2 --path-mode 2`).

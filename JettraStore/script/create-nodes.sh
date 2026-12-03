@@ -1,9 +1,10 @@
 #!/bin/bash
 # Crea N nodos para prueba y operacion local de JettraStore (Java 25+)
 # Soporta modo interactivo y no interactivo via argumentos o variables de entorno:
-#   JETTRA_NUM_NODES, JETTRA_PORT_MODE (1|2), JETTRA_IP_MODE (1|2), JETTRA_HEAP_OPTION (0..8)
-#   o posicionales: ./create-nodes.sh [num_nodes] [port_mode] [ip_mode] [heap_option]
-#   o flags: --nodes N --port-mode 1|2 --ip-mode 1|2 --heap 0..8
+#   JETTRA_NUM_NODES, JETTRA_PORT_MODE (1|2), JETTRA_IP_MODE (1|2),
+#   JETTRA_HEAP_OPTION (0..8), JETTRA_PATH_MODE (1|2)
+#   o posicionales: ./create-nodes.sh [num_nodes] [port_mode] [ip_mode] [heap_option] [path_mode]
+#   o flags: --nodes N --port-mode 1|2 --ip-mode 1|2 --heap 0..8 --path-mode 1|2
 
 echo ":::::::::::::::::::::::::::::::::::::::::::::::::::::::"
 echo " "
@@ -54,6 +55,45 @@ read_property_from_file() {
         fi
     fi
     echo "$default_val"
+}
+
+expand_home_path() {
+    local p="$1"
+    case "$p" in
+        "~") echo "$HOME" ;;
+        "~/"*) echo "$HOME/${p#~/}" ;;
+        *) echo "$p" ;;
+    esac
+}
+
+increment_storage_path_for_node() {
+    local base_path="$1"
+    local suffix="$2"
+    local trimmed="${base_path%/}"
+    if [[ "$trimmed" == */data ]]; then
+        local parent="${trimmed%/data}"
+        parent=$(printf '%s' "$parent" | sed -E 's/-[0-9]+$//')
+        echo "${parent}-${suffix}/data"
+    else
+        trimmed=$(printf '%s' "$trimmed" | sed -E 's/-[0-9]+$//')
+        echo "${trimmed}-${suffix}"
+    fi
+}
+
+increment_state_dir_for_node() {
+    local base_path="$1"
+    local suffix="$2"
+    local had_trailing_slash=false
+    if [[ "$base_path" == */ ]]; then
+        had_trailing_slash=true
+    fi
+    local trimmed="${base_path%/}"
+    trimmed=$(printf '%s' "$trimmed" | sed -E 's/-[0-9]+$//')
+    if [ "$had_trailing_slash" = true ]; then
+        echo "${trimmed}-${suffix}/"
+    else
+        echo "${trimmed}-${suffix}"
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -173,7 +213,7 @@ check_host_memory_budget() {
 # FUNCIÓN 2: Crea el directorio, copia los archivos y configura el nodo
 # Parámetros: 1) Número de nodo, 2) Rol del nodo (ej: PRIMARY, SECONDARY),
 #             3) Modo puertos (1 o 2), 4) IP del nodo (opcional),
-#             5) Opción de memoria Heap JVM (0..8)
+#             5) Opción de memoria Heap JVM (0..8), 6) Modo paths (1 o 2)
 # -----------------------------------------------------------------------------
 setup_node() {
     local node_num="$1"
@@ -181,12 +221,30 @@ setup_node() {
     local port_mode="${3:-1}"
     local override_ip="${4:-}"
     local heap_opt="${5:-2}"
+    local path_mode="${6:-2}"
     local node_suffix="${node_num#node-}"
     local node_dir="$HOME/jettra-$node_num"
-    local storage_fs_path="$HOME/jettra-storage-${node_suffix}/data"
-    local storage_prop_path="~/jettra-storage-${node_suffix}/data"
-    local state_fs_path="$HOME/jettra-storage-${node_suffix}/statedir"
-    local state_prop_path="~/jettra-storage-${node_suffix}/statedir"
+    local mp_source="$PROJECT_ROOT/src/main/resources/META-INF/microprofile-config.properties"
+    local base_storage_prop
+    local base_state_prop
+    base_storage_prop=$(read_property_from_file "$mp_source" 'jettra\.storage\.path' "~/jettra-storage/data")
+    base_state_prop=$(read_property_from_file "$mp_source" 'jettra\.cluster_state_config_dir' "~/jettra-cluster-state/")
+
+    local storage_prop_path
+    local state_prop_path
+    if [ "$path_mode" = "1" ]; then
+        storage_prop_path="$base_storage_prop"
+        state_prop_path="$base_state_prop"
+    else
+        storage_prop_path=$(increment_storage_path_for_node "$base_storage_prop" "$node_suffix")
+        state_prop_path=$(increment_state_dir_for_node "$base_state_prop" "$node_suffix")
+    fi
+
+    local storage_fs_path
+    local state_fs_path
+    storage_fs_path=$(expand_home_path "$storage_prop_path")
+    state_fs_path=$(expand_home_path "$state_prop_path")
+
     # Nota: microprofile-config.properties se copia dentro de config/, por lo que la ruta relativa interna es config/microprofile-config.properties
     local config_file="$node_dir/config/microprofile-config.properties"
     local start_node_file="$node_dir/start-node.sh"
@@ -285,6 +343,7 @@ setup_node() {
     echo "... IP Nodo  [$effective_ip] | Puertos [gRPC: $grpc_port | REST: $rest_port]"
     echo "... Memoria JVM [Perfil $heap_opt: $HEAP_LABEL]"
     echo "... Ruta de almacenamiento [$storage_prop_path]"
+    echo "... Estado del cluster [$state_prop_path]"
 }
 
 # -----------------------------------------------------------------------------
@@ -294,6 +353,7 @@ ARG_NODES=""
 ARG_PORT_MODE=""
 ARG_IP_MODE=""
 ARG_HEAP_OPT=""
+ARG_PATH_MODE=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -305,10 +365,12 @@ while [ $# -gt 0 ]; do
             ARG_IP_MODE="$2"; shift 2 ;;
         --heap|--heap-option|-m)
             ARG_HEAP_OPT="$2"; shift 2 ;;
+        --path-mode|-d)
+            ARG_PATH_MODE="$2"; shift 2 ;;
         --help|-h)
-            echo "Uso: $0 [num_nodes] [port_mode:1|2] [ip_mode:1|2] [heap_option:0..8]"
-            echo "  O flags: --nodes N --port-mode 1|2 --ip-mode 1|2 --heap 0..8"
-            echo "  O env:   JETTRA_NUM_NODES, JETTRA_PORT_MODE, JETTRA_IP_MODE, JETTRA_HEAP_OPTION"
+            echo "Uso: $0 [num_nodes] [port_mode:1|2] [ip_mode:1|2] [heap_option:0..8] [path_mode:1|2]"
+            echo "  O flags: --nodes N --port-mode 1|2 --ip-mode 1|2 --heap 0..8 --path-mode 1|2"
+            echo "  O env:   JETTRA_NUM_NODES, JETTRA_PORT_MODE, JETTRA_IP_MODE, JETTRA_HEAP_OPTION, JETTRA_PATH_MODE"
             exit 0 ;;
         *)
             if [ -z "$ARG_NODES" ]; then
@@ -319,6 +381,8 @@ while [ $# -gt 0 ]; do
                 ARG_IP_MODE="$1"
             elif [ -z "$ARG_HEAP_OPT" ]; then
                 ARG_HEAP_OPT="$1"
+            elif [ -z "$ARG_PATH_MODE" ]; then
+                ARG_PATH_MODE="$1"
             else
                 echo "Error: Argumento no reconocido '$1'."
                 exit 1
@@ -416,6 +480,40 @@ fi
 resolve_heap_profile "$heap_option"
 check_host_memory_budget "$num_nodes" "$PER_NODE_EST_MB"
 
+path_mode="${ARG_PATH_MODE:-${JETTRA_PATH_MODE:-}}"
+if [ -n "$path_mode" ]; then
+    if [ "$path_mode" != "1" ] && [ "$path_mode" != "2" ]; then
+        echo "Error: Opcion de ajuste de path invalida '$path_mode'. Debe ser 1 o 2."
+        exit 1
+    fi
+else
+    echo ""
+    echo "___________________________________________________"
+    echo "Ajustes del path en microprofile-config.properties"
+    echo "(Ajuste jettra.store.path y jettra.cluster_state_config_dir)"
+    echo "1. Mantener el mismo en todos los nodos"
+    echo "2. Incrementar con el numero de nodo"
+    echo "_______________________________________________________"
+    path_attempt=0
+    while true; do
+        if ! read -r -p "Seleccione 1 o 2 [2]: " path_input; then
+            if [ "$path_attempt" -eq 0 ]; then
+                path_mode="2"
+                break
+            fi
+            echo "Error: Entrada finalizada sin seleccionar una opcion valida (1 o 2)."
+            exit 1
+        fi
+        path_attempt=$((path_attempt + 1))
+        path_input="${path_input:-2}"
+        if [ "$path_input" = "1" ] || [ "$path_input" = "2" ]; then
+            path_mode="$path_input"
+            break
+        fi
+        echo "Opcion invalida '$path_input'. Por favor ingrese 1 o 2."
+    done
+fi
+
 node_ip_override=""
 if [ "$ip_mode" = "2" ]; then
     node_ip_override=$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}' || true)
@@ -436,7 +534,7 @@ for (( i=1; i<=num_nodes; i++ )); do
     else
         role="SECONDARY"
     fi
-    setup_node "$node_id" "$role" "$port_mode" "$node_ip_override" "$heap_option"
+    setup_node "$node_id" "$role" "$port_mode" "$node_ip_override" "$heap_option" "$path_mode"
 done
 
 echo ""
