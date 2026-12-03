@@ -60,6 +60,7 @@
    - [7.16 Menú "Memoria Asignada al Heap (JVM)" (`0`–`8`), Verificación de RAM del Host y Perfiles Java 25+ en `create-nodes.sh`](#716-menú-memoria-asignada-al-heap-jvm-08-verificación-de-ram-del-host-y-perfiles-java-25-en-create-nodessh)
    - [7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.cluster_state_config_dir` en `create-nodes.sh` (RF-68)](#717-ajuste-interactivo-de-jettrastoragepath-y-jettracluster_state_config_dir-en-create-nodessh-rf-68)
    - [7.18 Selección de Memoria Heap JVM (`0`–`8`) en `generate-docker-image-to-dockerhub.sh` (RF-69)](#718-selección-de-memoria-heap-jvm-08-en-generate-docker-image-to-dockerhubsh-rf-69)
+   - [7.19 Sincronización de `cluster.config` en el Nodo `PRIMARY` con `create-nodes.sh` (RF-70)](#719-sincronización-de-clusterconfig-en-el-nodo-primary-con-create-nodessh-rf-70)
 
 ---
 
@@ -4132,3 +4133,17 @@ El script [`JettraStore/script/generate-docker-image-to-dockerhub.sh`](../script
 1. **Copia temporal en `script/Dockerfile`:** Tras compilar la selección (`0` a `8`), el script copia `JettraStore/Dockerfile` a `JettraStore/script/Dockerfile`.
 2. **Actualización limpia en la copia temporal:** Sustituye `JAVA_OPTS` en `JettraStore/script/Dockerfile` con los flags exactos del perfil elegido (`512m` a `8GB`) y ajusta `JAVA_TOOL_OPTIONS` en esa copia temporal para evitar conflictos de recolectores múltiples (`UseG1GC` vs `UseZGC`) en Java 25+.
 3. **Construcción y limpieza automática:** Ejecuta `docker build -f script/Dockerfile ... .` desde la raíz de `JettraStore`, etiqueta/sube a Docker Hub (`docker login` / `docker tag` / `docker push`) y elimina automáticamente `JettraStore/script/Dockerfile` mediante `cleanup_temp_dockerfile` y `trap EXIT INT TERM`, manteniendo intacto `JettraStore/Dockerfile`.
+
+
+---
+
+### 7.19 Sincronización de `cluster.config` en el Nodo `PRIMARY` con `create-nodes.sh` (RF-70)
+
+Para mantener coherente la semilla de topología [`config/cluster.config`](../src/main/resources/cluster.config) copiada únicamente al nodo `PRIMARY` (`~/jettra-node-01/config/cluster.config`), la función `sync_primary_cluster_config` en [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) aplica dos reglas sin modificar nunca el archivo `src/main/resources/cluster.config` original:
+
+* **ACCION-1 (Puertos gRPC/REST en `cluster.config` del `PRIMARY`):**
+  * Si el usuario selecciona **`1. Usar los mismos puertos para todos los nodos`**: configura `cluster.node.<N>.grpc.port` y `cluster.node.<N>.rest.port` en `~/jettra-node-01/config/cluster.config` con los mismos puertos iniciales definidos en `microprofile-config.properties` tanto para el nodo `PRIMARY` (`1`) como para todos los nodos `SECONDARY` (`2..N`).
+  * Si el usuario selecciona **`2. Incrementar automaticamente los puertos con cada nodo`**: mantiene en el nodo `PRIMARY` (`1`) los puertos definidos inicialmente en `microprofile-config.properties` e incrementa los puertos `cluster.node.<N>.grpc.port` y `cluster.node.<N>.rest.port` de los nodos `SECONDARY` (`2..N`) en `~/jettra-node-01/config/cluster.config`.
+* **ACCION-2 (Direcciones IP en `cluster.config` del `PRIMARY`):**
+  * Si el usuario selecciona **`2. Reemplazarlo por el IP del computador actual`**: actualiza `cluster.node.<N>.ip` para cada nodo (`1..N`) en `~/jettra-node-01/config/cluster.config` con la IP detectada del equipo actual.
+  * Si el usuario selecciona **`1. Conservar el establecido en cluster.node.ip`**: no modifica las direcciones `cluster.node.<N>.ip` dentro de `~/jettra-node-01/config/cluster.config`.

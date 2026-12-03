@@ -28,12 +28,13 @@ update_property() {
     local value="$3"
     local sep="${4:-=}"
     local escaped_value
+    local regex_key="${key//./\\.}"
 
     escaped_value=$(printf '%s\n' "$value" | sed 's/[&/\]/\\&/g')
 
     if [ -f "$file" ]; then
-        if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$file"; then
-            sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key}${sep}${escaped_value}|" "$file"
+        if grep -qE "^[[:space:]]*${regex_key}[[:space:]]*=" "$file"; then
+            sed -i -E "s|^[[:space:]]*${regex_key}[[:space:]]*=.*|${key}${sep}${escaped_value}|" "$file"
         else
             printf '%s%s%s\n' "$key" "$sep" "$value" >> "$file"
         fi
@@ -347,6 +348,83 @@ setup_node() {
 }
 
 # -----------------------------------------------------------------------------
+# FUNCIÓN 3: Sincroniza config/cluster.config del nodo PRIMARY (RF-70)
+#   ACCION-1: Si port_mode=1 (mismos puertos), asigna los puertos base de microprofile-config.properties
+#             a cluster.node.<N>.grpc.port y rest.port de PRIMARY y SECONDARY en cluster.config.
+#             Si port_mode=2 (incrementar), mantiene/asigna puertos base en PRIMARY e incrementa en SECONDARY.
+#   ACCION-2: Si ip_mode=2 (IP computador actual), actualiza cluster.node.<N>.ip
+#             Si ip_mode=1 (conservar IP), NO modifica las IPs en cluster.config
+# -----------------------------------------------------------------------------
+sync_primary_cluster_config() {
+    local primary_cluster_cfg="$HOME/jettra-node-01/config/cluster.config"
+    local nodes_count="$1"
+    local p_mode="$2"
+    local i_mode="$3"
+    local detected_ip="${4:-}"
+    local mp_source="$PROJECT_ROOT/src/main/resources/META-INF/microprofile-config.properties"
+
+    if [ ! -f "$primary_cluster_cfg" ]; then
+        return 0
+    fi
+
+    local base_grpc_port
+    local base_rest_port
+    base_grpc_port=$(read_property_from_file "$mp_source" 'cluster\.node\.grpc\.port' "50001")
+    base_rest_port=$(read_property_from_file "$mp_source" 'cluster\.node\.rest\.port' "60001")
+
+    # Determinar el máximo índice de nodo presente en cluster.config vs nodes_count
+    local max_cfg_idx
+    max_cfg_idx=$(grep -oE '^[[:space:]]*cluster\.node\.[0-9]+\.' "$primary_cluster_cfg" 2>/dev/null \
+        | sed -E 's/^[[:space:]]*cluster\.node\.([0-9]+)\..*/\1/' \
+        | sort -n | tail -n 1 || true)
+    max_cfg_idx="${max_cfg_idx:-0}"
+    local limit_idx="$nodes_count"
+    if [ "$max_cfg_idx" -gt "$limit_idx" ]; then
+        limit_idx="$max_cfg_idx"
+    fi
+
+    for (( k=1; k<=limit_idx; k++ )); do
+        if [ "$k" -gt "$max_cfg_idx" ]; then
+            printf -v k_node_id "node-%02d" "$k"
+            local k_role="SECONDARY"
+            [ "$k" -eq 1 ] && k_role="PRIMARY"
+            local k_default_ip
+            k_default_ip=$(read_property_from_file "$mp_source" 'cluster\.node\.ip' "127.0.0.1")
+            update_property "$primary_cluster_cfg" "cluster.node.${k}.id" "$k_node_id" " = "
+            update_property "$primary_cluster_cfg" "cluster.node.${k}.role" "$k_role" " = "
+            update_property "$primary_cluster_cfg" "cluster.node.${k}.ip" "$k_default_ip" " = "
+        fi
+
+        # ACCION-1: sincroniza puertos de PRIMARY y SECONDARY segun port_mode (1=mismos, 2=incrementales)
+        local k_grpc
+        local k_rest
+        if [ "$p_mode" = "1" ]; then
+            k_grpc="$base_grpc_port"
+            k_rest="$base_rest_port"
+        else
+            k_grpc=$((base_grpc_port + k - 1))
+            k_rest=$((base_rest_port + k - 1))
+        fi
+        update_property "$primary_cluster_cfg" "cluster.node.${k}.grpc.port" "$k_grpc" " = "
+        update_property "$primary_cluster_cfg" "cluster.node.${k}.rest.port" "$k_rest" " = "
+
+        # ACCION-2: solo actualiza IPs si ip_mode=2 (IP del computador actual)
+        if [ "$i_mode" = "2" ] && [ -n "$detected_ip" ]; then
+            update_property "$primary_cluster_cfg" "cluster.node.${k}.ip" "$detected_ip" " = "
+        fi
+    done
+
+    echo "------------------------------------------------"
+    echo "Actualizado config/cluster.config en nodo PRIMARY [$primary_cluster_cfg]:"
+    if [ "$p_mode" = "1" ]; then
+        echo "  - ACCION-1: Mismos puertos ($base_grpc_port/$base_rest_port) aplicados a PRIMARY y SECONDARY"
+    else
+        echo "  - ACCION-1: Puertos incrementales aplicados desde $base_grpc_port/$base_rest_port"
+    fi
+    [ "$i_mode" = "2" ] && [ -n "$detected_ip" ] && echo "  - ACCION-2: IP del host aplicada a cada nodo (cluster.node.<N>.ip = $detected_ip)"
+}
+
+# -----------------------------------------------------------------------------
 # PARSEO DE ARGUMENTOS NO INTERACTIVOS / VARIABLES DE ENTORNO
 # -----------------------------------------------------------------------------
 ARG_NODES=""
@@ -408,13 +486,16 @@ fi
 port_mode="${ARG_PORT_MODE:-${JETTRA_PORT_MODE:-}}"
 if [ -z "$port_mode" ]; then
     echo ""
-    echo "_____________________________________________________________________"
-    echo "   Configurar Puertos grpc/rest de (microprofile-config.properties)"
-    echo " "
-    echo "     1. Usar los mismos puertos para todos los nodos"
-    echo "     2. Incrementar automaticamente los puertos con cada nodo"
+echo ""
+echo ""
+   echo "============================================================================="
+    echo "|   Configurar Puertos grpc/rest de (microprofile-config.properties)"
+   echo "============================================================================="
+    echo "| "
+    echo "|     1. Usar los mismos puertos para todos los nodos"
+    echo "|     2. Incrementar automaticamente los puertos con cada nodo"
   
-    read -r -p "Ingrese 1 o 2? " port_mode || port_mode=""
+    read -r -p "  Ingrese 1 o 2: " port_mode || port_mode=""
     port_mode="${port_mode:-1}"
 fi
 
@@ -425,11 +506,13 @@ fi
 
 ip_mode="${ARG_IP_MODE:-${JETTRA_IP_MODE:-}}"
 if [ -z "$ip_mode" ]; then
-    echo ""
-    echo "Modificar cluster.node.ip de microprofile-config.properties"
-    echo "1. Conservar el establecido en cluster.node.ip"
-    echo "2. Reemplazarlo por el IP del computador actual"
-    read -r -p "Seleccione 1 o 2. " ip_mode || ip_mode=""
+   echo "============================================================================="
+    echo "|"
+    echo "|   Modificar cluster.node.ip de microprofile-config.properties"
+   echo "============================================================================="
+    echo "|     1. Conservar el establecido en cluster.node.ip"
+    echo "|     2. Reemplazarlo por el IP del computador actual"
+    read -r -p "Seleccione 1 o 2.: " ip_mode || ip_mode=""
     ip_mode="${ip_mode:-1}"
 fi
 
@@ -490,15 +573,17 @@ if [ -n "$path_mode" ]; then
     fi
 else
     echo ""
-    echo "___________________________________________________"
-    echo "Ajustes del path en microprofile-config.properties"
-    echo "(Ajuste jettra.store.path y jettra.cluster_state_config_dir)"
-    echo "1. Mantener el mismo en todos los nodos"
-    echo "2. Incrementar con el numero de nodo"
-    echo "_______________________________________________________"
+echo ""
+echo ""
+   echo "============================================================================="
+    echo "  Ajustes del path en microprofile-config.properties"
+    echo "  (Ajuste jettra.store.path y jettra.cluster_state_config_dir)"
+    echo "     1. Mantener el mismo en todos los nodos"
+    echo "     2. Incrementar con el numero de nodo"
+   echo "============================================================================="
     path_attempt=0
     while true; do
-        if ! read -r -p "Seleccione 1 o 2 [2]: " path_input; then
+        if ! read -r -p "    Seleccione 1 o 2 [2]: " path_input; then
             if [ "$path_attempt" -eq 0 ]; then
                 path_mode="2"
                 break
@@ -538,6 +623,8 @@ for (( i=1; i<=num_nodes; i++ )); do
     fi
     setup_node "$node_id" "$role" "$port_mode" "$node_ip_override" "$heap_option" "$path_mode"
 done
+
+sync_primary_cluster_config "$num_nodes" "$port_mode" "$ip_mode" "$node_ip_override"
 
 echo ""
 echo "_____________________________________________________________________________"
