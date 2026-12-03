@@ -57,6 +57,7 @@
    - [7.13 Despliegue de `docker-compose.yml` por Nodo con `create-nodes.sh` (RF-63)](#713-despliegue-de-docker-composeyml-por-nodo-con-create-nodessh-rf-63)
    - [7.14 Selección Interactiva de Puertos gRPC/REST en `create-nodes.sh` (RF-64)](#714-selección-interactiva-de-puertos-grpcrest-en-create-nodessh-rf-64)
    - [7.15 Configuración Interactiva de `cluster.node.ip` en `create-nodes.sh` (RF-65)](#715-configuración-interactiva-de-clusternodeip-en-create-nodessh-rf-65)
+   - [7.16 Menú "Memoria Asignada al Heap (JVM)" (`0`–`8`), Verificación de RAM del Host y Perfiles Java 25+ en `create-nodes.sh`](#716-menú-memoria-asignada-al-heap-jvm-08-verificación-de-ram-del-host-y-perfiles-java-25-en-create-nodessh)
 
 ---
 
@@ -3947,3 +3948,149 @@ El endpoint REST `GET /api/v1/cluster/metrics` expone dos bloques adicionales:
 * **`replication`** *(en el `PRIMARY`)*: término actual, `primarySeq`, ocupación de `ReplicationLog`, modo de durabilidad, flags de seguridad (`tlsEnabled`, `hmacAuthEnabled`) y un arreglo `peers[]` con métricas por cada `SECONDARY`: `syncState`, `circuitState`, `ackSeq`, `lagOps`, `lagMs`, `opsPerSec`, `mbPerSec`, `avgAckLatencyMs`, `p95AckLatencyMs`, `totalOps`, `totalBatches`, `compressedBatches`, `compressionRatio`, `retries`, `connectionDrops`, `backpressureWaits`, `incrementalCatchUps` y `snapshotFallbacks`.
 * **`replicationReceiver`** *(en cada `SECONDARY`)*: `term`, `lastAppliedSeq`, `durabilityMode`, `totalAppliedOps`, `totalAppliedBatches`, `corruptFramesRejected`, `authFailuresRejected`, `staleWritesRejected`, `outOfOrderFramesRejected` y `duplicateFramesIgnored`.
 
+
+
+---
+
+### 7.16 Menú "Memoria Asignada al Heap (JVM)" (`0`–`8`), Verificación de RAM del Host y Perfiles Java 25+ en `create-nodes.sh`
+
+El script [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) incorpora la selección guiada de memoria JVM para cada nodo generado, verificando automáticamente la memoria física disponible en el host y propagando la configuración `JETTRA_JAVA_OPTS` hacia el script `start-node.sh` (y hacia `docker-compose.yml` cuando se selecciona un perfil distinto al base `2GB`) sin romper la sobrescritura externa mediante `JAVA_OPTS`.
+
+#### 1. Flujo de Ejecución de `create-nodes.sh` (Interactivo y No Interactivo)
+
+##### Modo Interactivo
+Al ejecutar `./script/create-nodes.sh` en Ubuntu 26.04 (u otra distribución Linux):
+1. **Cantidad de nodos (`1..N`):** define `node-01` (`PRIMARY`) y `node-02..node-N` (`SECONDARY`).
+2. **Modo de puertos gRPC/REST (RF-64):** incrementa por nodo (`1`) o conserva los mismos puertos base (`2`).
+3. **Resolución de `cluster.node.ip` (RF-65):** conserva el valor de `microprofile-config.properties` (`1`) o detecta la IP del computador actual (`2`).
+4. **Menú "Memoria Asignada al Heap (JVM)" (`0` a `8`, por defecto `2`):** solicita el perfil JVM. Si el usuario introduce una opción fuera del rango `0..8` o caracteres no numéricos, el script informa el error y vuelve a preguntar hasta recibir un valor válido.
+5. **Verificación de RAM del host:** consulta `/proc/meminfo` (o `free -m` como respaldo), calcula `estimado_por_nodo × cantidad_de_nodos` y emite una advertencia clara si el total compromete el `85%` o supera el `100%` de la RAM física.
+6. **Creación y propagación por nodo:** escribe la línea `JETTRA_JAVA_OPTS="${JAVA_OPTS:-...}"` en `$HOME/jettra-node-XX/start-node.sh` (y en `$HOME/jettra-node-XX/docker-compose.yml` si la opción elegida difiere de `2`), manteniendo compatibilidad con `./start-node.sh`.
+
+##### Modo No Interactivo (CI / Scripts / Automatización)
+Puede omitir todas las preguntas interactivas pasando **argumentos posicionales**, **flags** o **variables de entorno**:
+
+```bash
+# 1. Mediante flags explícitos
+./script/create-nodes.sh --nodes 3 --port-mode 1 --ip-mode 2 --heap 2
+
+# 2. Mediante argumentos posicionales: [num_nodes] [port_mode] [ip_mode] [heap_option]
+./script/create-nodes.sh 3 1 1 4
+
+# 3. Mediante variables de entorno
+JETTRA_NUM_NODES=3 JETTRA_PORT_MODE=1 JETTRA_IP_MODE=1 JETTRA_HEAP_OPTION=2 \
+  ./script/create-nodes.sh
+```
+
+En modo no interactivo, un valor fuera de `0..8` aborta inmediatamente con código de salida `1`.
+
+---
+
+#### 2. Tabla de Referencia Completa de Perfiles JVM (`0` a `8`)
+
+| Opción | Capacidad `-Xmx` | `-Xms` | `MaxMetaspaceSize` | `MaxDirectMemorySize` | GC y Optimización Java 25+ | Consumo Est. / Nodo | Línea exacta `JETTRA_JAVA_OPTS` generada |
+| :---: | :---: | :---: | :---: | :---: | :--- | :---: | :--- |
+| **`0`** | `512m` | `128m` | `256m` | `256m` | `G1GC`, `UseStringDeduplication`, `CICompilerCount=2` | ~`1,280 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms128m -Xmx512m -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=256m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2}"` |
+| **`1`** | `1GB` | `256m` | `256m` | `384m` | `G1GC`, `UseStringDeduplication`, `CICompilerCount=2` | ~`1,920 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms256m -Xmx1g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=384m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2}"` |
+| **`2`** | `2GB` | `512m` | `384m` | `512m` | `ZGC` Generacional, `UseCompactObjectHeaders` | ~`3,200 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` |
+| **`3`** | `3GB` | `768m` | `384m` | `768m` | `ZGC` Generacional, `UseCompactObjectHeaders` | ~`4,544 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms768m -Xmx3g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=768m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` |
+| **`4`** | `4GB` | `1g` | `512m` | `1g` | `ZGC` Generacional, `UseCompactObjectHeaders` | ~`5,952 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms1g -Xmx4g -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=1g -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` |
+| **`5`** | `5GB` | `1280m` | `512m` | `1280m` | `ZGC` Generacional, `UseCompactObjectHeaders` | ~`7,296 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms1280m -Xmx5g -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=1280m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` |
+| **`6`** | `6GB` | `1536m` | `512m` | `1536m` | `ZGC` Generacional, `UseCompactObjectHeaders` | ~`8,576 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms1536m -Xmx6g -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=1536m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` |
+| **`7`** | `7GB` | `1792m` | `640m` | `1792m` | `ZGC` Generacional, `UseCompactObjectHeaders` | ~`9,984 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms1792m -Xmx7g -XX:MaxMetaspaceSize=640m -XX:MaxDirectMemorySize=1792m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` |
+| **`8`** | `8GB` | `2g` | `768m` | `2g` | `ZGC` Generacional, `UseCompactObjectHeaders` | ~`11,520 MB` | `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms2g -Xmx8g -XX:MaxMetaspaceSize=768m -XX:MaxDirectMemorySize=2g -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` |
+
+---
+
+#### 3. Justificación Técnica de los Perfiles JVM (Java 25+)
+
+1. **Perfiles de bajo consumo (`0` y `1`, `512m`–`1GB`) con `G1GC`:**
+   * Utilizan `-XX:+UseG1GC` porque G1 mantiene una huella nativa de estructuras de metadatos menor que ZGC cuando el heap es pequeño (`<= 1 GB`), evitando desperdicio proporcional de regiones.
+   * `-XX:+UseStringDeduplication` reduce la duplicación de cadenas repetidas (claves de buckets, IDs y metadatos JSON) dentro del heap acotado.
+   * `-XX:CICompilerCount=2` limita los hilos de compilación JIT C1/C2, reduciendo la memoria nativa temporal del compilador y los picos de CPU al levantar múltiples nodos en una misma máquina.
+2. **Perfiles medios y altos (`2` a `8`, `2GB`–`8GB`) con `ZGC` Generacional y `UseCompactObjectHeaders`:**
+   * En Java 25+, `-XX:+UseZGC` activa por defecto **Generational ZGC** (sin requerir `-XX:+ZGenerational`, flag retirado desde JDK 24), ofreciendo pausas sub-milisegundo prácticamente independientes del tamaño del heap (`2 GB` a `8 GB`) durante picos de replicación Raft o consultas concurrentes.
+   * `-XX:+UseCompactObjectHeaders` reduce el encabezado de objeto Java de 12–16 bytes a 8 bytes, incrementando la densidad de caché L1/L2 y disminuyendo la presión de asignación para colecciones e índices en memoria.
+   * El incremento escalonado de `-XX:MaxDirectMemorySize` (`512m` hasta `2g`) garantiza búferes suficientes para canales NIO/gRPC y convivencia estable con segmentos nativos **`MemorySegment`** (`Panama FFM`) en modo `OFF-HEAP`.
+
+---
+
+#### 4. Dimensionamiento y Presupuesto Total de Memoria por Nodo
+
+El consumo real en RAM del sistema operativo por cada proceso Java **no equivale únicamente a `-Xmx`**, sino a:
+
+$$\text{RAM Real por Nodo} \approx \text{Heap } (-Xmx) + \text{MaxMetaspaceSize} + \text{MaxDirectMemorySize} + \text{Overhead JVM/Threads/CodeCache/Panama}$$
+
+##### Ejemplos Prácticos en un Equipo de 16 GB de RAM (`~16,384 MB`)
+
+| Escenario | Nodos en el mismo host | Perfil elegido | Estimado por nodo | Estimado total clúster | Margen libre para SO / Explorer / Shell | Recomendación |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Pruebas locales livianas | `3` | `0` (`512m`) | ~`1,280 MB` | ~`3,840 MB` (`3.75 GB`) | ~`12.2 GB` | Ideal para laptop/PC de desarrollo compartiendo RAM con IDE y navegador. |
+| Desarrollo funcional 3 nodos | `3` | `1` (`1GB`) | ~`1,920 MB` | ~`5,760 MB` (`5.6 GB`) | ~`10.4 GB` | Excelente balance en 16 GB para clúster completo + Explorer + Shell. |
+| Clúster de 3 nodos exigente | `3` | `2` (`2GB`) | ~`3,200 MB` | ~`9,600 MB` (`9.4 GB`) | ~`6.4 GB` | Seguro en 16 GB siempre que no se saturen `MemTable` masivas simultáneamente. |
+| Carga pesada multi-host | `1` local (+ `2` en otros hosts) | `8` (`8GB`) | ~`11,520 MB` | ~`11,520 MB` (`11.25 GB`) | ~`4.5 GB` | Recomendado cuando cada nodo vive en su propio servidor/VM de 16 GB+. |
+| Error de sobredimensionado | `3` | `4` (`4GB`) o `8` (`8GB`) | ~`5,952`–`11,520 MB` | ~`17.8`–`34.5 GB` | Negativo | `create-nodes.sh` emitirá **`[ADVERTENCIA CRITICA]`**; evitar ejecutar todos juntos en 16 GB. |
+
+##### Sobrescritura en Tiempo de Arranque con `JAVA_OPTS`
+Como `JETTRA_JAVA_OPTS` utiliza la sintaxis `${JAVA_OPTS:-...}`, cualquier nodo puede ajustarse temporalmente al arrancar sin editar `start-node.sh`:
+
+```bash
+cd ~/jettra-node-01
+JAVA_OPTS="-Xms1g -Xmx4g -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=1g -XX:+UseZGC -XX:+UseCompactObjectHeaders" \
+  ./start-node.sh
+```
+
+---
+
+#### 5. Ejemplo de Salida en Consola y Verificación del Nodo Creado
+
+```text
+$ ./script/create-nodes.sh
+:::::::::::::::::::::::::::::::::::::::::::::::::::::::
+
+ Creacion de nodos
+
+:::::::::::::::::::::::::::::::::::::::::::::::::::::::
+Ingrese la cantidad de nodos a crear (por defecto 3): 3
+
+   Configurar Puertos grpc/rest de microprofile-config.properties
+1. Incrementar automaticamente los puertos con cada nodo
+2. Usar los mismos puertos para todos los nodos
+Ingrese 1 o 2? 1
+
+Modificar cluster.node.ip de microprofile-config.properties
+1. Conservar el establecido en cluster.node.ip
+2. Reemplazarlo por el IP del computador actual
+Seleccione 1 o 2. 1
+
+=============================================================================
+               Memoria Asignada al Heap (JVM)
+=============================================================================
+0. 512m  (-Xms128m  -Xmx512m | G1GC | Metaspace 256m | Direct 256m)
+1. 1GB   (-Xms256m  -Xmx1g   | G1GC | Metaspace 256m | Direct 384m)
+2. 2GB   (-Xms512m  -Xmx2g   | ZGC  | Metaspace 384m | Direct 512m) [Por defecto]
+...
+8. 8GB   (-Xms2g    -Xmx8g   | ZGC  | Metaspace 768m | Direct 2g)
+-----------------------------------------------------------------------------
+Seleccione memoria Heap JVM (0-8) [2]: 2
+
+-----------------------------------------------------------------------------
+Verificacion de Memoria del Host:
+  Perfil JVM elegido      : 2GB (nodos estandar de desarrollo y pruebas funcionales)
+  JETTRA_JAVA_OPTS        : "${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"
+  Estimado total por nodo : ~3200 MB (Heap + Metaspace + DirectMemory + overhead JVM)
+  Nodos a generar         : 3 -> Consumo maximo estimado: ~9600 MB
+  RAM total del host      : 16000 MB (umbral recomendado <= 13600 MB)
+  [OK] La capacidad de memoria del host es suficiente para este despliegue.
+-----------------------------------------------------------------------------
+```
+
+##### Verificación Posterior en el Nodo Generado
+```bash
+# 1. Confirmar el perfil persistido en el script de arranque del nodo
+grep JETTRA_JAVA_OPTS ~/jettra-node-01/start-node.sh
+
+# 2. Verificar los flags reales activos una vez iniciado el proceso Java
+jps -l | grep JettraStore
+jcmd <PID> VM.flags
+```

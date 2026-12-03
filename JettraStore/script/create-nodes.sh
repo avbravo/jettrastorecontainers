@@ -1,5 +1,9 @@
 #!/bin/bash
-# Crea N nodos para prueba de la aplicacion
+# Crea N nodos para prueba y operacion local de JettraStore (Java 25+)
+# Soporta modo interactivo y no interactivo via argumentos o variables de entorno:
+#   JETTRA_NUM_NODES, JETTRA_PORT_MODE (1|2), JETTRA_IP_MODE (1|2), JETTRA_HEAP_OPTION (0..8)
+#   o posicionales: ./create-nodes.sh [num_nodes] [port_mode] [ip_mode] [heap_option]
+#   o flags: --nodes N --port-mode 1|2 --ip-mode 1|2 --heap 0..8
 
 echo ":::::::::::::::::::::::::::::::::::::::::::::::::::::::"
 echo " "
@@ -53,15 +57,130 @@ read_property_from_file() {
 }
 
 # -----------------------------------------------------------------------------
+# PERFILES DE MEMORIA JVM (0..8) PARA JAVA 25+
+# Establece: HEAP_LABEL, SELECTED_JVM_FLAGS, PER_NODE_EST_MB
+# -----------------------------------------------------------------------------
+resolve_heap_profile() {
+    local opt="$1"
+    case "$opt" in
+        0)
+            HEAP_LABEL="512m (entornos minimos / pruebas ligeras)"
+            SELECTED_JVM_FLAGS="-Xms128m -Xmx512m -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=256m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2"
+            PER_NODE_EST_MB=1280
+            ;;
+        1)
+            HEAP_LABEL="1GB (nodos pequenos / desarrollo local liviano)"
+            SELECTED_JVM_FLAGS="-Xms256m -Xmx1g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=384m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2"
+            PER_NODE_EST_MB=1920
+            ;;
+        2)
+            HEAP_LABEL="2GB (nodos estandar de desarrollo y pruebas funcionales)"
+            SELECTED_JVM_FLAGS="-Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders"
+            PER_NODE_EST_MB=3200
+            ;;
+        3)
+            HEAP_LABEL="3GB (carga moderada y buffers off-heap adicionales)"
+            SELECTED_JVM_FLAGS="-Xms768m -Xmx3g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=768m -XX:+UseZGC -XX:+UseCompactObjectHeaders"
+            PER_NODE_EST_MB=4544
+            ;;
+        4)
+            HEAP_LABEL="4GB (trabajo intermedio / replicacion y consultas)"
+            SELECTED_JVM_FLAGS="-Xms1g -Xmx4g -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=1g -XX:+UseZGC -XX:+UseCompactObjectHeaders"
+            PER_NODE_EST_MB=5952
+            ;;
+        5)
+            HEAP_LABEL="5GB (mayor volumen de datos en memoria y off-heap)"
+            SELECTED_JVM_FLAGS="-Xms1280m -Xmx5g -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=1280m -XX:+UseZGC -XX:+UseCompactObjectHeaders"
+            PER_NODE_EST_MB=7296
+            ;;
+        6)
+            HEAP_LABEL="6GB (alto rendimiento en maquinas con 16 GB+ de RAM)"
+            SELECTED_JVM_FLAGS="-Xms1536m -Xmx6g -XX:MaxMetaspaceSize=512m -XX:MaxDirectMemorySize=1536m -XX:+UseZGC -XX:+UseCompactObjectHeaders"
+            PER_NODE_EST_MB=8576
+            ;;
+        7)
+            HEAP_LABEL="7GB (nodos intensivos para MemorySegment y caches)"
+            SELECTED_JVM_FLAGS="-Xms1792m -Xmx7g -XX:MaxMetaspaceSize=640m -XX:MaxDirectMemorySize=1792m -XX:+UseZGC -XX:+UseCompactObjectHeaders"
+            PER_NODE_EST_MB=9984
+            ;;
+        8)
+            HEAP_LABEL="8GB (perfil maximo recomendado en equipos de 16 GB de RAM)"
+            SELECTED_JVM_FLAGS="-Xms2g -Xmx8g -XX:MaxMetaspaceSize=768m -XX:MaxDirectMemorySize=2g -XX:+UseZGC -XX:+UseCompactObjectHeaders"
+            PER_NODE_EST_MB=11520
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+detect_host_ram_mb() {
+    local mem_kb=""
+    if [ -r /proc/meminfo ]; then
+        mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+    fi
+    if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -gt 0 ]; then
+        echo $((mem_kb / 1024))
+        return
+    fi
+    if command -v free >/dev/null 2>&1; then
+        local mem_mb
+        mem_mb=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2; exit}' || true)
+        if [[ "$mem_mb" =~ ^[0-9]+$ ]] && [ "$mem_mb" -gt 0 ]; then
+            echo "$mem_mb"
+            return
+        fi
+    fi
+    echo "0"
+}
+
+check_host_memory_budget() {
+    local nodes_count="$1"
+    local per_node_mb="$2"
+    local total_est_mb=$((nodes_count * per_node_mb))
+    local host_ram_mb
+    host_ram_mb=$(detect_host_ram_mb)
+
+    echo ""
+    echo "-----------------------------------------------------------------------------"
+    echo "Verificacion de Memoria del Host:"
+    echo "  Perfil JVM elegido      : ${HEAP_LABEL}"
+    echo "  JETTRA_JAVA_OPTS        : \"\${JAVA_OPTS:-${SELECTED_JVM_FLAGS}}\""
+    echo "  Estimado total por nodo : ~${per_node_mb} MB (Heap + Metaspace + DirectMemory + overhead JVM)"
+    echo "  Nodos a generar         : ${nodes_count} -> Consumo maximo estimado: ~${total_est_mb} MB"
+
+    if [ "$host_ram_mb" -gt 0 ]; then
+        local safe_limit_mb=$((host_ram_mb * 85 / 100))
+        echo "  RAM total del host      : ${host_ram_mb} MB (umbral recomendado <= ${safe_limit_mb} MB)"
+        if [ "$total_est_mb" -gt "$host_ram_mb" ]; then
+            echo "  [ADVERTENCIA CRITICA] La memoria total estimada (${total_est_mb} MB) supera la RAM fisica"
+            echo "  del equipo (${host_ram_mb} MB). Ejecutar los ${nodes_count} nodos simultaneamente en este host"
+            echo "  puede provocar swapping severo o terminacion por el OOM Killer del kernel."
+        elif [ "$total_est_mb" -gt "$safe_limit_mb" ]; then
+            echo "  [ADVERTENCIA] La memoria estimada (${total_est_mb} MB) supera el 85% de la RAM fisica"
+            echo "  (${host_ram_mb} MB), dejando poco margen para el sistema operativo y otros procesos."
+        else
+            echo "  [OK] La capacidad de memoria del host es suficiente para este despliegue."
+        fi
+    else
+        echo "  [AVISO] No se pudo consultar la RAM total del host (/proc/meminfo o free -m)."
+    fi
+    echo "-----------------------------------------------------------------------------"
+}
+
+# -----------------------------------------------------------------------------
 # FUNCIÓN 2: Crea el directorio, copia los archivos y configura el nodo
 # Parámetros: 1) Número de nodo, 2) Rol del nodo (ej: PRIMARY, SECONDARY),
-#             3) Modo puertos (1 o 2), 4) IP del nodo (opcional)
+#             3) Modo puertos (1 o 2), 4) IP del nodo (opcional),
+#             5) Opción de memoria Heap JVM (0..8)
 # -----------------------------------------------------------------------------
 setup_node() {
     local node_num="$1"
     local node_role="$2"
     local port_mode="${3:-1}"
     local override_ip="${4:-}"
+    local heap_opt="${5:-2}"
     local node_suffix="${node_num#node-}"
     local node_dir="$HOME/jettra-$node_num"
     local storage_fs_path="$HOME/jettra-storage-${node_suffix}/data"
@@ -86,14 +205,23 @@ setup_node() {
     fi
     cp "$PROJECT_ROOT/src/main/resources/META-INF/microprofile-config.properties" "$node_dir/config/"
 
-    # 3. Copiar archivo start-node.sh desde la carpeta script/ y ajustar la ruta del jar
+    # 3. Copiar archivo start-node.sh desde la carpeta script/ y ajustar ruta del jar + JETTRA_JAVA_OPTS
     cp "$PROJECT_ROOT/script/start-node.sh" "$node_dir/"
     if [ -f "$start_node_file" ]; then
         sed -i 's|-jar target/|-jar |g' "$start_node_file"
+        NEW_JETTRA_LINE=" JETTRA_JAVA_OPTS=\"\${JAVA_OPTS:-${SELECTED_JVM_FLAGS}}\"" \
+        awk '{
+            if ($0 ~ /^[[:space:]]*JETTRA_JAVA_OPTS=/) {
+                print ENVIRON["NEW_JETTRA_LINE"]
+            } else {
+                print $0
+            }
+        }' "$start_node_file" > "${start_node_file}.tmp" && mv "${start_node_file}.tmp" "$start_node_file"
     fi
 
     # 3b. Copiar docker-compose.yml a cada nodo sin modificar el archivo original
-    #     En PRIMARY se conserva intacto; en nodos SECONDARY se sustituye node-01 -> node-# y PRIMARY -> SECONDARY
+    #     En PRIMARY se conserva intacto (salvo que se elija un perfil de heap distinto al base 2GB);
+    #     en nodos SECONDARY se sustituye node-01 -> node-# y PRIMARY -> SECONDARY
     local source_compose="$PROJECT_ROOT/docker-compose.yml"
     local node_compose="$node_dir/docker-compose.yml"
     if [ -f "$source_compose" ]; then
@@ -103,6 +231,19 @@ setup_node() {
                 -e "/^[[:space:]]*#/! s~([[:space:]:=-])node-01([^0-9]|$)~\\1${node_num}\\2~g" \
                 -e "/^[[:space:]]*#/! s~(:|=|:-)PRIMARY([^A-Z_\"']|$)~\\1${node_role}\\2~g" \
                 "$node_compose"
+        fi
+        if [ "$heap_opt" != "2" ]; then
+            NEW_COMPOSE_LINE="      - JAVA_OPTS=\${JAVA_OPTS:-${SELECTED_JVM_FLAGS}}" \
+            NEW_MEM_LIMIT="    mem_limit: ${PER_NODE_EST_MB}m" \
+            awk '{
+                if ($0 ~ /^[[:space:]]*-[[:space:]]*JAVA_OPTS=/) {
+                    print ENVIRON["NEW_COMPOSE_LINE"]
+                } else if ($0 ~ /^[[:space:]]*mem_limit:/) {
+                    print ENVIRON["NEW_MEM_LIMIT"]
+                } else {
+                    print $0
+                }
+            }' "$node_compose" > "${node_compose}.tmp" && mv "${node_compose}.tmp" "$node_compose"
         fi
     fi
 
@@ -141,43 +282,137 @@ setup_node() {
 
     echo "... Directorio de trabajo [$node_dir]"
     echo "... IP Nodo  [$effective_ip] | Puertos [gRPC: $grpc_port | REST: $rest_port]"
+    echo "... Memoria JVM [Perfil $heap_opt: $HEAP_LABEL]"
     echo "... Ruta de almacenamiento [$storage_prop_path]"
 }
 
 # -----------------------------------------------------------------------------
-# EJECUCIÓN PRINCIPAL: Solicita cantidad de nodos y genera PRIMARY + SECONDARY
+# PARSEO DE ARGUMENTOS NO INTERACTIVOS / VARIABLES DE ENTORNO
 # -----------------------------------------------------------------------------
-read -r -p "Ingrese la cantidad de nodos a crear (por defecto 3): " num_nodes
-num_nodes="${num_nodes:-3}"
+ARG_NODES=""
+ARG_PORT_MODE=""
+ARG_IP_MODE=""
+ARG_HEAP_OPT=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --nodes|-n)
+            ARG_NODES="$2"; shift 2 ;;
+        --port-mode|-p)
+            ARG_PORT_MODE="$2"; shift 2 ;;
+        --ip-mode|-i)
+            ARG_IP_MODE="$2"; shift 2 ;;
+        --heap|--heap-option|-m)
+            ARG_HEAP_OPT="$2"; shift 2 ;;
+        --help|-h)
+            echo "Uso: $0 [num_nodes] [port_mode:1|2] [ip_mode:1|2] [heap_option:0..8]"
+            echo "  O flags: --nodes N --port-mode 1|2 --ip-mode 1|2 --heap 0..8"
+            echo "  O env:   JETTRA_NUM_NODES, JETTRA_PORT_MODE, JETTRA_IP_MODE, JETTRA_HEAP_OPTION"
+            exit 0 ;;
+        *)
+            if [ -z "$ARG_NODES" ]; then
+                ARG_NODES="$1"
+            elif [ -z "$ARG_PORT_MODE" ]; then
+                ARG_PORT_MODE="$1"
+            elif [ -z "$ARG_IP_MODE" ]; then
+                ARG_IP_MODE="$1"
+            elif [ -z "$ARG_HEAP_OPT" ]; then
+                ARG_HEAP_OPT="$1"
+            else
+                echo "Error: Argumento no reconocido '$1'."
+                exit 1
+            fi
+            shift ;;
+    esac
+done
+
+# -----------------------------------------------------------------------------
+# EJECUCIÓN PRINCIPAL: Solicita cantidad de nodos, puertos, IP y Heap JVM
+# -----------------------------------------------------------------------------
+num_nodes="${ARG_NODES:-${JETTRA_NUM_NODES:-}}"
+if [ -z "$num_nodes" ]; then
+    read -r -p "Ingrese la cantidad de nodos a crear (por defecto 3): " num_nodes || num_nodes=""
+    num_nodes="${num_nodes:-3}"
+fi
 
 if ! [[ "$num_nodes" =~ ^[0-9]+$ ]] || [ "$num_nodes" -lt 1 ]; then
     echo "Error: Debe ingresar un numero entero mayor o igual a 1."
     exit 1
 fi
 
-echo ""
-echo "   Configurar Puertos grpc/rest de microprofile-config.properties"
-echo "1. Incrementar automaticamente los puertos con cada nodo"
-echo "2. Usar los mismos puertos para todos los nodos"
-read -r -p "Ingrese 1 o 2? " port_mode
-port_mode="${port_mode:-1}"
+port_mode="${ARG_PORT_MODE:-${JETTRA_PORT_MODE:-}}"
+if [ -z "$port_mode" ]; then
+    echo ""
+    echo "   Configurar Puertos grpc/rest de microprofile-config.properties"
+    echo "1. Incrementar automaticamente los puertos con cada nodo"
+    echo "2. Usar los mismos puertos para todos los nodos"
+    read -r -p "Ingrese 1 o 2? " port_mode || port_mode=""
+    port_mode="${port_mode:-1}"
+fi
 
 if [ "$port_mode" != "1" ] && [ "$port_mode" != "2" ]; then
     echo "Error: Opcion invalida '$port_mode'. Debe ingresar 1 o 2."
     exit 1
 fi
 
-echo ""
-echo "Modificar cluster.node.ip de microprofile-config.properties"
-echo "1. Conservar el establecido en cluster.node.ip"
-echo "2. Reemplazarlo por el IP del computador actual"
-read -r -p "Seleccione 1 o 2. " ip_mode
-ip_mode="${ip_mode:-1}"
+ip_mode="${ARG_IP_MODE:-${JETTRA_IP_MODE:-}}"
+if [ -z "$ip_mode" ]; then
+    echo ""
+    echo "Modificar cluster.node.ip de microprofile-config.properties"
+    echo "1. Conservar el establecido en cluster.node.ip"
+    echo "2. Reemplazarlo por el IP del computador actual"
+    read -r -p "Seleccione 1 o 2. " ip_mode || ip_mode=""
+    ip_mode="${ip_mode:-1}"
+fi
 
 if [ "$ip_mode" != "1" ] && [ "$ip_mode" != "2" ]; then
     echo "Error: Opcion invalida '$ip_mode'. Debe ingresar 1 o 2."
     exit 1
 fi
+
+heap_option="${ARG_HEAP_OPT:-${JETTRA_HEAP_OPTION:-}}"
+if [ -n "$heap_option" ]; then
+    if ! [[ "$heap_option" =~ ^[0-8]$ ]]; then
+        echo "Error: Opcion de memoria JVM invalida '$heap_option'. Debe ser un numero entre 0 y 8."
+        exit 1
+    fi
+else
+    echo ""
+    echo "============================================================================="
+    echo "               Memoria Asignada al Heap (JVM)                                "
+    echo "============================================================================="
+    echo "0. 512m  (-Xms128m  -Xmx512m | G1GC | Metaspace 256m | Direct 256m)"
+    echo "1. 1GB   (-Xms256m  -Xmx1g   | G1GC | Metaspace 256m | Direct 384m)"
+    echo "2. 2GB   (-Xms512m  -Xmx2g   | ZGC  | Metaspace 384m | Direct 512m) [Por defecto]"
+    echo "3. 3GB   (-Xms768m  -Xmx3g   | ZGC  | Metaspace 384m | Direct 768m)"
+    echo "4. 4GB   (-Xms1g    -Xmx4g   | ZGC  | Metaspace 512m | Direct 1g)"
+    echo "5. 5GB   (-Xms1280m -Xmx5g   | ZGC  | Metaspace 512m | Direct 1280m)"
+    echo "6. 6GB   (-Xms1536m -Xmx6g   | ZGC  | Metaspace 512m | Direct 1536m)"
+    echo "7. 7GB   (-Xms1792m -Xmx7g   | ZGC  | Metaspace 640m | Direct 1792m)"
+    echo "8. 8GB   (-Xms2g    -Xmx8g   | ZGC  | Metaspace 768m | Direct 2g)"
+    echo "-----------------------------------------------------------------------------"
+    attempt=0
+    while true; do
+        if ! read -r -p "Seleccione memoria Heap JVM (0-8) [2]: " heap_input; then
+            if [ "$attempt" -eq 0 ]; then
+                heap_option="2"
+                break
+            fi
+            echo "Error: Entrada finalizada sin seleccionar una opcion valida (0-8)."
+            exit 1
+        fi
+        attempt=$((attempt + 1))
+        heap_input="${heap_input:-2}"
+        if [[ "$heap_input" =~ ^[0-8]$ ]]; then
+            heap_option="$heap_input"
+            break
+        fi
+        echo "Opcion invalida '$heap_input'. Por favor ingrese un numero entre 0 y 8."
+    done
+fi
+
+resolve_heap_profile "$heap_option"
+check_host_memory_budget "$num_nodes" "$PER_NODE_EST_MB"
 
 node_ip_override=""
 if [ "$ip_mode" = "2" ]; then
@@ -199,7 +434,7 @@ for (( i=1; i<=num_nodes; i++ )); do
     else
         role="SECONDARY"
     fi
-    setup_node "$node_id" "$role" "$port_mode" "$node_ip_override"
+    setup_node "$node_id" "$role" "$port_mode" "$node_ip_override" "$heap_option"
 done
 
 echo ""
