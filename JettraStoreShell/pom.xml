@@ -201,6 +201,8 @@
                                 <argument>-XX:+UnlockExperimentalVMOptions</argument>
                                 <argument>-XX:+UseCompactObjectHeaders</argument>
                                 <argument>-Dcluster.healthcheck.timeout.ms=60</argument>
+                                <argument>-Djettra.shell.connections.dir=${project.build.directory}/test-conecction</argument>
+                                <argument>-Djettra.shell.connections.file=${project.build.directory}/test-connections.properties</argument>
                                 <argument>-Djettra.test=${jettra.test}</argument>
                                 <argument>--enable-preview</argument>
                                 <argument>--enable-native-access=ALL-UNNAMED</argument>

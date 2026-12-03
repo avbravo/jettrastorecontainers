@@ -34,6 +34,9 @@ public class ShowNodesConnectivityShellTest {
     private static String prevClusterProp;
     private static String prevMpProp;
     private static String prevStorageProp;
+    private static String prevStateDirProp;
+    private static String prevConnDirProp;
+    private static String prevConnFileProp;
     private static JettraClusterStateBackupManager.BackupHandle suiteStateBackup;
 
     private static int freePort() throws Exception {
@@ -48,6 +51,9 @@ public class ShowNodesConnectivityShellTest {
         prevClusterProp = System.getProperty("cluster.config.path");
         prevMpProp = System.getProperty("jettra.shell.config.file");
         prevStorageProp = System.getProperty("jettra.storage.path");
+        prevStateDirProp = System.getProperty("jettra.cluster_state_config_dir");
+        prevConnDirProp = System.getProperty("jettra.shell.connections.dir");
+        prevConnFileProp = System.getProperty("jettra.shell.connections.file");
 
         if (JettraStoreServer.getActiveInstance() != null) {
             try {
@@ -59,8 +65,13 @@ public class ShowNodesConnectivityShellTest {
         tempDir = Files.createTempDirectory("jettra_shell_rf29_shownodes_");
         clusterFile = tempDir.resolve("cluster-rf29.config");
         mpFile = tempDir.resolve("microprofile-rf29.properties");
+        Path stateDir = tempDir.resolve("cluster-state");
+        Files.createDirectories(stateDir);
 
         System.setProperty("jettra.storage.path", tempDir.toAbsolutePath().toString());
+        System.setProperty("jettra.cluster_state_config_dir", stateDir.toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.dir", tempDir.resolve("conecction").toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.file", tempDir.resolve("connections.properties").toAbsolutePath().toString());
         System.setProperty("cluster.config.path", clusterFile.toAbsolutePath().toString());
         System.setProperty("jettra.shell.config.file", mpFile.toAbsolutePath().toString());
     }
@@ -75,6 +86,9 @@ public class ShowNodesConnectivityShellTest {
             restoreProp("cluster.config.path", prevClusterProp);
             restoreProp("jettra.shell.config.file", prevMpProp);
             restoreProp("jettra.storage.path", prevStorageProp);
+            restoreProp("jettra.cluster_state_config_dir", prevStateDirProp);
+            restoreProp("jettra.shell.connections.dir", prevConnDirProp);
+            restoreProp("jettra.shell.connections.file", prevConnFileProp);
             if (tempDir != null) {
                 try (var walk = Files.walk(tempDir)) {
                     walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> {
@@ -127,6 +141,8 @@ public class ShowNodesConnectivityShellTest {
     @Test
     @DisplayName("RF-29: show nodes nunca reporta RUNNING/LEADER/FOLLOWER si los nodos no están activos")
     public void testShowNodesAccurateWhenNodesDownAndRejectsFakeTcpListener() throws Exception {
+        Files.deleteIfExists(tempDir.resolve("cluster-state/cluster-state.config"));
+        Files.deleteIfExists(tempDir.resolve("connections.properties"));
         int grpc1 = freePort();
         int rest1 = freePort();
         int grpc2 = freePort();
@@ -148,8 +164,8 @@ public class ShowNodesConnectivityShellTest {
                 .role("admin")
                 .build();
 
-        try (JettraClient client = JettraClient.connect(cfg)) {
-            JettraStoreShellApp shell = new JettraStoreShellApp(client);
+        try (JettraClient client = JettraClient.connect(cfg);
+                JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
 
             // Caso 1: todos los puertos cerrados -> 0 activos
             String outClosed = shell.executeCommand("show nodes");
@@ -211,6 +227,8 @@ public class ShowNodesConnectivityShellTest {
     @Test
     @DisplayName("RF-29: show nodes refleja en vivo nodo activo (RUNNING/LEADER) vs nodo caído (STOPPED/DISCONNECTED)")
     public void testShowNodesMixedLiveAndStopped() throws Exception {
+        Files.deleteIfExists(tempDir.resolve("cluster-state/cluster-state.config"));
+        Files.deleteIfExists(tempDir.resolve("connections.properties"));
         int grpc1 = freePort();
         int rest1 = freePort();
         int grpc2 = freePort();
@@ -234,8 +252,8 @@ public class ShowNodesConnectivityShellTest {
                     .role("admin")
                     .build();
 
-            try (JettraClient client = JettraClient.connect(cfg)) {
-                JettraStoreShellApp shell = new JettraStoreShellApp(client);
+            try (JettraClient client = JettraClient.connect(cfg);
+                    JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
 
                 String mixed = shell.executeCommand("show nodes");
                 boolean node1Running = mixed.lines()
@@ -260,8 +278,8 @@ public class ShowNodesConnectivityShellTest {
                 .credentials("admin", "admin-jettra")
                 .role("admin")
                 .build();
-        try (JettraClient client = JettraClient.connect(cfgAfterStop)) {
-            JettraStoreShellApp shell = new JettraStoreShellApp(client);
+        try (JettraClient client = JettraClient.connect(cfgAfterStop);
+                JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
             String afterStop = shell.executeCommand("show nodes");
             JettraAssert.assertFalse(afterStop.contains("RUNNING"),
                     "Tras detener node-01 no debe permanecer RUNNING:\n" + afterStop);

@@ -288,6 +288,7 @@
                                 <argument>-Dcluster.healthcheck.timeout.ms=60</argument>
                                 <argument>-Djettra.node.shutdown.wait.ms=150</argument>
                                 <argument>-Djdk.httpclient.keepalive.timeout=0</argument>
+                                <argument>-Djettra.explorer.connections.dir=${project.build.directory}/test-conecction</argument>
                                 <argument>-Djettra.test=${jettra.test}</argument>
                                 <argument>--enable-preview</argument>
                                 <argument>--enable-native-access=ALL-UNNAMED</argument>

@@ -27,10 +27,24 @@ import java.util.Properties;
 public class ConnectionConfigShellTest {
 
     private static JettraClusterStateBackupManager.BackupHandle suiteStateBackup;
+    private static Path suiteTempDir;
+    private static String suitePrevConnDir;
+    private static String suitePrevConnFile;
+    private static String suitePrevShellConnFile;
+    private static String suitePrevStateDir;
 
     @BeforeAll
-    public static void backupConfiguredState() {
+    public static void backupConfiguredState() throws Exception {
         suiteStateBackup = JettraClusterStateBackupManager.protectConfigured();
+        suitePrevConnDir = System.getProperty("jettra.shell.connections.dir");
+        suitePrevShellConnFile = System.getProperty("jettra.shell.connections.file");
+        suitePrevConnFile = System.getProperty("jettra.connection.config.file");
+        suitePrevStateDir = System.getProperty("jettra.cluster_state_config_dir");
+        suiteTempDir = Files.createTempDirectory("jettra_shell_conn_suite_");
+        System.setProperty("jettra.shell.connections.dir", suiteTempDir.resolve("conecction").toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.file", suiteTempDir.resolve("connections.properties").toAbsolutePath().toString());
+        System.setProperty("jettra.connection.config.file", suiteTempDir.resolve(JettraConnectionConfigManager.CONNECTION_CONFIG_FILENAME).toAbsolutePath().toString());
+        System.setProperty("jettra.cluster_state_config_dir", suiteTempDir.resolve("suite-state").toAbsolutePath().toString());
     }
 
     @AfterAll
@@ -40,10 +54,20 @@ public class ConnectionConfigShellTest {
             JettraAssert.assertEquals(0, JettraStoreServer.getActiveServerCount());
             JettraAssert.assertEquals(0, io.jettra.store.cluster.JettraClusterTransportServer.getActiveTransportCount());
         } finally {
+            if (suitePrevConnDir == null) System.clearProperty("jettra.shell.connections.dir");
+            else System.setProperty("jettra.shell.connections.dir", suitePrevConnDir);
+            if (suitePrevShellConnFile == null) System.clearProperty("jettra.shell.connections.file");
+            else System.setProperty("jettra.shell.connections.file", suitePrevShellConnFile);
+            if (suitePrevConnFile == null) System.clearProperty("jettra.connection.config.file");
+            else System.setProperty("jettra.connection.config.file", suitePrevConnFile);
+            if (suitePrevStateDir == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", suitePrevStateDir);
             if (suiteStateBackup != null) {
                 suiteStateBackup.close();
                 suiteStateBackup = null;
             }
+            deleteDir(suiteTempDir);
+            suiteTempDir = null;
         }
     }
 
@@ -186,5 +210,158 @@ public class ConnectionConfigShellTest {
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 2000));
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g2, 2000));
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r2, 2000));
+    }
+
+    @Test
+    @DisplayName("RF-73: Carpeta /conecction/<id>/cluster-state.config, fallback secuencial en login, sin conexión y tiempo real")
+    public void testPerConnectionFolderFallbackAndRealtimeSyncRF73() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_rf73_shell_dirs_");
+        Path connDir = tmp.resolve("conecction");
+        Path connPropsFile = tmp.resolve("connections.properties");
+        Path connCfgFile = tmp.resolve(JettraConnectionConfigManager.CONNECTION_CONFIG_FILENAME);
+        Path shellMp = tmp.resolve("shell-mp.properties");
+        Path shellState = tmp.resolve("shell-state");
+        Path seedLive = tmp.resolve("live-cluster.config");
+        Path stateLive = tmp.resolve("state-live");
+
+        String prevConnDir = System.getProperty("jettra.shell.connections.dir");
+        String prevConnProps = System.getProperty("jettra.shell.connections.file");
+        String prevConnFile = System.getProperty("jettra.connection.config.file");
+        String prevShellCfg = System.getProperty("jettra.shell.config.file");
+        String prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
+        String prevClusterPath = System.getProperty("cluster.config.path");
+
+        int gDead1 = freePort();
+        int g2 = freePort(), r2 = freePort();
+        int g3 = freePort(), r3 = freePort();
+        int gOff = freePort();
+
+        Files.writeString(shellMp,
+                "app.title=JettraStore Shell\n"
+                        + "jettra.cluster_state_config_dir=" + shellState.toAbsolutePath() + "\n"
+                        + "cluster.ip.nodes=127.0.0.1:" + gDead1 + "\n",
+                StandardCharsets.UTF_8);
+
+        String liveSeed = "cluster.name=cluster-rf73-live\n"
+                + "cluster.node.1.id=node-02\ncluster.node.1.role=PRIMARY\ncluster.node.1.ip=127.0.0.1\ncluster.node.1.grpc.port=" + g2 + "\ncluster.node.1.rest.port=" + r2 + "\n"
+                + "cluster.node.2.id=node-03\ncluster.node.2.role=SECONDARY\ncluster.node.2.ip=127.0.0.1\ncluster.node.2.grpc.port=" + g3 + "\ncluster.node.2.rest.port=" + r3 + "\n";
+        Files.writeString(seedLive, liveSeed, StandardCharsets.UTF_8);
+
+        JettraStoreServer n2 = null;
+        JettraStoreServer n3 = null;
+        try {
+            System.clearProperty("cluster.config.path");
+            System.setProperty("jettra.shell.connections.dir", connDir.toAbsolutePath().toString());
+            System.setProperty("jettra.shell.connections.file", connPropsFile.toAbsolutePath().toString());
+            System.setProperty("jettra.connection.config.file", connCfgFile.toAbsolutePath().toString());
+            System.setProperty("jettra.shell.config.file", shellMp.toAbsolutePath().toString());
+            System.setProperty("jettra.cluster_state_config_dir", shellState.toAbsolutePath().toString());
+
+            // Arrancar PRIMARY live (node-02 @ g2) y SECONDARY (node-03 @ g3)
+            Properties liveProps = new Properties();
+            try (var in = Files.newInputStream(seedLive)) { liveProps.load(in); }
+            n2 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-02", "PRIMARY", g2, r2, tmp.resolve("d2"), stateLive.resolve("n2")), liveProps, new Properties()));
+            n2.setClusterStateFilePath(stateLive.resolve("n2").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n2.setClusterConfigFilePath(seedLive);
+            n2.start();
+
+            n3 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-03", "SECONDARY", g3, r3, tmp.resolve("d3"), stateLive.resolve("n3")), liveProps, new Properties()));
+            n3.setClusterStateFilePath(stateLive.resolve("n3").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n3.setClusterConfigFilePath(seedLive);
+            n3.start();
+
+            try (JettraStoreShellApp shell = new JettraStoreShellApp(false)) {
+                java.util.List<String> realtimeNotices = new java.util.concurrent.CopyOnWriteArrayList<>();
+                shell.setRealtimeUiListener(realtimeNotices::add);
+
+                // 1. Crear dos conexiones distintas: cada una genera su carpeta /conecction/<id>/cluster-state.config
+                String save1 = shell.executeCommand("SAVE CONNECTION conection-01 127.0.0.1:" + gDead1 + ",127.0.0.1:" + g3 + " admin");
+                String save2 = shell.executeCommand("SAVE CONNECTION conection-02 127.0.0.1:" + gOff + " admin");
+                JettraAssert.assertTrue(save1.contains("[SUCCESS]") && save2.contains("[SUCCESS]"));
+
+                Path c1File = connDir.resolve("conection-01").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
+                Path c2File = connDir.resolve("conection-02").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
+                JettraAssert.assertTrue(Files.exists(c1File), "Debe crear /conecction/conection-01/cluster-state.config");
+                JettraAssert.assertTrue(Files.exists(c2File), "Debe crear /conecction/conection-02/cluster-state.config");
+                JettraAssert.assertTrue(shell.getConnectionsMenuDisplay().contains("conection-01/cluster-state.config")
+                        && shell.getConnectionsMenuDisplay().contains("conection-02/cluster-state.config"));
+
+                // 2. Evento 1: Seleccionar conection-02 (ningún nodo responde) al hacer login -> mensaje de sin conexión
+                String noConnOut = shell.executeCommand("LOGIN admin admin-jettra conection-02");
+                JettraAssert.assertTrue(noConnOut.contains("No hay conexión al clúster 'conection-02'"),
+                        "Debe indicar mensaje de sin conexión cuando ningún nodo responde: " + noConnOut);
+                JettraAssert.assertFalse(shell.isAuthenticated(), "No debe autenticar si ningún nodo responde");
+
+                // 3. Evento 2: En conection-01, PRIMARY semilla (gDead1) está caído -> fallback secuencial conecta a g3 (node-03),
+                //    resuelve al PRIMARY real (node-02 @ g2) y descarga cluster-state.config del PRIMARY en /conecction/conection-01/
+                var loginRes = shell.loginWithConnection("conection-01", "admin", "admin-jettra");
+                JettraAssert.assertTrue(loginRes.authenticated() && loginRes.clusterReachable(),
+                        "Debe conectar vía nodo fallback secuencial en conection-01: " + loginRes.message());
+                JettraAssert.assertTrue(loginRes.attemptedNodes().contains("127.0.0.1:" + gDead1)
+                        && loginRes.attemptedNodes().contains("127.0.0.1:" + g3),
+                        "Debe intentar PRIMARY primero y luego el siguiente nodo en cluster-state.config: " + loginRes.attemptedNodes());
+                JettraAssert.assertEquals(g2, loginRes.primaryPort(), "Debe resolver PRIMARY real g2=" + g2);
+
+                String c1Downloaded = Files.readString(c1File, StandardCharsets.UTF_8);
+                JettraAssert.assertTrue(c1Downloaded.contains("cluster.node.1.id = node-02")
+                        && c1Downloaded.contains("cluster.node.2.id = node-03"),
+                        "/conecction/conection-01/cluster-state.config debe contener el cluster-state descargado del PRIMARY:\n" + c1Downloaded);
+                JettraAssert.assertTrue(shell.executeCommand("SHOW NODES").contains("node-02")
+                        && shell.executeCommand("SHOW NODES").contains("node-03"));
+
+                // 4. Operaciones desde JettraStoreShell: ADD NODE, STOP NODE, REMOVE NODE -> actualiza clúster + /conecction/conection-01/cluster-state.config + UI en tiempo real
+                int g4 = freePort(), r4 = freePort();
+                int uiCountBefore = shell.getUiRefreshCount();
+                String addOut = shell.executeCommand("ADD NODE node-04 127.0.0.1 " + g4 + " SECONDARY " + r4);
+                JettraAssert.assertTrue(addOut.contains("[SUCCESS]"), "ADD NODE debe tener éxito: " + addOut);
+                JettraAssert.assertTrue(Files.readString(c1File, StandardCharsets.UTF_8).contains("node-04"),
+                        "/conecction/conection-01/cluster-state.config debe incluir node-04");
+                JettraAssert.assertTrue(shell.getUiRefreshCount() > uiCountBefore && !realtimeNotices.isEmpty(),
+                        "Debe refrescar la interfaz en tiempo real al añadir nodo");
+
+                String stopOut = shell.executeCommand("STOP NODE node-03");
+                JettraAssert.assertTrue(stopOut.contains("[SUCCESS]"), "STOP NODE debe tener éxito: " + stopOut);
+                var statusesAfterStop = JettraConfigValidator.parseClusterNodeStatuses(
+                        JettraConfigValidator.loadProperties(c1File));
+                JettraAssert.assertEquals("STOPPED", statusesAfterStop.get("node-03"),
+                        "STOP NODE debe actualizar estado STOPPED en /conecction/conection-01/cluster-state.config");
+
+                String remOut = shell.executeCommand("REMOVE NODE node-04");
+                JettraAssert.assertTrue(remOut.contains("[SUCCESS]"), "REMOVE NODE debe tener éxito: " + remOut);
+                JettraAssert.assertFalse(Files.readString(c1File, StandardCharsets.UTF_8).contains("node-04"),
+                        "REMOVE NODE debe eliminar node-04 de /conecction/conection-01/cluster-state.config");
+
+                // 5. Evento externo en el clúster actualiza /conecction/conection-01/cluster-state.config y la interfaz en tiempo real
+                int uiCountBeforeEvent = shell.getUiRefreshCount();
+                int g5 = freePort();
+                shell.handleClusterLiveEvent(new io.jettra.store.cluster.ClusterLiveEvent(
+                        System.currentTimeMillis(),
+                        io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_ONLINE,
+                        "node-05", "cluster", "Nodo externo node-05 conectado", "127.0.0.1:" + g5));
+                JettraAssert.assertTrue(shell.getUiRefreshCount() > uiCountBeforeEvent,
+                        "Evento externo del clúster debe disparar actualización en tiempo real de la UI");
+                JettraAssert.assertTrue(Files.exists(c1File) && !shell.getLastUiRefreshNotice().isBlank());
+            }
+        } finally {
+            if (n3 != null) try { n3.stop(); } catch (Exception ignored) {}
+            if (n2 != null) try { n2.stop(); } catch (Exception ignored) {}
+            if (prevConnDir == null) System.clearProperty("jettra.shell.connections.dir");
+            else System.setProperty("jettra.shell.connections.dir", prevConnDir);
+            if (prevConnProps == null) System.clearProperty("jettra.shell.connections.file");
+            else System.setProperty("jettra.shell.connections.file", prevConnProps);
+            if (prevConnFile == null) System.clearProperty("jettra.connection.config.file");
+            else System.setProperty("jettra.connection.config.file", prevConnFile);
+            if (prevShellCfg == null) System.clearProperty("jettra.shell.config.file");
+            else System.setProperty("jettra.shell.config.file", prevShellCfg);
+            if (prevStateDir == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateDir);
+            if (prevClusterPath == null) System.clearProperty("cluster.config.path");
+            else System.setProperty("cluster.config.path", prevClusterPath);
+            deleteDir(tmp);
+        }
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g2, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r2, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g3, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r3, 2000));
     }
 }

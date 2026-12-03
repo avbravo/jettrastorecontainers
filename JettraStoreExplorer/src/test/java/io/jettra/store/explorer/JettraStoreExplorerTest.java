@@ -58,6 +58,7 @@ public class JettraStoreExplorerTest {
         private static java.nio.file.Path tempTestMicroprofileConfig;
         private static java.nio.file.Path tempTestClusterConfig;
         private static java.nio.file.Path tempTestClusterNodesFile;
+        private static java.nio.file.Path tempTestConnectionsFile;
         private static java.nio.file.Path tempTestStorageDir;
         private static JettraClusterStateBackupManager.BackupHandle suiteStateBackup;
 
@@ -111,6 +112,7 @@ public class JettraStoreExplorerTest {
                                                         + "cluster.node.3.rest.port = 69003\n",
                                         java.nio.charset.StandardCharsets.UTF_8);
                         tempTestClusterNodesFile = targetDir.resolve("cluster_nodes_test_db.json");
+                        tempTestConnectionsFile = targetDir.resolve("connections_test_db.json");
                         System.setProperty("jettra.explorer.config.file",
                                         tempTestMicroprofileConfig.toAbsolutePath().toString());
                         System.setProperty("microprofile.config.file",
@@ -118,6 +120,10 @@ public class JettraStoreExplorerTest {
                         System.setProperty("cluster.config.path", tempTestClusterConfig.toAbsolutePath().toString());
                         System.setProperty("jettra.explorer.cluster.nodes.file",
                                         tempTestClusterNodesFile.toAbsolutePath().toString());
+                        System.setProperty("jettra.explorer.connections.file",
+                                        tempTestConnectionsFile.toAbsolutePath().toString());
+                        System.setProperty("jettra.explorer.connections.dir",
+                                        tempTestStorageDir.resolve("test-conecction").toAbsolutePath().toString());
                 } catch (Exception ignored) {
                 }
 
@@ -160,6 +166,12 @@ public class JettraStoreExplorerTest {
                         }
                 } catch (Exception ignored) {
                 }
+                try {
+                        if (tempTestConnectionsFile != null) {
+                                java.nio.file.Files.deleteIfExists(tempTestConnectionsFile);
+                        }
+                } catch (Exception ignored) {
+                }
         }
 
         @BeforeAll
@@ -178,9 +190,15 @@ public class JettraStoreExplorerTest {
                         System.setProperty("jettra.explorer.cluster.nodes.file",
                                         tempTestClusterNodesFile.toAbsolutePath().toString());
                 }
+                if (tempTestConnectionsFile != null) {
+                        System.setProperty("jettra.explorer.connections.file",
+                                        tempTestConnectionsFile.toAbsolutePath().toString());
+                }
                 if (tempTestStorageDir != null) {
                         System.setProperty("jettra.cluster_state_config_dir",
                                         tempTestStorageDir.resolve("cluster-state").toAbsolutePath().toString());
+                        System.setProperty("jettra.explorer.connections.dir",
+                                        tempTestStorageDir.resolve("test-conecction").toAbsolutePath().toString());
                 }
                 System.clearProperty("server.host");
                 System.clearProperty("bindAddress");
@@ -229,6 +247,8 @@ public class JettraStoreExplorerTest {
                 System.clearProperty("jettra.explorer.config.file");
                 System.clearProperty("microprofile.config.file");
                 System.clearProperty("jettra.explorer.cluster.nodes.file");
+                System.clearProperty("jettra.explorer.connections.file");
+                System.clearProperty("jettra.explorer.connections.dir");
                 System.clearProperty("jettra.storage.path");
                 System.clearProperty("storage.path");
                 System.clearProperty("jettra.cluster_state_config_dir");
@@ -2299,10 +2319,15 @@ public class JettraStoreExplorerTest {
                         JettraAssert.assertEquals(200, offlinePage.statusCode(), "/cluster debe responder HTTP 200");
                         String body = offlinePage.body();
                         JettraAssert.assertTrue(body.contains("data-requires-cluster-online=\"true\"")
+                                        && body.contains("data-href=\"/cluster\"")
+                                        && body.contains("data-href=\"/map\"")
+                                        && body.contains("data-href=\"/real\"")
+                                        && body.contains("data-href=\"/status\"")
+                                        && body.contains("data-href=\"/backups\"")
                                         && body.contains("data-href=\"/databases\"")
                                         && body.contains("data-href=\"/examples\"")
                                         && body.contains("data-href=\"/migrator\""),
-                                        "Las 3 opciones deben marcarse como dependientes de nodos activos");
+                                        "Las opciones dependientes del clúster (Nodos, Mapa, Grafo 3D, Estatus, Backups, Bases de Datos, Ejemplos y Migrador) deben marcarse como dependientes de nodos activos");
                         JettraAssert.assertTrue(body.contains("flux-nav-disabled")
                                         && body.contains("flux-tab-disabled")
                                         && body.contains("aria-disabled=\"true\""),

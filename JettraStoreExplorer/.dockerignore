@@ -3,10 +3,13 @@
 guide/
 data/
 memory/
+conecction/
+cluster-state/
 logs/
 *.log
 target/classes/
 target/test-classes/
+target/test-conecction/
 target/generated-sources/
 target/maven-archiver/
 target/maven-status/

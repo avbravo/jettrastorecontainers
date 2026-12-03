@@ -6,7 +6,9 @@ import io.jettra.flux.core.Widget;
 import io.jettra.flux.widgets.Badge;
 import io.jettra.flux.widgets.Button;
 import io.jettra.flux.widgets.Div;
+import io.jettra.flux.widgets.Form;
 import io.jettra.flux.widgets.Header;
+import io.jettra.flux.widgets.JettraFluxSelect;
 import io.jettra.flux.widgets.Link;
 import io.jettra.flux.widgets.Paragraph;
 import io.jettra.flux.widgets.RawScript;
@@ -96,7 +98,10 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         // Pie de página (Footer)
         Widget footer = buildFooter();
 
-        Div pageRoot = Div.of(stylesAndScripts, backdrop, topbar, layoutWrapper, footer);
+        // Indicador global de progreso para cambio de conexión u operaciones lentas de clúster
+        Widget progressOverlay = buildOperationProgressOverlay();
+
+        Div pageRoot = Div.of(stylesAndScripts, backdrop, topbar, layoutWrapper, footer, progressOverlay);
         pageRoot.modifier(new Modifier()
                 .cssClass("app-body flux-template-body")
                 .style("margin: 0; display: flex; flex-direction: column; min-height: 100vh; width: 100%;"));
@@ -203,8 +208,9 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         ConnectionProfile conn = plugin.getActiveConnection();
         String connName = conn != null ? conn.getName() : "Local Clúster";
         Div connBadge = Div.of(Text.of("🔌 " + connName));
+        connBadge.id("topbar-connection-name");
         connBadge.modifier(new Modifier()
-                .cssClass("hide-mobile")
+                .attribute("id", "topbar-connection-name")
                 .style("background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.35); color: #34d399; font-size: 0.8rem; padding: 0.3rem 0.65rem; border-radius: 6px; font-weight:600;"));
 
         // Conmutador de tema Claro / Oscuro
@@ -272,10 +278,10 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         // Grupo 1: Clúster y Telemetría
         Widget headingCluster = Div.of(Text.of("🌐 Clúster y Telemetría")).modifier(new Modifier().cssClass("flux-menu-heading"));
         Div navCluster = Div.of(
-                createNavLink("/cluster", "🌐 Nodos del Clúster", isActive("cluster", "nodes")),
-                createNavLink("/map", "🗺️ Mapa de Transferencia", isActive("map", "transfer")),
-                createNavLink("/real", "🧊 Grafo 3D Tiempo Real", isActive("real")),
-                createNavLink("/status", "🩺 Estatus y Telemetría", isActive("status", "telemetry")),
+                createClusterDependentNavLink("/cluster", "🌐 Nodos del Clúster", isActive("cluster", "nodes"), clusterHasOnlineNodes),
+                createClusterDependentNavLink("/map", "🗺️ Mapa de Transferencia", isActive("map", "transfer"), clusterHasOnlineNodes),
+                createClusterDependentNavLink("/real", "🧊 Grafo 3D Tiempo Real", isActive("real"), clusterHasOnlineNodes),
+                createClusterDependentNavLink("/status", "🩺 Estatus y Telemetría", isActive("status", "telemetry"), clusterHasOnlineNodes),
                 createNavLink("/police", "🚨 Centinelas Police", isActive("police", "sentinels"))
         );
         navCluster.modifier(new Modifier().style("display: flex; flex-direction: column; gap: 0.28rem; margin-bottom: 1.4rem;"));
@@ -298,12 +304,16 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         // Grupo 3: Gestión y Seguridad
         Widget headingAdmin = Div.of(Text.of("⚙️ Gestión y Seguridad")).modifier(new Modifier().cssClass("flux-menu-heading"));
         List<Widget> adminLinks = new ArrayList<>();
-        adminLinks.add(createNavLink("/connections", "🔌 Conexiones de Base de Datos", isActive("connections")));
-        adminLinks.add(createNavLink("/users", "👥 Seguridad y Roles de Usuario", isActive("users", "security")));
+        adminLinks.add(createProgressNavLink("/connections", "🔌 Conexiones de Base de Datos", isActive("connections"),
+                "⏳ Cargando Conexiones...",
+                "Consultando perfiles de conexión y sincronizando cluster-state.config. Por favor espere..."));
+        adminLinks.add(createProgressNavLink("/users", "👥 Seguridad y Roles de Usuario", isActive("users", "security"),
+                "⏳ Cargando Usuarios...",
+                "Cargando cuentas de usuario, roles y permisos de seguridad. Por favor espere..."));
         if (isAdmin) {
             adminLinks.add(createNavLink("/cluster-config", "📄 Estado Clúster (cluster-state.config)", isActive("cluster-config")));
         }
-        adminLinks.add(createNavLink("/backups", "💾 Copias de Respaldo y Snapshots", isActive("backups")));
+        adminLinks.add(createClusterDependentNavLink("/backups", "💾 Copias de Respaldo y Snapshots", isActive("backups"), clusterHasOnlineNodes));
         adminLinks.add(createExternalNavLink("/swagger-ui", "📄 OpenAPI / Swagger UI"));
         Div navAdmin = Div.of(adminLinks.toArray(new Widget[0]));
         navAdmin.modifier(new Modifier().style("display: flex; flex-direction: column; gap: 0.28rem; margin-bottom: 1.4rem;"));
@@ -337,29 +347,35 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         Paragraph subtitle = Paragraph.of("Gestor Web para la Base de Datos Multimodelo JettraStore en JettraServer");
         subtitle.modifier(new Modifier().style("color: var(--text-muted); margin: 0.25rem 0 0 0; font-size: 0.85rem;"));
 
-        Div toolbarLeft = Div.of(titleRow, subtitle);
+        JettraStorePlugin tabPlugin = JettraStorePlugin.getInstance();
+        Widget activeConnSwitcherBar = buildActiveConnectionSwitchBar(tabPlugin);
+
+        Div toolbarLeft = Div.of(titleRow, subtitle, activeConnSwitcherBar);
 
         // Barra de pestañas superiores de acceso rápido
-        JettraStorePlugin tabPlugin = JettraStorePlugin.getInstance();
         boolean isAdminTab = tabPlugin != null && tabPlugin.findUser(username)
                 .map(u -> u.getGlobalRole() == io.jettra.store.explorer.model.JettraUser.GlobalRole.ADMIN)
                 .orElse(false);
         List<Widget> tabWidgets = new ArrayList<>();
-        tabWidgets.add(createTabLink("/cluster", "🌐 Nodos", isActive("cluster", "nodes")));
-        tabWidgets.add(createTabLink("/map", "🗺️ Mapa", isActive("map", "transfer")));
-        tabWidgets.add(createTabLink("/real", "🧊 Grafo 3D", isActive("real")));
-        tabWidgets.add(createTabLink("/status", "🩺 Estatus", isActive("status", "telemetry")));
+        tabWidgets.add(createClusterDependentTabLink("/cluster", "🌐 Nodos", isActive("cluster", "nodes"), clusterHasOnlineNodes));
+        tabWidgets.add(createClusterDependentTabLink("/map", "🗺️ Mapa", isActive("map", "transfer"), clusterHasOnlineNodes));
+        tabWidgets.add(createClusterDependentTabLink("/real", "🧊 Grafo 3D", isActive("real"), clusterHasOnlineNodes));
+        tabWidgets.add(createClusterDependentTabLink("/status", "🩺 Estatus", isActive("status", "telemetry"), clusterHasOnlineNodes));
         tabWidgets.add(createClusterDependentTabLink("/databases", "🗄️ Bases de Datos", isActive("databases", "engines"), clusterHasOnlineNodes));
         tabWidgets.add(createClusterDependentTabLink("/examples", "📚 Ejemplos", isActive("examples"), clusterHasOnlineNodes));
 //        tabWidgets.add(createClusterDependentTabLink("/explorer", "📦 Registros CRUD", isActive("explorer", "records"), clusterHasOnlineNodes));
         tabWidgets.add(createClusterDependentTabLink("/migrator", "🐘 Migrar PostgreSQL", isActive("migrator"), clusterHasOnlineNodes));
         tabWidgets.add(createPrimaryDependentTabLink("/query", "💻 Consola SQL", isActive("query"), primaryOnline, primaryReason));
-        tabWidgets.add(createTabLink("/connections", "🔌 Conexiones", isActive("connections")));
-        tabWidgets.add(createTabLink("/users", "👥 Usuarios", isActive("users")));
+        tabWidgets.add(createProgressTabLink("/connections", "🔌 Conexiones", isActive("connections"),
+                "⏳ Cargando Conexiones...",
+                "Consultando perfiles de conexión y sincronizando cluster-state.config. Por favor espere..."));
+        tabWidgets.add(createProgressTabLink("/users", "👥 Usuarios", isActive("users"),
+                "⏳ Cargando Usuarios...",
+                "Cargando cuentas de usuario, roles y permisos de seguridad. Por favor espere..."));
         if (isAdminTab) {
             tabWidgets.add(createTabLink("/cluster-config", "📄 cluster-state.config", isActive("cluster-config")));
         }
-        tabWidgets.add(createTabLink("/backups", "💾 Backups", isActive("backups")));
+        tabWidgets.add(createClusterDependentTabLink("/backups", "💾 Backups", isActive("backups"), clusterHasOnlineNodes));
         Div tabs = Div.of(tabWidgets.toArray(new Widget[0]));
         tabs.modifier(new Modifier().cssClass("flux-tabs"));
 
@@ -387,6 +403,77 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         return center;
     }
 
+    private Widget buildActiveConnectionSwitchBar(JettraStorePlugin plugin) {
+        ConnectionProfile activeConn = plugin != null ? plugin.getActiveConnection() : null;
+        String activeId = (activeConn != null && activeConn.getId() != null) ? activeConn.getId() : "";
+        String activeName = (activeConn != null && activeConn.getName() != null && !activeConn.getName().isBlank())
+                ? activeConn.getName()
+                : "Local Clúster";
+        String activeUrl = (activeConn != null && activeConn.getUrl() != null && !activeConn.getUrl().isBlank())
+                ? activeConn.getUrl()
+                : "tcp://127.0.0.1:50001";
+
+        Span prefixLbl = Span.of("🔌 Conexión actual:");
+        prefixLbl.modifier(new Modifier().style("font-size: 0.78rem; color: var(--text-muted); font-weight: 700;"));
+
+        Span connNameSpan = Span.of(escapeHtml(activeName));
+        connNameSpan.id("active-connection-banner-name");
+        connNameSpan.modifier(new Modifier()
+                .attribute("id", "active-connection-banner-name")
+                .style("font-size: 0.82rem; font-weight: 800; color: #34d399;"));
+
+        Span connUrlSpan = Span.of("(" + escapeHtml(activeUrl) + ")");
+        connUrlSpan.id("active-connection-banner-url");
+        connUrlSpan.modifier(new Modifier()
+                .attribute("id", "active-connection-banner-url")
+                .style("font-size: 0.76rem; color: #38bdf8; font-family: monospace;"));
+
+        Div infoGroup = Div.of(prefixLbl, connNameSpan, connUrlSpan);
+        infoGroup.id("active-connection-banner");
+        infoGroup.modifier(new Modifier()
+                .attribute("id", "active-connection-banner")
+                .style("display: inline-flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;"));
+
+        JettraFluxSelect connSelect = JettraFluxSelect.of("global-connection-switcher", "connectionId")
+                .modifier(new Modifier()
+                        .attribute("aria-label", "Cambiar conexión de clúster sin cerrar sesión")
+                        .style("width: auto; min-width: 240px; padding: 0.3rem 0.65rem; font-size: 0.8rem; font-weight: 600;"));
+
+        List<ConnectionProfile> profiles = plugin != null ? plugin.getConnectionProfiles() : List.of();
+        for (ConnectionProfile cp : profiles) {
+            if (cp == null || cp.getId() == null) {
+                continue;
+            }
+            boolean isSel = cp.getId().equalsIgnoreCase(activeId);
+            String label = escapeHtml(cp.getName() + " (" + cp.getUrl() + ")" + (cp.isDefault() ? " ★" : ""));
+            connSelect.addOption(escapeHtml(cp.getId()), label, isSel);
+        }
+        if (!activeId.isBlank()) {
+            connSelect.selected(activeId);
+        }
+
+        String defaultRedirect = "/" + (activeSection != null && !activeSection.isBlank() ? activeSection : "cluster");
+        Span switchLbl = Span.of("Cambiar conexión:");
+        switchLbl.modifier(new Modifier().style("font-size: 0.76rem; color: var(--text-muted); font-weight: 600; white-space: nowrap;"));
+
+        Form switchForm = Form.of(
+                FluxUi.hidden("redirectTo", defaultRedirect),
+                switchLbl,
+                connSelect
+        ).action("/connections/switch").method("POST");
+        switchForm.id("connection-switch-form");
+        switchForm.modifier(new Modifier()
+                .attribute("id", "connection-switch-form")
+                .style("display: inline-flex; align-items: center; gap: 0.45rem; margin: 0; flex-wrap: wrap;"));
+
+        Div bar = Div.of(infoGroup, switchForm);
+        bar.id("active-connection-bar");
+        bar.modifier(new Modifier()
+                .attribute("id", "active-connection-bar")
+                .style("display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.65rem; padding: 0.45rem 0.75rem; background: rgba(15, 23, 42, 0.35); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 10px;"));
+        return bar;
+    }
+
     private Widget buildFooter() {
         Div footerLeft = Div.of(Text.of("JettraStore Explorer • Powered by JettraFlux & JettraServer (Java 25 Virtual Threads) • Pure JettraFlux Widgets"));
         Div footerRight = Div.of(
@@ -401,8 +488,46 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         return footer;
     }
 
+    private Widget buildOperationProgressOverlay() {
+        Header progTitle = Header.of(3, "⏳ Conectando con el clúster...");
+        progTitle.id("jettra-operation-progress-title");
+        progTitle.modifier(new Modifier()
+                .attribute("id", "jettra-operation-progress-title")
+                .style("margin: 0 0 0.45rem 0; font-size: 1.05rem; font-weight: 800; color: #38bdf8;"));
+
+        Paragraph progDetail = Paragraph.of("Estableciendo conexión y sincronizando cluster-state.config desde el nodo PRIMARY. Esta operación puede tardar unos segundos...");
+        progDetail.id("jettra-operation-progress-detail");
+        progDetail.modifier(new Modifier()
+                .attribute("id", "jettra-operation-progress-detail")
+                .style("margin: 0 0 0.9rem 0; font-size: 0.85rem; color: var(--text-muted); line-height: 1.45;"));
+
+        Div bar = Div.of();
+        bar.modifier(new Modifier().cssClass("jettra-progress-bar"));
+
+        Div track = Div.of(bar);
+        track.modifier(new Modifier()
+                .cssClass("jettra-progress-track")
+                .attribute("role", "progressbar")
+                .attribute("aria-valuemin", "0")
+                .attribute("aria-valuemax", "100")
+                .attribute("aria-busy", "true"));
+
+        Div card = Div.of(progTitle, progDetail, track);
+        card.modifier(new Modifier().cssClass("jettra-progress-card"));
+
+        Div overlay = Div.of(card);
+        overlay.id("jettra-operation-progress-overlay");
+        overlay.modifier(new Modifier()
+                .attribute("id", "jettra-operation-progress-overlay")
+                .attribute("role", "status")
+                .attribute("aria-live", "polite")
+                .attribute("data-progress-active", "false")
+                .cssClass("jettra-progress-overlay"));
+        return overlay;
+    }
+
     private static final String CLUSTER_OFFLINE_TOOLTIP =
-            "Todos los nodos del clúster están detenidos. Inicie el nodo PRIMARY para habilitar Bases de Datos, Ejemplos y Registros CRUD.";
+            "Todos los nodos del clúster están detenidos. Inicie al menos un nodo del clúster para habilitar Nodos, Mapa, Grafo 3D, Estatus, Bases de Datos, Ejemplos y Backups.";
 
     private static final String PRIMARY_OFFLINE_TOOLTIP =
             "Consola SQL deshabilitada: no hay ningún nodo PRIMARY activo y saludable en el clúster.";
@@ -412,6 +537,30 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         String classes = active ? "nav-link active" : "nav-link";
         link.modifier(new Modifier().cssClass(classes));
         return link;
+    }
+
+    private Link createProgressLink(String href, String label, String baseClass, boolean active,
+            String progressTitle, String progressDetail) {
+        Link link = Link.of(href, label);
+        String classes = (active ? baseClass + " active" : baseClass) + " js-nav-progress";
+        String safeTitle = progressTitle != null ? progressTitle.replace("'", "\\'") : "⏳ Cargando...";
+        String safeDetail = progressDetail != null ? progressDetail.replace("'", "\\'") : "Procesando operación...";
+        link.modifier(new Modifier()
+                .cssClass(classes)
+                .attribute("data-progress-title", progressTitle != null ? progressTitle : "⏳ Cargando...")
+                .attribute("data-progress-detail", progressDetail != null ? progressDetail : "Procesando operación...")
+                .attribute("onclick", "if(window.showJettraProgressBar){window.showJettraProgressBar('" + safeTitle + "','" + safeDetail + "');}"));
+        return link;
+    }
+
+    private Link createProgressNavLink(String href, String label, boolean active,
+            String progressTitle, String progressDetail) {
+        return createProgressLink(href, label, "nav-link", active, progressTitle, progressDetail);
+    }
+
+    private Link createProgressTabLink(String href, String label, boolean active,
+            String progressTitle, String progressDetail) {
+        return createProgressLink(href, label, "tab-pill", active, progressTitle, progressDetail);
     }
 
     private Link createPrimaryDependentLink(String id, String href, String baseLabel, String baseClass,
@@ -461,8 +610,10 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 .attribute("data-requires-cluster-online", "true")
                 .attribute("data-href", href);
         if (!clusterOnline) {
-            mod.attribute("aria-disabled", "true")
+            mod.attribute("disabled", "disabled")
+               .attribute("aria-disabled", "true")
                .attribute("tabindex", "-1")
+               .attribute("onclick", "return false;")
                .attribute("title", CLUSTER_OFFLINE_TOOLTIP);
         }
         link.modifier(mod);
@@ -491,8 +642,10 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 .attribute("data-requires-cluster-online", "true")
                 .attribute("data-href", href);
         if (!clusterOnline) {
-            mod.attribute("aria-disabled", "true")
+            mod.attribute("disabled", "disabled")
+               .attribute("aria-disabled", "true")
                .attribute("tabindex", "-1")
+               .attribute("onclick", "return false;")
                .attribute("title", CLUSTER_OFFLINE_TOOLTIP);
         }
         link.modifier(mod);
@@ -1152,6 +1305,52 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 margin-right: auto;
               }
             }
+
+            .jettra-progress-overlay {
+              display: none;
+              position: fixed;
+              inset: 0;
+              z-index: 5000;
+              background: rgba(2, 6, 23, 0.72);
+              backdrop-filter: blur(4px);
+              align-items: center;
+              justify-content: center;
+              padding: 1.5rem;
+            }
+            .jettra-progress-overlay.is-visible {
+              display: flex !important;
+            }
+            .jettra-progress-card {
+              width: 100%;
+              max-width: 460px;
+              background: var(--bg-card);
+              border: 1px solid rgba(56, 189, 248, 0.55);
+              border-radius: 14px;
+              padding: 1.4rem 1.6rem;
+              box-shadow: 0 20px 45px rgba(0, 0, 0, 0.45);
+            }
+            .jettra-progress-track {
+              width: 100%;
+              height: 10px;
+              border-radius: 9999px;
+              background: rgba(148, 163, 184, 0.2);
+              overflow: hidden;
+              position: relative;
+            }
+            .jettra-progress-bar {
+              position: absolute;
+              top: 0;
+              bottom: 0;
+              width: 42%;
+              border-radius: 9999px;
+              background: linear-gradient(90deg, #00d4ff, #2563eb, #10b981);
+              animation: jettraIndeterminateSlide 1.15s infinite ease-in-out;
+            }
+            @keyframes jettraIndeterminateSlide {
+              0% { left: -45%; }
+              50% { left: 32%; width: 52%; }
+              100% { left: 102%; }
+            }
         """;
     }
 
@@ -1193,6 +1392,32 @@ public class StoreExplorerFluxTemplateView extends FluxView {
             window.addEventListener('resize', function() {
               if (window.innerWidth > 900) {
                 document.body.classList.remove('mobile-sidebar-open');
+              }
+            });
+
+            window.showJettraProgressBar = function(title, detail) {
+              const overlay = document.getElementById('jettra-operation-progress-overlay');
+              const titleEl = document.getElementById('jettra-operation-progress-title');
+              const detailEl = document.getElementById('jettra-operation-progress-detail');
+              if (titleEl && title) titleEl.textContent = title;
+              if (detailEl && detail) detailEl.textContent = detail;
+              if (overlay) {
+                overlay.setAttribute('data-progress-active', 'true');
+                overlay.classList.add('is-visible');
+              }
+            };
+
+            window.hideJettraProgressBar = function() {
+              const overlay = document.getElementById('jettra-operation-progress-overlay');
+              if (overlay) {
+                overlay.setAttribute('data-progress-active', 'false');
+                overlay.classList.remove('is-visible');
+              }
+            };
+
+            window.addEventListener('pageshow', function() {
+              if (typeof window.hideJettraProgressBar === 'function') {
+                window.hideJettraProgressBar();
               }
             });
 
@@ -1250,6 +1475,25 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 if (nodeChip) {
                   nodeChip.textContent = primaryHealthy && data.primaryNodeId ? ('[' + data.primaryNodeId + ']') : '[Sin PRIMARY]';
                 }
+                const connBadgeEl = document.getElementById('topbar-connection-name');
+                if (connBadgeEl && data.activeConnectionName) {
+                  connBadgeEl.textContent = '🔌 ' + data.activeConnectionName;
+                }
+                const bannerNameEl = document.getElementById('active-connection-banner-name');
+                if (bannerNameEl && data.activeConnectionName) {
+                  bannerNameEl.textContent = data.activeConnectionName;
+                }
+                const bannerUrlEl = document.getElementById('active-connection-banner-url');
+                if (bannerUrlEl && data.activeConnectionUrl) {
+                  bannerUrlEl.textContent = '(' + data.activeConnectionUrl + ')';
+                }
+                const switcherEl = document.getElementById('global-connection-switcher');
+                if (switcherEl && data.activeConnectionId && switcherEl.value !== data.activeConnectionId) {
+                  const hasOpt = Array.from(switcherEl.options).some(function(o) { return o.value === data.activeConnectionId; });
+                  if (hasOpt) {
+                    switcherEl.value = data.activeConnectionId;
+                  }
+                }
                 document.querySelectorAll('[data-requires-primary-online="true"]').forEach(function(el) {
                   const origHref = el.getAttribute('data-href') || '/query';
                   const baseLabel = el.getAttribute('data-base-label') || '💻 Consola SQL';
@@ -1279,17 +1523,21 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                   const origHref = el.getAttribute('data-href') || '#';
                   if (anyOnline) {
                     el.classList.remove('flux-nav-disabled', 'flux-tab-disabled');
+                    el.removeAttribute('disabled');
                     el.removeAttribute('aria-disabled');
                     el.removeAttribute('tabindex');
+                    el.removeAttribute('onclick');
                     el.setAttribute('href', origHref);
                     el.removeAttribute('title');
                   } else {
                     if (el.classList.contains('nav-link')) el.classList.add('flux-nav-disabled');
                     if (el.classList.contains('tab-pill')) el.classList.add('flux-tab-disabled');
+                    el.setAttribute('disabled', 'disabled');
                     el.setAttribute('aria-disabled', 'true');
                     el.setAttribute('tabindex', '-1');
+                    el.setAttribute('onclick', 'return false;');
                     el.setAttribute('href', '#');
-                    el.setAttribute('title', 'Todos los nodos del clúster están detenidos. Inicie el nodo PRIMARY para habilitar Bases de Datos, Ejemplos y Registros CRUD.');
+                    el.setAttribute('title', 'Todos los nodos del clúster están detenidos. Inicie al menos un nodo del clúster para habilitar Nodos, Mapa, Grafo 3D, Estatus, Bases de Datos, Ejemplos y Backups.');
                   }
                 });
                 const sig = primaryHealthy + ':' + (data.primaryNodeId || '') + ':' + (data.nodes || []).map(n => n.id + ':' + n.role + ':' + n.raftState + ':' + n.online).join('|');
@@ -1448,6 +1696,58 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 initThemedSelects();
                 initResponsiveDatatables();
               }
+
+              const globalConnSwitcher = document.getElementById('global-connection-switcher');
+              if (globalConnSwitcher && globalConnSwitcher.dataset.switchBound !== '1') {
+                globalConnSwitcher.dataset.switchBound = '1';
+                globalConnSwitcher.addEventListener('change', function() {
+                  const selOpt = globalConnSwitcher.options[globalConnSwitcher.selectedIndex];
+                  const connLabel = selOpt ? selOpt.text : globalConnSwitcher.value;
+                  if (typeof window.showJettraProgressBar === 'function') {
+                    window.showJettraProgressBar(
+                      '⏳ Cambiando conexión de clúster...',
+                      'Conectando a "' + connLabel + '" y sincronizando cluster-state.config. Por favor espere...'
+                    );
+                  }
+                  const form = document.getElementById('connection-switch-form');
+                  if (form) {
+                    const redir = form.querySelector('input[name="redirectTo"]');
+                    if (redir && window.location && window.location.pathname && window.location.pathname !== '/login') {
+                      redir.value = window.location.pathname;
+                    }
+                    setTimeout(function() { form.submit(); }, 30);
+                  }
+                });
+              }
+
+              document.querySelectorAll('form.js-connection-connect-form, form.js-progress-form').forEach(function(connForm) {
+                if (connForm.dataset.progressBound === '1') return;
+                connForm.dataset.progressBound = '1';
+                connForm.addEventListener('submit', function() {
+                  const customTitle = connForm.getAttribute('data-progress-title');
+                  const customDetail = connForm.getAttribute('data-progress-detail');
+                  const connName = connForm.getAttribute('data-connection-name') || 'clúster seleccionado';
+                  if (typeof window.showJettraProgressBar === 'function') {
+                    window.showJettraProgressBar(
+                      customTitle || ('⏳ Conectando a "' + connName + '"...'),
+                      customDetail || 'Estableciendo conexión con el nodo PRIMARY y descargando cluster-state.config. Por favor espere...'
+                    );
+                  }
+                });
+              });
+
+              document.querySelectorAll('a.js-nav-progress').forEach(function(navLink) {
+                if (navLink.dataset.progressBound === '1') return;
+                navLink.dataset.progressBound = '1';
+                navLink.addEventListener('click', function() {
+                  if (typeof window.showJettraProgressBar === 'function') {
+                    window.showJettraProgressBar(
+                      navLink.getAttribute('data-progress-title') || '⏳ Cargando...',
+                      navLink.getAttribute('data-progress-detail') || 'Procesando operación. Por favor espere...'
+                    );
+                  }
+                });
+              });
 
               if (typeof EventSource !== 'undefined') {
                 try {

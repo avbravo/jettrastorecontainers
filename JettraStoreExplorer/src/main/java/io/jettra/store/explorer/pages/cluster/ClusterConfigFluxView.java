@@ -11,6 +11,7 @@ import io.jettra.flux.widgets.Form;
 import io.jettra.flux.widgets.Header;
 import io.jettra.flux.widgets.Link;
 import io.jettra.flux.widgets.Paragraph;
+import io.jettra.flux.widgets.RawScript;
 import io.jettra.flux.widgets.Row;
 import io.jettra.flux.widgets.Text;
 import io.jettra.flux.widgets.TextArea;
@@ -213,6 +214,23 @@ public class ClusterConfigFluxView extends FluxView {
         Div tableCard = Div.of(tableHeader, nodesTable);
         tableCard.modifier(new Modifier().cssClass("ui-card"));
         root.add(tableCard);
+
+        long initialVersion = 0L;
+        var snap = plugin.getLatestPrimaryClusterStatus();
+        if (snap != null) {
+            initialVersion = snap.stateVersion();
+        }
+        String initialSig = snapshot.parsedNodes().stream()
+                .map(n -> n.id() + ":" + n.role() + ":" + n.ip() + ":" + n.grpcPort())
+                .collect(java.util.stream.Collectors.joining("|"));
+        RawScript liveConfigWatcher = RawScript.of(
+                "(function(){var lastVer=" + initialVersion + ";var lastSig='" + initialSig.replace("'", "") + "';"
+                + "async function checkCfg(){try{var ed=document.getElementById('clusterConfigEditor');if(ed&&document.activeElement===ed)return;"
+                + "var r=await fetch('/api/cluster/status',{cache:'no-store',credentials:'same-origin'});if(!r.ok)return;var d=await r.json();"
+                + "var sig=Array.isArray(d.nodes)?d.nodes.map(function(n){return n.id+':'+n.role+':'+n.host+':'+n.port;}).join('|'):'';"
+                + "if((typeof d.clusterStatusVersion==='number'&&lastVer>0&&d.clusterStatusVersion!==lastVer)||(lastSig&&sig&&lastSig!==sig)){window.location.reload();}}"
+                + "catch(e){}}setInterval(checkCfg,2000);})();");
+        root.add(liveConfigWatcher);
 
         return Div.of(root.toArray(new Widget[0]));
     }

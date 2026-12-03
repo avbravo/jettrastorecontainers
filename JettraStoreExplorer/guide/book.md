@@ -884,3 +884,41 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
    - Al seleccionar un nodo en el grafo 3D se muestra su inventario local real en vivo (bases de datos, cantidad de buckets, cantidad de registros y bytes en disco).
    - El panel inferior muestra en tiempo real los procesos activos de replicación (`Syncing DB`, `Replicating Bucket`, `Transferring .jettra page`, `Catch-up completed`) alimentados por SSE (`/api/cluster/events`) y `/api/cluster/real/telemetry`.
 4. **Cobertura `JettraTestRunner`:** `ClusterStateExplorerTest.testReal3DViewAndMapNonRegression` valida el renderizado del WebComponent `<jettra-cluster-graph-3d>`, los paneles de inspección/procesos y la no regresión de `/map`.
+
+
+---
+
+## Selección de Conexión al Iniciar Sesión, Gestión CRUD de Conexiones y Sincronización `cluster-state.config` en Tiempo Real (RF-71)
+
+1. **Selección de conexión al clúster en `/login` y descarga obligatoria de `cluster-state.config`:**
+   - `LoginFluxView` lista todas las conexiones configuradas en un selector `#login-connection` (`name="connectionId"`), mostrando su nombre, URL semilla (`tcp://host:port,...`) y marca `★` de predeterminada, junto con la vista previa del destino al que se conectará.
+   - En cada inicio de sesión con credenciales válidas (`POST /login` -> `App.handleLoginPost`), `JettraStorePlugin.connectAndSyncClusterOnLogin(connectionId)` conecta al clúster seleccionado, descarga nuevamente `cluster-state.config` directamente desde el nodo `PRIMARY` vigente (sin reutilizar estados obsoletos), actualiza todos los nodos y sus estados (`RUNNING` -> `ACTIVE/ONLINE`, `STOPPED` -> `INACTIVE/OFFLINE`) y persiste la instantánea localmente.
+2. **Edición y eliminación de conexiones en `/connections`:**
+   - `ConnectionManagerFluxView` y `/connections` (`GET`/`POST`) permiten **crear**, **editar** (`/connections?edit=<id>` -> `originalId`, `id`, `name`, `url`, `username`, `password`, `isDefault`), **conectar en vivo** (`connectProfile` descargando `cluster-state.config` del `PRIMARY` de esa conexión), **fijar como predeterminada** y **eliminar** perfiles configurados (protegiendo únicamente la última conexión restante para garantizar siempre al menos una opción en `/login`).
+   - Al editar la conexión activa, `JettraStorePlugin.saveOrUpdateProfile(...)` re-sincroniza inmediatamente la topología contra el nuevo destino.
+3. **Actualización en tiempo real en el `PRIMARY` y en la UI:**
+   - Cualquier alta (`addNode`), detención (`shutdownNode`), reactivación (`startNode`) o expulsión (`removeNode`) desde `JettraStoreExplorer` calcula `state.version` por encima de la última versión conocida tanto en disco como en el `PRIMARY` remoto (`buildClusterConfigBytesFromNodes`), propaga inmediatamente `TYPE_SYNC_CLUSTER_CONFIG` hacia el `PRIMARY` y actualiza `latestPrimaryClusterStatus`, `/api/cluster/status`, `/api/cluster/events` (SSE), `/cluster`, `/cluster-config` y el indicador de conexión de la barra superior (`#topbar-connection-name`).
+
+
+---
+
+## Aislamiento de `cluster-state.config` por Conexión (`/conecction/<id>/cluster-state.config`), Fallback Secuencial de Nodos y Sincronización Bidireccional en Tiempo Real (RF-72)
+
+1. **Directorio dedicado por conexión (`conecction/<id>/cluster-state.config`):**
+   - Cada perfil de conexión registrado en `JettraStoreExplorer` crea y mantiene su propia carpeta aislada bajo la ruta raíz configurable `jettra.explorer.connections.dir` / `JETTRA_EXPLORER_CONNECTIONS_DIR` (por defecto `conecction/`, por ejemplo `conecction/conection-01/cluster-state.config`, `conecction/conection-02/cluster-state.config`).
+   - Al renombrar un perfil de conexión se migra su `cluster-state.config` al nuevo subdirectorio y al eliminar un perfil se limpia su carpeta asociada.
+2. **Conexión secuencial al iniciar sesión (Evento 1 y Evento 2):**
+   - Cuando el usuario inicia sesión en `/login` y selecciona una conexión (por ejemplo `connection-01`), `JettraStorePlugin.selectConnectionForLogin(...)` lee su archivo local `conecction/<id>/cluster-state.config`, ubica primero al nodo `PRIMARY` y ordena secuencialmente los demás nodos declarados en dicho archivo.
+   - **Evento 1 (Failover secuencial y detección de clúster inaccesible):** si el `PRIMARY` registrado no responde, intenta conectarse secuencialmente con el siguiente nodo de `cluster-state.config` hasta encontrar uno disponible; si ninguno responde, `syncClusterStateOnLogin()` registra el error `"No hay conexión al clúster ..."` y `App.handleLoginPost` redirige a `/cluster?msg=no_cluster_connection` mostrando el banner de alerta correspondiente.
+   - **Evento 2 (Descarga autoritativa desde `PRIMARY`):** al conectarse a cualquier nodo disponible del clúster, resuelve el `PRIMARY` activo, descarga su `cluster-state.config` actualizado y lo guarda atómicamente en `conecction/<id>/cluster-state.config` antes de cargar los nodos y su estado en memoria/UI.
+3. **Actualización tras operaciones sobre nodos desde `JettraStoreExplorer`:**
+   - Al añadir (`addNode`), detener (`shutdownNode`), reiniciar (`startNode`) o expulsar (`removeNode`) un nodo, `validateAndDistributeClusterConfigBytes` envía el cambio al clúster (`PRIMARY` primero), lee de vuelta la configuración procesada por el `PRIMARY`, actualiza atómicamente `conecction/<id>/cluster-state.config` y notifica en tiempo real a `/cluster`, `/cluster-config`, `/api/cluster/status` y `/api/cluster/events`.
+4. **Eventos externos del clúster en tiempo real:**
+   - Ante eventos recibidos por `JettraClusterEventBus` (`handleClusterLiveEvent`), cambios de disponibilidad detectados por el monitor de latidos (`checkNodeRealReachability`) o cambios remotos de topología/failover (`syncTopologyFromPrimaryIfChanged`), `JettraStoreExplorer` actualiza inmediatamente `conecction/<id>/cluster-state.config` y refresca la interfaz web en tiempo real.
+5. **Exclusividad de nodos por conexión, barra global de conexión actual y cambio mediante combo sin cerrar sesión:**
+   - Tanto al iniciar sesión en `/login` como al cambiar de perfil de conexión, `JettraStorePlugin` limpia cualquier topología previa y carga **exclusivamente** los nodos pertenecientes a la conexión activa desde su `conecction/<id>/cluster-state.config` y el `PRIMARY` de ese clúster.
+   - Todas las páginas principales renderizadas con `StoreExplorerFluxTemplateView` (`/cluster`, `/databases`, `/status`, `/query`, `/connections`, `/cluster-config`, `/backups`, `/users`, `/police`, `/map`, `/real`, `/examples`, `/migrator`) muestran la conexión actual (`#active-connection-banner` y `#topbar-connection-name`) junto al combo `#global-connection-switcher` (`POST /connections/switch`), permitiendo conmutar de clúster en caliente sin cerrar la sesión.
+   - Al seleccionar otra conexión en el combo `Cambiar conexión`, pulsar el botón `Conectar` o `Guardar Perfil` / `Actualizar Conexión` en `/connections` o hacer clic en los botones de navegación **`Conexiones`** (`/connections`) y **`Usuarios`** (`/users`), se activa automáticamente un overlay con barra de progreso indeterminada (`#jettra-operation-progress-overlay`, `role="progressbar"`) para indicar al usuario que la operación está en curso.
+   - Cuando no existe ningún nodo activo en el clúster (`!hasAnyOnlineNode()`), las pestañas y enlaces de **`Nodos`** (`/cluster`), **`Mapa`** (`/map`), **`Grafo 3D`** (`/real`), **`Estatus`** (`/status`) y **`Backups`** (`/backups`) se deshabilitan (`flux-nav-disabled`, `flux-tab-disabled`, `disabled`, `aria-disabled="true"`), siguiendo exactamente el mismo comportamiento que `Bases de Datos`, `Ejemplos` y `Migrar PostgreSQL`, y se reactivan automáticamente al recuperar al menos un nodo en línea.
+
+

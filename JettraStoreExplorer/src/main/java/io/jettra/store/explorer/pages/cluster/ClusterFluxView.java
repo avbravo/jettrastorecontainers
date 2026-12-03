@@ -52,9 +52,16 @@ public class ClusterFluxView extends FluxView {
 
         // 1. Mensaje Flash si existe
         if (message != null && !message.isBlank()) {
-            Div flash = Div.of(Text.of("ℹ️ " + message));
+            String lower = message.toLowerCase();
+            boolean isErr = lower.contains("error") || lower.contains("no hay conexión")
+                    || lower.contains("denegado") || lower.contains("no se pudo")
+                    || lower.contains("no se puede") || message.contains("⚠️");
+            String bg = isErr ? "rgba(239, 68, 68, 0.16)" : "rgba(0, 212, 255, 0.15)";
+            String border = isErr ? "#ef4444" : "#00d4ff";
+            String fg = isErr ? "#f87171" : "#00d4ff";
+            Div flash = Div.of(Text.of((isErr ? "⚠️ " : "ℹ️ ") + message));
             flash.modifier(new Modifier()
-                    .style("background: rgba(0, 212, 255, 0.15); border: 1px solid #00d4ff; color: #00d4ff; padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1.25rem; font-weight: 600; font-size: 0.9rem;"));
+                    .style("background: " + bg + "; border: 1px solid " + border + "; color: " + fg + "; padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1.25rem; font-weight: 600; font-size: 0.9rem;"));
             rootChildren.add(flash);
         }
 

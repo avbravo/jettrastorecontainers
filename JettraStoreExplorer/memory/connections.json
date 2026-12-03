@@ -5,4 +5,25 @@
   "username" : "admin",
   "password" : "admin123",
   "default" : true
+}, {
+  "id" : "red-utp",
+  "name" : "red-utp",
+  "url" : "tcp://192.168.20.243:50001",
+  "username" : "admin",
+  "password" : "admin123",
+  "default" : false
+}, {
+  "id" : "red-falas",
+  "name" : "red-flas",
+  "url" : "tcp://192.189.63.53",
+  "username" : "admin",
+  "password" : "admin123",
+  "default" : false
+}, {
+  "id" : "ss",
+  "name" : "sf",
+  "url" : "tcp://185.623.46.80",
+  "username" : "admin",
+  "password" : "admin123",
+  "default" : false
 } ]

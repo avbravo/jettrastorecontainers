@@ -3269,3 +3269,25 @@ Cuando **JettraStoreShell** se conecta a un servidor o clúster remoto (`CONNECT
 2. **`SHOW BUCKETS`:** Incorpora la columna **`Páginas (.jettra)`** indicando por cada `Bucket` y motor la cantidad de páginas `.jettra` en disco (o `0 pág (JVM-RAM)` en modo volátil).
 3. **`DESCRIBE BUCKET <nombre>`:** Detalla el directorio físico del `Bucket` en disco (`Directorio`), la cantidad y tamaño de sus páginas `.jettra` y sus índices persistidos con conteo real de entradas.
 4. **Cobertura `JettraTestRunner`:** `BucketPageAndIndexShellTest` verifica los comandos `STATS`, `SHOW BUCKETS`, `DESCRIBE BUCKET` y `SHOW INDEXES` frente a un servidor `JettraStoreServer` en ejecución.
+
+---
+
+## Directorio por Conexión (`conecction/<id>/cluster-state.config`), Fallback Secuencial al Login y Sincronización en Tiempo Real (RF-73)
+
+1. **Aislamiento de estado por conexión (`conecction/<id>/cluster-state.config`):**
+   - Cada perfil de conexión guardado en **JettraStoreShell** (por ejemplo `conection-01`, `conection-02`) dispone de su propia carpeta independiente donde se persiste su `cluster-state.config`:
+     - `conecction/conection-01/cluster-state.config`
+     - `conecction/conection-02/cluster-state.config`
+   - La ruta raíz es configurable mediante la propiedad JVM `jettra.shell.connections.dir` o la variable de entorno `JETTRA_SHELL_CONNECTIONS_DIR` (por defecto `conecction`).
+   - Al guardar un perfil con `SAVE CONNECTION <nombre> <host:port[,host2:port2]> [usuario]` o `SAVE CONNECTION <nombre> <host> <puerto> [usuario]`, el directorio y archivo semilla de esa conexión se inicializan automáticamente; al ejecutar `REMOVE CONNECTION <nombre>`, se limpia también su carpeta de estado.
+
+2. **Selección de conexión al autenticarse (`LOGIN`) y resolución secuencial de nodos:**
+   - Al iniciar **JettraStoreShell** (menú de conexiones al arranque, `--node <id>`, `SELECT CONNECTION <id>` o `LOGIN <usuario> <password> <id>`):
+     1. Se lee `conecction/<id>/cluster-state.config`, se identifica primero el nodo con rol `PRIMARY` y se intenta la conexión hacia él.
+     2. **Evento 1 — Sin conexión / Fallback secuencial:** Si el nodo `PRIMARY` no responde, el shell recorre de forma secuencial los demás nodos declarados en el `cluster-state.config` de esa conexión hasta encontrar uno alcanzable. Si ninguno responde, muestra explícitamente el mensaje de error indicando que no hay conexión al clúster seleccionado (`No hay conexión al clúster '<id>'`).
+     3. **Evento 2 — Descarga en vivo desde el `PRIMARY`:** Si algún nodo del clúster responde, **JettraStoreShell** resuelve al `PRIMARY` activo, descarga su archivo autoritativo `cluster-state.config` y lo guarda atómicamente en `conecction/<id>/cluster-state.config`, dejando actualizada toda la topología y los estados de nodos (`RUNNING` / `STOPPED`) para el resto de operaciones (`show nodes`, `show cluster state`, operaciones sobre datos).
+
+3. **Actualización inmediata tras operaciones sobre nodos y eventos externos:**
+   - Las operaciones administrativas emitidas desde **JettraStoreShell** (`ADD NODE`, `STOP NODE`, `START NODE`, `REMOVE NODE`, `SYNC CLUSTER STATE`) envían la actualización al clúster y, tras ser procesada, vuelven a actualizar `conecction/<id>/cluster-state.config` y refrescan en tiempo real el anillo interno y el prompt/interfaz interactiva (`[CLUSTER SYNC - REALTIME]`).
+   - Los eventos externos en el clúster (`NODE_ONLINE`, `NODE_OFFLINE`, `NODE_STOPPED`, `LEADER_ELECTION`, `LEADER_PROMOTED`, `DATA_TRANSFER` sobre `cluster-state.config`) se reflejan en tiempo real mediante `handleClusterLiveEvent(...)` y el trabajador de sincronización en segundo plano (`startClusterStatusSyncWorker`), actualizando `conecction/<id>/cluster-state.config` y notificando inmediatamente en la consola interactiva.
+

@@ -7,11 +7,14 @@ import io.jettra.flux.widgets.Badge;
 import io.jettra.flux.widgets.Div;
 import io.jettra.flux.widgets.Form;
 import io.jettra.flux.widgets.Header;
+import io.jettra.flux.widgets.Link;
 import io.jettra.flux.widgets.RawScript;
 import io.jettra.flux.widgets.Text;
 import io.jettra.store.explorer.model.ConnectionProfile;
 import io.jettra.store.explorer.pages.template.FluxUi;
 import io.jettra.store.explorer.plugin.JettraStorePlugin;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -21,9 +24,15 @@ import java.util.List;
 public class ConnectionManagerFluxView extends FluxView {
 
     private final String message;
+    private final ConnectionProfile editingProfile;
 
     public ConnectionManagerFluxView(String message) {
+        this(message, null);
+    }
+
+    public ConnectionManagerFluxView(String message, ConnectionProfile editingProfile) {
         this.message = message;
+        this.editingProfile = editingProfile;
     }
 
     @Override
@@ -36,7 +45,9 @@ public class ConnectionManagerFluxView extends FluxView {
 
         // 1. Mensaje Flash
         if (message != null && !message.isBlank()) {
-            boolean isErr = message.toLowerCase().contains("error") || message.toLowerCase().contains("inválid");
+            String lower = message.toLowerCase();
+            boolean isErr = lower.contains("error") || lower.contains("inválid")
+                    || lower.contains("no se puede") || lower.contains("no encontrado");
             String border = isErr ? "#ef4444" : "#00d4ff";
             String bg = isErr ? "rgba(239, 68, 68, 0.15)" : "rgba(0, 212, 255, 0.15)";
             String fg = isErr ? "#f87171" : "#00d4ff";
@@ -49,9 +60,9 @@ public class ConnectionManagerFluxView extends FluxView {
         // 1.5 Panel Principal RF-32: Conexión Activa del Clúster (conecction.config / cluster.ip.nodes) + Estado en Vivo desde PRIMARY
         rootChildren.add(buildPrimaryConnectionCard(plugin));
 
-        // 2. Formulario para Crear / Actualizar Perfil de Conexión
-        Widget addProfileCard = buildAddProfileCard();
-        rootChildren.add(addProfileCard);
+        // 2. Formulario para Crear / Editar Perfil de Conexión
+        Widget profileFormCard = buildProfileFormCard(this.editingProfile);
+        rootChildren.add(profileFormCard);
 
         // 3. Grid de Perfiles de Conexión
         Header gridHeader = Header.of(3, "🔌 Perfiles de Conexión Configurados");
@@ -59,10 +70,13 @@ public class ConnectionManagerFluxView extends FluxView {
         rootChildren.add(gridHeader);
 
         List<Widget> cardList = new ArrayList<>();
+        boolean canDelete = profiles.size() > 1;
 
         for (ConnectionProfile cp : profiles) {
             boolean isActive = active != null && active.getId().equalsIgnoreCase(cp.getId());
-            String borderColor = isActive ? "#00d4ff" : "var(--border-subtle)";
+            boolean isEditing = editingProfile != null && editingProfile.getId() != null
+                    && editingProfile.getId().equalsIgnoreCase(cp.getId());
+            String borderColor = isEditing ? "#f59e0b" : (isActive ? "#00d4ff" : "var(--border-subtle)");
 
             Header title = Header.of(4, "🔌 " + cp.getName());
             title.modifier(new Modifier().style("margin: 0; font-size: 1.05rem; color: #ffd700;"));
@@ -90,7 +104,10 @@ public class ConnectionManagerFluxView extends FluxView {
             Widget urlRow = Div.of(Text.of("URL TCP / Cluster: "), FluxUi.coloredSpan(cp.getUrl(), "color: #00d4ff; font-family: monospace;"))
                     .modifier(new Modifier().style("font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.35rem;"));
             Widget userRow = Div.of(Text.of("Usuario: "), FluxUi.coloredSpan(cp.getUsername(), "color: var(--text-main); font-family: monospace;"))
-                    .modifier(new Modifier().style("font-size: 0.82rem; color: var(--text-muted); margin-bottom: 1rem;"));
+                    .modifier(new Modifier().style("font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.35rem;"));
+            String stateRelPath = "conecction/" + JettraStorePlugin.sanitizeConnectionDirName(cp.getId()) + "/cluster-state.config";
+            Widget stateDirRow = Div.of(Text.of("Estado local: "), FluxUi.coloredSpan(stateRelPath, "color: #a78bfa; font-family: monospace;"))
+                    .modifier(new Modifier().style("font-size: 0.78rem; color: var(--text-muted); margin-bottom: 1rem;"));
 
             List<Widget> btnForms = new ArrayList<>();
             Form connectForm = Form.of(
@@ -98,33 +115,46 @@ public class ConnectionManagerFluxView extends FluxView {
                     FluxUi.hidden("id", cp.getId()),
                     FluxUi.submitButton("⚡ Conectar", "app-btn-primary", "padding: 0.35rem 0.75rem; font-size: 0.8rem;")
             ).action("/connections").method("POST");
-            connectForm.modifier(new Modifier().style("display:inline;"));
+            connectForm.modifier(new Modifier()
+                    .cssClass("js-connection-connect-form")
+                    .attribute("data-connection-name", cp.getName())
+                    .attribute("onsubmit",
+                            "if(window.showJettraProgressBar){window.showJettraProgressBar('⏳ Conectando a "
+                                    + escapeJs(cp.getName())
+                                    + "...','Estableciendo conexión con el nodo PRIMARY y sincronizando cluster-state.config. Por favor espere...');}return true;")
+                    .style("display:inline;"));
             btnForms.add(connectForm);
+
+            String editHref = "/connections?edit=" + URLEncoder.encode(cp.getId(), StandardCharsets.UTF_8);
+            Link editLink = FluxUi.linkButton(editHref, "✏️ Editar", "app-btn-secondary",
+                    "padding: 0.35rem 0.75rem; font-size: 0.8rem; text-decoration: none; display: inline-flex; align-items: center;");
+            btnForms.add(editLink);
 
             if (!cp.isDefault()) {
                 Form defForm = Form.of(
                         FluxUi.hidden("action", "set_default"),
                         FluxUi.hidden("id", cp.getId()),
-                        FluxUi.submitButton("Fijar Default", "app-btn-secondary", "padding:0.35rem 0.75rem; font-size:0.8rem;")
+                        FluxUi.submitButton("★ Fijar Default", "app-btn-secondary", "padding:0.35rem 0.75rem; font-size:0.8rem;")
                 ).action("/connections").method("POST");
                 defForm.modifier(new Modifier().style("display:inline;"));
                 btnForms.add(defForm);
+            }
 
-                if (!isActive) {
-                    Form delForm = Form.of(
-                            FluxUi.hidden("action", "delete"),
-                            FluxUi.hidden("id", cp.getId()),
-                            FluxUi.submitButton("🗑️", "app-btn-danger", "padding:0.35rem 0.75rem; font-size:0.8rem;")
-                    ).action("/connections").method("POST");
-                    delForm.modifier(new Modifier().style("display:inline;").attribute("onsubmit", "return confirm('¿Eliminar perfil?');"));
-                    btnForms.add(delForm);
-                }
+            if (canDelete) {
+                Form delForm = Form.of(
+                        FluxUi.hidden("action", "delete"),
+                        FluxUi.hidden("id", cp.getId()),
+                        FluxUi.submitButton("🗑️ Eliminar", "app-btn-danger", "padding:0.35rem 0.75rem; font-size:0.8rem;")
+                ).action("/connections").method("POST");
+                delForm.modifier(new Modifier().style("display:inline;").attribute("onsubmit",
+                        "return confirm('¿Está seguro de eliminar la conexión \"" + escapeJs(cp.getName()) + "\"?');"));
+                btnForms.add(delForm);
             }
 
             Widget actionsRow = Div.of(btnForms.toArray(new Widget[0]))
-                    .modifier(new Modifier().style("display: flex; gap: 0.5rem; flex-wrap: wrap;"));
+                    .modifier(new Modifier().style("display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;"));
 
-            Div card = Div.of(headerRow, idRow, urlRow, userRow, actionsRow);
+            Div card = Div.of(headerRow, idRow, urlRow, userRow, stateDirRow, actionsRow);
             card.modifier(new Modifier().cssClass("ui-card").style("border: 2px solid " + borderColor + ";"));
             cardList.add(card);
         }
@@ -225,30 +255,86 @@ public class ConnectionManagerFluxView extends FluxView {
                                 .modifier(new Modifier().attribute("name", "action").attribute("value", "save_cluster_connection"))
                 ).modifier(new Modifier().style("display: flex; flex-wrap: wrap; gap: 0.5rem;"))
         ).action("/connections").method("POST");
-        connForm.modifier(new Modifier().style("display: flex; flex-wrap: wrap; gap: 0.85rem; align-items: flex-end;"));
+        connForm.modifier(new Modifier()
+                .cssClass("js-connection-connect-form")
+                .attribute("data-connection-name", "Conexión Principal del Clúster")
+                .attribute("onsubmit",
+                        "if(window.showJettraProgressBar){window.showJettraProgressBar('⏳ Conectando al clúster...','Verificando nodos semilla y sincronizando cluster-state.config. Por favor espere...');}return true;")
+                .style("display: flex; flex-wrap: wrap; gap: 0.85rem; align-items: flex-end;"));
 
         Div card = Div.of(header, metaRow, liveNodesBox, connForm);
         card.modifier(new Modifier().cssClass("ui-card").style("margin-bottom: 1.5rem; border: 1px solid rgba(0, 212, 255, 0.45); background: var(--bg-subtle);"));
         return card;
     }
 
-    private Widget buildAddProfileCard() {
-        Header header = Header.of(3, "➕ Registrar Perfil de Conexión a Clúster");
-        header.modifier(new Modifier().style("font-size: 1.15rem; color: var(--text-main); margin: 0 0 0.85rem 0;"));
+    private Widget buildProfileFormCard(ConnectionProfile editing) {
+        boolean isEdit = editing != null;
+        Header header = Header.of(3, isEdit
+                ? "✏️ Editar Perfil de Conexión (" + editing.getName() + ")"
+                : "➕ Registrar Perfil de Conexión a Clúster");
+        header.modifier(new Modifier().style("font-size: 1.15rem; color: " + (isEdit ? "#fbbf24" : "var(--text-main)") + "; margin: 0 0 0.85rem 0;"));
 
-        Form form = Form.of(
-                FluxUi.hidden("action", "save"),
-                FluxUi.fieldColumn("ID del Perfil", FluxUi.textInput("id", "", "conn_prod_cluster", true), "flex: 1.2; min-width: 140px;"),
-                FluxUi.fieldColumn("Nombre Descriptivo", FluxUi.textInput("name", "", "Producción Clúster Central", true), "flex: 1.5; min-width: 180px;"),
-                FluxUi.fieldColumn("URL JettraStore TCP / Raft", FluxUi.textInput("url", "", "tcp://127.0.0.1:8765,127.0.0.1:8766", true), "flex: 2; min-width: 200px;"),
-                FluxUi.fieldColumn("Usuario", FluxUi.textInput("username", "admin", "", true), "flex: 1; min-width: 120px;"),
-                FluxUi.fieldColumn("Contraseña", FluxUi.passwordInput("password", "", true).value("admin123"), "flex: 1; min-width: 120px;"),
-                Div.of(FluxUi.submitButton("➕ Guardar Perfil", "app-btn-primary", "height: 38px;"))
-        ).action("/connections").method("POST");
-        form.modifier(new Modifier().style("display: flex; flex-wrap: wrap; gap: 0.85rem; align-items: flex-end;"));
+        List<Widget> formChildren = new ArrayList<>();
+        formChildren.add(FluxUi.hidden("action", "save"));
+        if (isEdit) {
+            formChildren.add(FluxUi.hidden("originalId", editing.getId()));
+        }
+        formChildren.add(FluxUi.fieldColumn("ID del Perfil",
+                FluxUi.textInput("id", isEdit ? editing.getId() : "", "conn_prod_cluster", true),
+                "flex: 1.2; min-width: 140px;"));
+        formChildren.add(FluxUi.fieldColumn("Nombre Descriptivo",
+                FluxUi.textInput("name", isEdit ? editing.getName() : "", "Producción Clúster Central", true),
+                "flex: 1.5; min-width: 180px;"));
+        formChildren.add(FluxUi.fieldColumn("URL JettraStore TCP / Raft",
+                FluxUi.textInput("url", isEdit ? editing.getUrl() : "", "tcp://127.0.0.1:50001", true),
+                "flex: 2; min-width: 200px;"));
+        formChildren.add(FluxUi.fieldColumn("Usuario",
+                FluxUi.textInput("username", isEdit ? editing.getUsername() : "admin", "", true),
+                "flex: 1; min-width: 120px;"));
+        formChildren.add(FluxUi.fieldColumn("Contraseña",
+                isEdit
+                        ? FluxUi.passwordInput("password", "Dejar vacío para conservar", false)
+                        : FluxUi.passwordInput("password", "", true).value("admin123"),
+                "flex: 1; min-width: 120px;"));
+        formChildren.add(FluxUi.fieldColumn("Predeterminado",
+                FluxUi.dropdown("isDefault", List.of("NO", "SÍ"), (isEdit && editing.isDefault()) ? "SÍ" : "NO"),
+                "flex: 0.7; min-width: 100px;"));
 
+        List<Widget> actionButtons = new ArrayList<>();
+        actionButtons.add(FluxUi.submitButton(
+                isEdit ? "💾 Actualizar Conexión" : "➕ Guardar Perfil",
+                "app-btn-primary",
+                "height: 38px;"));
+        if (isEdit) {
+            actionButtons.add(FluxUi.linkButton("/connections", "Cancelar", "app-btn-secondary",
+                    "height: 38px; display: inline-flex; align-items: center; text-decoration: none;"));
+        }
+        formChildren.add(Div.of(actionButtons.toArray(new Widget[0]))
+                .modifier(new Modifier().style("display: flex; gap: 0.5rem; align-items: center;")));
+
+        String progressTitle = isEdit ? "⏳ Actualizando perfil de conexión..." : "⏳ Guardando perfil de conexión...";
+        String progressDetail = isEdit
+                ? "Actualizando el perfil, migrando conecction/<id>/cluster-state.config y sincronizando el clúster..."
+                : "Validando endpoints, creando carpeta conecction/<id>/cluster-state.config y guardando el perfil...";
+
+        Form form = Form.of(formChildren.toArray(new Widget[0])).action("/connections").method("POST");
+        form.modifier(new Modifier()
+                .cssClass("js-connection-profile-save-form js-progress-form")
+                .attribute("data-progress-title", progressTitle)
+                .attribute("data-progress-detail", progressDetail)
+                .attribute("onsubmit",
+                        "if(window.showJettraProgressBar){window.showJettraProgressBar('"
+                                + escapeJs(progressTitle) + "','" + escapeJs(progressDetail) + "');}return true;")
+                .style("display: flex; flex-wrap: wrap; gap: 0.85rem; align-items: flex-end;"));
+
+        String cardBorder = isEdit ? "border: 1px solid rgba(245, 158, 11, 0.6);" : "";
         Div card = Div.of(header, form);
-        card.modifier(new Modifier().cssClass("ui-card").style("margin-bottom: 2rem; background: var(--bg-subtle);"));
+        card.modifier(new Modifier().cssClass("ui-card").style("margin-bottom: 2rem; background: var(--bg-subtle); " + cardBorder));
         return card;
+    }
+
+    private static String escapeJs(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("'", "\\'").replace("\"", "\\\"");
     }
 }

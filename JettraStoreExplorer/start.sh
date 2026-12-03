@@ -41,8 +41,16 @@ if [ -n "${JETTRA_CLUSTER_STATE_CONFIG_DIR:-}" ]; then
     STATE_DIR_ARG="-Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR}"
 fi
 
+CONN_DIR_VAL="${JETTRA_EXPLORER_CONNECTIONS_DIR:-$SCRIPT_DIR/conecction}"
+CONN_FILE_VAL="${JETTRA_EXPLORER_CONNECTIONS_FILE:-$SCRIPT_DIR/memory/connections.json}"
+CLUSTER_NODES_FILE_VAL="${JETTRA_EXPLORER_CLUSTER_NODES_FILE:-$SCRIPT_DIR/memory/cluster_nodes.json}"
+mkdir -p "${CONN_DIR_VAL}" "$(dirname "${CONN_FILE_VAL}")"
+
 exec java ${JAVA_OPTS:-$JAVA_OPTS_DEFAULT} \
     -Dmicroprofile.config.file="${CONFIG_FILE}" \
     -Djettra.explorer.config.file="${CONFIG_FILE}" \
+    -Djettra.explorer.connections.dir="${CONN_DIR_VAL}" \
+    -Djettra.explorer.connections.file="${CONN_FILE_VAL}" \
+    -Djettra.explorer.cluster.nodes.file="${CLUSTER_NODES_FILE_VAL}" \
     ${STATE_DIR_ARG} \
     -jar "${JAR_FILE}" "$@"

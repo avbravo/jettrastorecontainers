@@ -1,22 +1,22 @@
 [ {
   "id" : "node-02",
   "name" : "node-02",
-  "role" : "FOLLOWER",
+  "role" : "SECONDARY",
   "host" : "127.0.0.1",
-  "port" : 8770,
+  "port" : 50002,
   "heapMaxMb" : 2048
 }, {
   "id" : "node-03",
-  "name" : "node-03-secondary",
+  "name" : "node-03",
   "role" : "SECONDARY",
   "host" : "127.0.0.1",
   "port" : 50003,
   "heapMaxMb" : 2048
 }, {
-  "id" : "node-04",
-  "name" : "node-04-secondary",
+  "id" : "alpha-n1",
+  "name" : "alpha-n1",
   "role" : "SECONDARY",
   "host" : "127.0.0.1",
-  "port" : 44571,
+  "port" : 8770,
   "heapMaxMb" : 2048
 } ]

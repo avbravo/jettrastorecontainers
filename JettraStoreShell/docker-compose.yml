@@ -28,18 +28,22 @@ services:
     mem_reservation: 512m
     cpus: ${JETTRA_SHELL_CPUS:-1.0}
     environment:
-      - MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties
-      - JETTRA_CONNECTION_CONFIG_DIR=/app/config
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state
+      - MICROPROFILE_CONFIG_FILE=${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}
+      - JETTRA_CONNECTION_CONFIG_DIR=${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}
+      - JETTRA_CLUSTER_STATE_CONFIG_DIR=${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}
+      - JETTRA_SHELL_CONNECTIONS_DIR=${JETTRA_SHELL_CONNECTIONS_DIR:-/app/conecction}
+      - JETTRA_SHELL_CONNECTIONS_FILE=${JETTRA_SHELL_CONNECTIONS_FILE:-/app/config/connections.properties}
+      - CLUSTER_MULTINODE_ACTIVE=${CLUSTER_MULTINODE_ACTIVE:-on}
       - CLUSTER_IP_NODES=${CLUSTER_IP_NODES:-127.0.0.1:50001}
       - JETTRA_HOST=${JETTRA_HOST:-127.0.0.1}
       - JETTRA_PORT=${JETTRA_PORT:-50001}
-      # - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m}
+      # - JAVA_OPTS=${JAVA_OPTS:--Xms48m -Xmx192m -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=96m -XX:+UseZGC}
       - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}
     volumes:
       - jettra_shell_data:/home/jettra/.jettra
       - jettra_shell_config:/app/config
       - jettra_shell_state:/app/cluster-state
+      - jettra_shell_conecction:/app/conecction
 
 volumes:
   jettra_shell_data:
@@ -50,4 +54,7 @@ volumes:
     driver: local
   jettra_shell_state:
     name: jettra_shell_state
+    driver: local
+  jettra_shell_conecction:
+    name: jettra_shell_conecction
     driver: local

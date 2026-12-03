@@ -27,6 +27,7 @@ public class JettraStoreShellTest {
     private static String prevClusterConfigProp;
     private static String prevHealthTimeoutProp;
     private static String prevNodesBaseDirProp;
+    private static String prevStateConfigDirProp;
     private static JettraClusterStateBackupManager.BackupHandle suiteStateBackup;
 
     private static int freePort() throws Exception {
@@ -49,6 +50,8 @@ public class JettraStoreShellTest {
         props.setProperty("jettra.network.grpc.port", String.valueOf(sharedGrpcPort));
         props.setProperty("jettra.network.rest.port", String.valueOf(sharedRestPort));
         props.setProperty("jettra.storage.path", tempTestStorageDir.toAbsolutePath().toString());
+        props.setProperty("jettra.cluster_state_config_dir",
+                tempTestStorageDir.resolve("cluster-state").toAbsolutePath().toString());
         props.setProperty("jettra.storage.mode", "JVM_RAM");
         props.setProperty("cluster.multinode.active", "off");
         props.setProperty("jettrapolice.active", "false");
@@ -64,6 +67,7 @@ public class JettraStoreShellTest {
         prevClusterConfigProp = System.getProperty("cluster.config.path");
         prevHealthTimeoutProp = System.getProperty("cluster.healthcheck.timeout.ms");
         prevNodesBaseDirProp = System.getProperty("jettra.nodes.base.dir");
+        prevStateConfigDirProp = System.getProperty("jettra.cluster_state_config_dir");
         JettraShellTestCleanup.cleanStorageDirectories();
         sharedGrpcPort = freePort();
         sharedRestPort = freePort();
@@ -71,6 +75,8 @@ public class JettraStoreShellTest {
         int g3 = freePort(), r3 = freePort();
         tempTestStorageDir = Files.createTempDirectory("jettra_shell_test_storage_");
         System.setProperty("jettra.nodes.base.dir", tempTestStorageDir.toAbsolutePath().toString());
+        System.setProperty("jettra.cluster_state_config_dir",
+                tempTestStorageDir.resolve("cluster-state").toAbsolutePath().toString());
         tempTestClusterConfig = tempTestStorageDir.resolve("cluster-test_db.config");
         Files.writeString(tempTestClusterConfig,
                 "cluster.name = jettra-shell-test\n"
@@ -145,6 +151,11 @@ public class JettraStoreShellTest {
         } else {
             System.setProperty("cluster.healthcheck.timeout.ms", prevHealthTimeoutProp);
         }
+        if (prevStateConfigDirProp == null) {
+            System.clearProperty("jettra.cluster_state_config_dir");
+        } else {
+            System.setProperty("jettra.cluster_state_config_dir", prevStateConfigDirProp);
+        }
         if (suiteStateBackup != null) {
             suiteStateBackup.close();
             suiteStateBackup = null;
@@ -154,15 +165,15 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe procesar connect, login, logout, save/remove/list connections")
     public void testConnectionLifecycleAndProfiles() {
-        JettraStoreShellApp shell = new JettraStoreShellApp(false);
+        try (JettraStoreShellApp shell = new JettraStoreShellApp(false)) {
 
         // 1. Estado inicial sin autenticación
         assertFalse(shell.isAuthenticated());
         String unauthBlocked = shell.executeCommand("SHOW DATABASES");
         assertTrue(unauthBlocked.contains("[AUTH REQUIRED]"));
 
-        // 2. Conexión y login explícito
-        String conn = shell.executeCommand("connect 127.0.0.1 50001");
+        // 2. Conexión y login explícito contra servidor aislado de pruebas
+        String conn = shell.executeCommand("connect 127.0.0.1 " + sharedGrpcPort);
         assertTrue(conn.contains("[CONNECTED]"));
 
         String login = shell.executeCommand("login admin admin-jettra");
@@ -201,6 +212,7 @@ public class JettraStoreShellTest {
         String relogin = shell.executeCommand("login admin admin-jettra");
         assertTrue(relogin.contains("[AUTH SUCCESS]"));
         assertTrue(shell.isAuthenticated());
+        }
     }
 
     @Test
@@ -208,8 +220,16 @@ public class JettraStoreShellTest {
     public void testStatusNodesAndLazyReference() throws Exception {
         java.nio.file.Path tempCluster = java.nio.file.Files.createTempFile("jettra_status_cluster_", ".config");
         java.nio.file.Path tempMp = java.nio.file.Files.createTempFile("jettra_status_mp_", ".properties");
+        java.nio.file.Path tempIsoDir = java.nio.file.Files.createTempDirectory("jettra_status_iso_");
+        java.nio.file.Path tempStateDir = tempIsoDir.resolve("cluster-state");
+        java.nio.file.Files.createDirectories(tempStateDir);
+        java.nio.file.Path tempConnDir = tempIsoDir.resolve("conecction");
+        java.nio.file.Path tempConnProps = tempIsoDir.resolve("connections.properties");
         String prevCluster = System.getProperty("cluster.config.path");
         String prevMp = System.getProperty("jettra.shell.config.file");
+        String prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
+        String prevConnDir = System.getProperty("jettra.shell.connections.dir");
+        String prevConnFile = System.getProperty("jettra.shell.connections.file");
         java.nio.file.Files.writeString(tempCluster,
                 "cluster.multinode.active=on\n"
                         + "cluster.node.1.id=node-01\ncluster.node.1.role=PRIMARY\ncluster.node.1.ip=127.0.0.1\ncluster.node.1.grpc.port=58101\ncluster.node.1.rest.port=63101\n"
@@ -217,10 +237,12 @@ public class JettraStoreShellTest {
                         + "cluster.node.3.id=node-03\ncluster.node.3.role=SECONDARY\ncluster.node.3.ip=127.0.0.1\ncluster.node.3.grpc.port=58103\ncluster.node.3.rest.port=63103\n");
         java.nio.file.Files.writeString(tempMp,
                 "cluster.ip.nodes=127.0.0.1:58101,127.0.0.1:58102,127.0.0.1:58103\n");
+        System.setProperty("jettra.cluster_state_config_dir", tempStateDir.toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.dir", tempConnDir.toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.file", tempConnProps.toAbsolutePath().toString());
         System.setProperty("cluster.config.path", tempCluster.toAbsolutePath().toString());
         System.setProperty("jettra.shell.config.file", tempMp.toAbsolutePath().toString());
-        try {
-        JettraStoreShellApp shell = new JettraStoreShellApp(true);
+        try (JettraStoreShellApp shell = new JettraStoreShellApp(true)) {
 
         // 1. Telemetría de recursos con status
         String status = shell.executeCommand("status");
@@ -279,8 +301,15 @@ public class JettraStoreShellTest {
             else System.setProperty("cluster.config.path", prevCluster);
             if (prevMp == null) System.clearProperty("jettra.shell.config.file");
             else System.setProperty("jettra.shell.config.file", prevMp);
+            if (prevStateDir == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateDir);
+            if (prevConnDir == null) System.clearProperty("jettra.shell.connections.dir");
+            else System.setProperty("jettra.shell.connections.dir", prevConnDir);
+            if (prevConnFile == null) System.clearProperty("jettra.shell.connections.file");
+            else System.setProperty("jettra.shell.connections.file", prevConnFile);
             java.nio.file.Files.deleteIfExists(tempCluster);
             java.nio.file.Files.deleteIfExists(tempMp);
+            JettraShellTestCleanup.deleteRecursively(tempIsoDir);
         }
     }
 
@@ -688,7 +717,7 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe procesar comandos interactivos de cálculo, agregación, finanzas, estadística y vectores")
     public void testShellCalcAggregationsStatsFinanceVector() {
-        try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra");
+        try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra");
                 JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
 
             // 1. Math
@@ -837,36 +866,39 @@ public class JettraStoreShellTest {
 
     @Test
     @DisplayName("Debe procesar cluster-distributed info, cluster-distributed <db> y cluster-distributed all")
-    public void testClusterDistributedCommands() {
-        JettraStoreShellApp shell = new JettraStoreShellApp(true);
-        shell.executeCommand("CREATE DATABASE dist_test_db");
+    public void testClusterDistributedCommands() throws Exception {
+        try (io.jettra.driver.JettraClient client = io.jettra.driver.JettraClient.connect(
+                "127.0.0.1", sharedGrpcPort, "admin", "admin-jettra");
+                JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
+            shell.executeCommand("CREATE DATABASE dist_test_db");
 
-        // 1. cluster-distributed info
-        String info = shell.executeCommand("cluster-distributed info");
-        assertTrue(info.contains("JETTRASTORE CLUSTER DATABASE DISTRIBUTION INFO"));
-        assertTrue(info.contains("Nodo ID"));
-        assertTrue(info.contains("node-01"));
+            // 1. cluster-distributed info
+            String info = shell.executeCommand("cluster-distributed info");
+            assertTrue(info.contains("JETTRASTORE CLUSTER DATABASE DISTRIBUTION INFO"));
+            assertTrue(info.contains("Nodo ID"));
+            assertTrue(info.contains("node-01"));
 
-        // 2. cluster-distributed <nombre-bd>
-        String distDb = shell.executeCommand("cluster-distributed dist_test_db");
-        assertTrue(distDb.contains("[CLUSTER-DISTRIBUTED]"));
-        assertTrue(distDb.contains("dist_test_db"));
+            // 2. cluster-distributed <nombre-bd>
+            String distDb = shell.executeCommand("cluster-distributed dist_test_db");
+            assertTrue(distDb.contains("[CLUSTER-DISTRIBUTED]"));
+            assertTrue(distDb.contains("dist_test_db"));
 
-        // 3. cluster-distributed con tags '<' y '>'
-        String distDbTags = shell.executeCommand("cluster-distributed <dist_test_db>");
-        assertTrue(distDbTags.contains("[CLUSTER-DISTRIBUTED]"));
+            // 3. cluster-distributed con tags '<' y '>'
+            String distDbTags = shell.executeCommand("cluster-distributed <dist_test_db>");
+            assertTrue(distDbTags.contains("[CLUSTER-DISTRIBUTED]"));
 
-        // 4. cluster-distributed all y <all>
-        String distAll = shell.executeCommand("cluster-distributed all");
-        assertTrue(distAll.contains("[CLUSTER-DISTRIBUTED <ALL>]"));
+            // 4. cluster-distributed all y <all>
+            String distAll = shell.executeCommand("cluster-distributed all");
+            assertTrue(distAll.contains("[CLUSTER-DISTRIBUTED <ALL>]"));
 
-        String distAllTags = shell.executeCommand("cluster-distributed <all>");
-        assertTrue(distAllTags.contains("[CLUSTER-DISTRIBUTED <ALL>]"));
+            String distAllTags = shell.executeCommand("cluster-distributed <all>");
+            assertTrue(distAllTags.contains("[CLUSTER-DISTRIBUTED <ALL>]"));
 
-        // 5. Autocompletado de cluster-distributed
-        var compl = shell.autocomplete("cluster-distributed ");
-        assertTrue(compl.contains("cluster-distributed all"));
-        assertTrue(compl.contains("cluster-distributed info"));
+            // 5. Autocompletado de cluster-distributed
+            var compl = shell.autocomplete("cluster-distributed ");
+            assertTrue(compl.contains("cluster-distributed all"));
+            assertTrue(compl.contains("cluster-distributed info"));
+        }
     }
 
     @Test
@@ -904,25 +936,26 @@ public class JettraStoreShellTest {
     @Test
     @DisplayName("Debe ejecutar comando 'cluster live' y mostrar flujo de eventos en tiempo real")
     public void testClusterLiveCommand() {
-        JettraStoreShellApp shell = new JettraStoreShellApp(false);
-        shell.executeCommand("connect 127.0.0.1 50001");
-        shell.executeCommand("login admin admin-jettra");
+        try (JettraStoreShellApp shell = new JettraStoreShellApp(false)) {
+            shell.executeCommand("connect 127.0.0.1 " + sharedGrpcPort);
+            shell.executeCommand("login admin admin-jettra");
 
-        // Publicar un evento de prueba en el bus
-        io.jettra.store.cluster.JettraClusterEventBus.getInstance().publish(
-                io.jettra.store.cluster.ClusterLiveEvent.TYPE_DOCUMENT_REPLICATED,
-                "node-01", "node-02", "Replicando factura fac_100 a nodo 2", "db=ventas");
+            // Publicar un evento de prueba en el bus
+            io.jettra.store.cluster.JettraClusterEventBus.getInstance().publish(
+                    io.jettra.store.cluster.ClusterLiveEvent.TYPE_DOCUMENT_REPLICATED,
+                    "node-01", "node-02", "Replicando factura fac_100 a nodo 2", "db=ventas");
 
-        String out = shell.executeCommand("cluster live");
-        assertTrue(out.contains("JETTRASTORE CLUSTER LIVE EVENT STREAM"));
-        assertTrue(out.contains("DOCUMENT_REPLICATED"));
-        assertTrue(out.contains("Replicando factura fac_100 a nodo 2"));
+            String out = shell.executeCommand("cluster live");
+            assertTrue(out.contains("JETTRASTORE CLUSTER LIVE EVENT STREAM"));
+            assertTrue(out.contains("DOCUMENT_REPLICATED"));
+            assertTrue(out.contains("Replicando factura fac_100 a nodo 2"));
 
-        String outLimit = shell.executeCommand("cluster live 5");
-        assertTrue(outLimit.contains("JETTRASTORE CLUSTER LIVE EVENT STREAM"));
+            String outLimit = shell.executeCommand("cluster live 5");
+            assertTrue(outLimit.contains("JETTRASTORE CLUSTER LIVE EVENT STREAM"));
 
-        String menu = shell.executeCommand("menu");
-        assertTrue(menu.contains("[9] Flujo de Eventos en Tiempo Real (cluster live)"));
+            String menu = shell.executeCommand("menu");
+            assertTrue(menu.contains("[9] Flujo de Eventos en Tiempo Real (cluster live)"));
+        }
     }
 
     @Test
@@ -1064,9 +1097,20 @@ public class JettraStoreShellTest {
     public void testMicroprofileClusterNodesLoadAndPersist() throws Exception {
         java.nio.file.Path tempMp = java.nio.file.Files.createTempFile("jettra_shell_mp_", ".properties");
         java.nio.file.Path tempCluster = java.nio.file.Files.createTempFile("jettra_shell_cluster_", ".config");
+        java.nio.file.Path tempIsoDir = java.nio.file.Files.createTempDirectory("jettra_mp_iso_");
+        java.nio.file.Path tempStateDir = tempIsoDir.resolve("cluster-state");
+        java.nio.file.Files.createDirectories(tempStateDir);
+        java.nio.file.Path tempConnDir = tempIsoDir.resolve("conecction");
+        java.nio.file.Path tempConnProps = tempIsoDir.resolve("connections.properties");
         String prevCfg = System.getProperty("jettra.shell.config.file");
         String prevCluster = System.getProperty("cluster.config.path");
+        String prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
+        String prevConnDir = System.getProperty("jettra.shell.connections.dir");
+        String prevConnFile = System.getProperty("jettra.shell.connections.file");
         try {
+            System.setProperty("jettra.cluster_state_config_dir", tempStateDir.toAbsolutePath().toString());
+            System.setProperty("jettra.shell.connections.dir", tempConnDir.toAbsolutePath().toString());
+            System.setProperty("jettra.shell.connections.file", tempConnProps.toAbsolutePath().toString());
             java.nio.file.Files.writeString(tempCluster,
                     "cluster.multinode.active=on\n"
                             + "cluster.node.1.id=node-01\ncluster.node.1.role=PRIMARY\ncluster.node.1.ip=127.0.0.1\ncluster.node.1.grpc.port=55001\ncluster.node.1.rest.port=65001\n"
@@ -1078,8 +1122,8 @@ public class JettraStoreShellTest {
                     java.nio.charset.StandardCharsets.UTF_8);
             System.setProperty("jettra.shell.config.file", tempMp.toAbsolutePath().toString());
 
-            try (JettraClient client = JettraClient.connect("127.0.0.1", 55001, "admin", "admin-jettra")) {
-                JettraStoreShellApp shell = new JettraStoreShellApp(client);
+            try (JettraClient client = JettraClient.connect("127.0.0.1", 55001, "admin", "admin-jettra");
+                    JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
 
                 // 1. Verificar carga inicial desde cluster.ip.nodes sin requerir cluster.nodes=
                 String menuBefore = shell.getConnectionsMenuDisplay();
@@ -1123,8 +1167,15 @@ public class JettraStoreShellTest {
             } else {
                 System.setProperty("cluster.config.path", prevCluster);
             }
+            if (prevStateDir == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateDir);
+            if (prevConnDir == null) System.clearProperty("jettra.shell.connections.dir");
+            else System.setProperty("jettra.shell.connections.dir", prevConnDir);
+            if (prevConnFile == null) System.clearProperty("jettra.shell.connections.file");
+            else System.setProperty("jettra.shell.connections.file", prevConnFile);
             java.nio.file.Files.deleteIfExists(tempCluster);
             java.nio.file.Files.deleteIfExists(tempMp);
+            JettraShellTestCleanup.deleteRecursively(tempIsoDir);
         }
     }
 
@@ -1135,16 +1186,17 @@ public class JettraStoreShellTest {
         String prevCfg = System.getProperty("jettra.shell.config.file");
         String prevCluster = System.getProperty("cluster.config.path");
         try {
+            int pClosed = freePort();
             java.nio.file.Files.writeString(tempMp,
-                    "# Shell Test Config\napp.title=JettraStore Shell\ncluster.ip.nodes=127.0.0.1:50001\n",
+                    "# Shell Test Config\napp.title=JettraStore Shell\ncluster.ip.nodes=127.0.0.1:" + pClosed + "\n",
                     java.nio.charset.StandardCharsets.UTF_8);
             java.nio.file.Files.writeString(tempCluster,
-                    "cluster.name = test-cluster\ncluster.node.1.id = node-01\ncluster.node.1.role = PRIMARY\ncluster.node.1.ip = 127.0.0.1\ncluster.node.1.grpc.port = 50001\ncluster.node.1.rest.port = 8081\n",
+                    "cluster.name = test-cluster\ncluster.node.1.id = node-01\ncluster.node.1.role = PRIMARY\ncluster.node.1.ip = 127.0.0.1\ncluster.node.1.grpc.port = " + pClosed + "\ncluster.node.1.rest.port = 8081\n",
                     java.nio.charset.StandardCharsets.UTF_8);
             System.setProperty("jettra.shell.config.file", tempMp.toAbsolutePath().toString());
             System.setProperty("cluster.config.path", tempCluster.toAbsolutePath().toString());
 
-            try (JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra");
+            try (JettraClient client = JettraClient.connect("127.0.0.1", pClosed, "admin", "admin-jettra");
                  JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
 
                 // CLUSTER ADD-NODE -> RF-32 persiste en cluster-state.config sin sobrescribir cluster.config estático
@@ -1188,6 +1240,23 @@ public class JettraStoreShellTest {
     @DisplayName("Debe listar en SHOW DATABASES las bases almacenadas en el nodo PRIMARY sin instalar bases arbitrarias")
     public void testShowDatabasesFromPrimaryWithoutArbitraryInstall() throws Exception {
         java.nio.file.Path tempStorage = java.nio.file.Files.createTempDirectory("jettra_shell_primary_dbs_");
+        java.nio.file.Path tempMetaDir = java.nio.file.Files.createTempDirectory("jettra_shell_primary_meta_");
+        java.nio.file.Path tempStateDir = tempMetaDir.resolve("cluster-state");
+        java.nio.file.Files.createDirectories(tempStateDir);
+        java.nio.file.Path tempConnDir = tempMetaDir.resolve("conecction");
+        java.nio.file.Path tempConnProps = tempMetaDir.resolve("connections.properties");
+        String prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
+        String prevStoragePath = System.getProperty("jettra.storage.path");
+        String prevConnDir = System.getProperty("jettra.shell.connections.dir");
+        String prevConnFile = System.getProperty("jettra.shell.connections.file");
+        String prevClusterPath = System.getProperty("cluster.config.path");
+        String prevShellCfg = System.getProperty("jettra.shell.config.file");
+        System.clearProperty("cluster.config.path");
+        System.clearProperty("jettra.shell.config.file");
+        System.setProperty("jettra.storage.path", tempStorage.toAbsolutePath().toString());
+        System.setProperty("jettra.cluster_state_config_dir", tempStateDir.toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.dir", tempConnDir.toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.file", tempConnProps.toAbsolutePath().toString());
         int grpcPort = freePort();
         int restPort = freePort();
         java.util.Properties props = new java.util.Properties();
@@ -1197,6 +1266,7 @@ public class JettraStoreShellTest {
         props.setProperty("jettra.network.rest.port", String.valueOf(restPort));
         props.setProperty("jettra.network.grpc.port", String.valueOf(grpcPort));
         props.setProperty("jettra.storage.path", tempStorage.toAbsolutePath().toString());
+        props.setProperty("jettra.cluster_state_config_dir", tempStateDir.toAbsolutePath().toString());
         props.setProperty("jettra.storage.mode", "JVM_RAM");
         props.setProperty("cluster.multinode.active", "on");
         props.setProperty("jettrapolice.active", "false");
@@ -1208,12 +1278,12 @@ public class JettraStoreShellTest {
             try (JettraStoreShellApp shell = new JettraStoreShellApp(false)) {
                 shell.executeCommand("connect 127.0.0.1 " + grpcPort);
                 String loginOut = shell.executeCommand("login admin admin-jettra");
-                assertTrue(loginOut.contains("[AUTH SUCCESS]"));
+                assertTrue(loginOut.contains("[AUTH SUCCESS]"), "loginOut: " + loginOut);
 
                 String emptyShow = shell.executeCommand("SHOW DATABASES");
-                assertFalse(emptyShow.contains("default_db"));
-                assertFalse(emptyShow.contains("example_factura_db"));
-                assertTrue(emptyShow.contains("Total: 0 base(s) de datos almacenadas en el nodo PRIMARY"));
+                assertFalse(emptyShow.contains("default_db"), "emptyShow: " + emptyShow);
+                assertFalse(emptyShow.contains("example_factura_db"), "emptyShow: " + emptyShow);
+                assertTrue(emptyShow.contains("Total: 0 base(s) de datos almacenadas en el nodo PRIMARY"), "emptyShow: " + emptyShow);
 
                 // 2. Crear bases de datos en el nodo PRIMARY y verificar que SHOW DATABASES las
                 // lista desde el PRIMARY
@@ -1221,14 +1291,27 @@ public class JettraStoreShellTest {
                 primaryServer.getOrCreateDatabase("inventario_primary_test_db");
 
                 String populatedShow = shell.executeCommand("SHOW DATABASES");
-                assertTrue(populatedShow.contains("ventas_primary_test_db"));
-                assertTrue(populatedShow.contains("inventario_primary_test_db"));
-                assertFalse(populatedShow.contains("default_db"));
-                assertTrue(populatedShow.contains("Total: 2 base(s) de datos almacenadas en el nodo PRIMARY"));
+                assertTrue(populatedShow.contains("ventas_primary_test_db"), "populatedShow: " + populatedShow);
+                assertTrue(populatedShow.contains("inventario_primary_test_db"), "populatedShow: " + populatedShow);
+                assertFalse(populatedShow.contains("default_db"), "populatedShow: " + populatedShow);
+                assertTrue(populatedShow.contains("Total: 2 base(s) de datos almacenadas en el nodo PRIMARY"), "populatedShow: " + populatedShow);
             }
         } finally {
             primaryServer.stop();
+            if (prevClusterPath == null) System.clearProperty("cluster.config.path");
+            else System.setProperty("cluster.config.path", prevClusterPath);
+            if (prevShellCfg == null) System.clearProperty("jettra.shell.config.file");
+            else System.setProperty("jettra.shell.config.file", prevShellCfg);
+            if (prevStateDir == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateDir);
+            if (prevStoragePath == null) System.clearProperty("jettra.storage.path");
+            else System.setProperty("jettra.storage.path", prevStoragePath);
+            if (prevConnDir == null) System.clearProperty("jettra.shell.connections.dir");
+            else System.setProperty("jettra.shell.connections.dir", prevConnDir);
+            if (prevConnFile == null) System.clearProperty("jettra.shell.connections.file");
+            else System.setProperty("jettra.shell.connections.file", prevConnFile);
             JettraShellTestCleanup.deleteRecursively(tempStorage);
+            JettraShellTestCleanup.deleteRecursively(tempMetaDir);
             if (sharedTestServer != null) {
                 try {
                     sharedTestServer.stop();
@@ -1508,9 +1591,8 @@ public class JettraStoreShellTest {
         Path isolatedHistoryFile = Files.createTempFile("jettra_jline_rf52_hist_", ".txt");
         try (org.jline.terminal.Terminal terminal = org.jline.terminal.TerminalBuilder.builder()
                 .dumb(true).build();
-             JettraClient client = JettraClient.connect("127.0.0.1", 50001, "admin", "admin-jettra")) {
-
-            JettraStoreShellApp shell = new JettraStoreShellApp(client);
+             JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra");
+             JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
             org.jline.reader.LineReader lineReader = org.jline.reader.LineReaderBuilder.builder()
                     .terminal(terminal)
                     .variable(org.jline.reader.LineReader.HISTORY_FILE, isolatedHistoryFile)

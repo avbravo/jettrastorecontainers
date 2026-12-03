@@ -93,6 +93,8 @@ public class ClusterStateShellTest {
         String prevStateProp = System.getProperty("jettra.cluster_state_config_dir");
         String prevClusterProp = System.getProperty("cluster.config.path");
         String prevShellCfgProp = System.getProperty("jettra.shell.config.file");
+        String prevConnDirProp = System.getProperty("jettra.shell.connections.dir");
+        String prevConnFileProp = System.getProperty("jettra.shell.connections.file");
 
         int g1 = freePort(), r1 = freePort();
         int g2 = freePort(), r2 = freePort();
@@ -119,6 +121,8 @@ public class ClusterStateShellTest {
             System.clearProperty("cluster.config.path");
             System.setProperty("jettra.cluster_state_config_dir", shellState.toAbsolutePath().toString());
             System.setProperty("jettra.shell.config.file", shellMp.toAbsolutePath().toString());
+            System.setProperty("jettra.shell.connections.dir", tmp.resolve("conecction").toAbsolutePath().toString());
+            System.setProperty("jettra.shell.connections.file", tmp.resolve("connections.properties").toAbsolutePath().toString());
 
             n1 = new JettraStoreServer(new JettraStoreConfig(nodeProps("node-01", "PRIMARY", g1, r1, tmp.resolve("d1"), state1), seedProps, new Properties()));
             n1.setClusterStateFilePath(state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
@@ -140,8 +144,8 @@ public class ClusterStateShellTest {
                     .credentials("admin", "admin-jettra")
                     .role("admin")
                     .build();
-            try (JettraClient client = JettraClient.connect(clientCfg)) {
-                JettraStoreShellApp shell = new JettraStoreShellApp(client);
+            try (JettraClient client = JettraClient.connect(clientCfg);
+                    JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
 
                 String showState1 = shell.executeCommand("SHOW CLUSTER STATE");
                 JettraAssert.assertTrue(showState1.contains("node-01") && showState1.contains("node-02"),
@@ -183,6 +187,10 @@ public class ClusterStateShellTest {
             else System.setProperty("cluster.config.path", prevClusterProp);
             if (prevShellCfgProp == null) System.clearProperty("jettra.shell.config.file");
             else System.setProperty("jettra.shell.config.file", prevShellCfgProp);
+            if (prevConnDirProp == null) System.clearProperty("jettra.shell.connections.dir");
+            else System.setProperty("jettra.shell.connections.dir", prevConnDirProp);
+            if (prevConnFileProp == null) System.clearProperty("jettra.shell.connections.file");
+            else System.setProperty("jettra.shell.connections.file", prevConnFileProp);
             deleteDir(tmp);
         }
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 2000));

@@ -484,6 +484,7 @@ public class App {
         // 7. Gestor de Conexiones (/connections)
         server.get("/connections", (req, resp) -> handleConnectionsGet(req, resp, server));
         server.post("/connections", (req, resp) -> handleConnectionsPost(req, resp));
+        server.post("/connections/switch", (req, resp) -> handleConnectionSwitchPost(req, resp));
 
         // 8. Seguridad y Usuarios (/users)
         server.get("/users", (req, resp) -> handleUsersGet(req, resp, server));
@@ -556,7 +557,13 @@ public class App {
             clearSession(resp);
         }
         String error = req.getQueryParam("error");
-        Widget view = new LoginFluxView(error);
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        ConnectionProfile active = plugin.getActiveConnection();
+        String selectedConnId = req.getQueryParam("connectionId");
+        if (selectedConnId == null || selectedConnId.isBlank()) {
+            selectedConnId = active != null ? active.getId() : null;
+        }
+        Widget view = new LoginFluxView(error, plugin.getConnectionProfiles(), selectedConnId);
         resp.header("Cache-Control", "no-store, no-cache, must-revalidate");
         resp.header("Pragma", "no-cache");
         resp.html(RENDERER.render(view, "Acceso de Seguridad - JettraStore Explorer"));
@@ -566,10 +573,13 @@ public class App {
         Map<String, String> form = parseFormBody(req.getBodyAsString());
         String user = form.get("username");
         String pass = form.get("password");
+        String connectionId = form.get("connectionId");
         if (user == null || user.isBlank())
             user = req.getQueryParam("username");
         if (pass == null || pass.isBlank())
             pass = req.getQueryParam("password");
+        if (connectionId == null || connectionId.isBlank())
+            connectionId = req.getQueryParam("connectionId");
 
         if (user == null || user.isBlank() || pass == null || pass.isBlank()) {
             redirect(resp, "/login?error=empty_fields");
@@ -581,12 +591,21 @@ public class App {
         if (auth.isPresent()) {
             setSession(resp, auth.get().getUsername());
             resp.header("Cache-Control", "no-store, no-cache, must-revalidate");
+            plugin.selectConnectionForLogin(connectionId);
             boolean clusterSynced = plugin.syncClusterStateOnLogin();
-            plugin.logPoliceIncident("Security Patrol", "Inicio de sesión concedido para '" + user + "'", "OK",
+            ConnectionProfile activeConn = plugin.getActiveConnection();
+            String connDesc = activeConn != null ? (activeConn.getName() + " [" + activeConn.getUrl() + "]") : "clúster";
+            plugin.logPoliceIncident("Security Patrol",
+                    "Inicio de sesión concedido para '" + user + "' conectado a " + connDesc,
+                    clusterSynced ? "OK" : "WARN",
                     clusterSynced
-                            ? "Sesión WEB activa (cluster-state.config sincronizado en tiempo real)"
-                            : "Sesión WEB activa");
-            redirect(resp, "/cluster");
+                            ? "Sesión WEB activa (cluster-state.config descargado del PRIMARY en tiempo real)"
+                            : "Sesión WEB activa (sin conexión al clúster seleccionado)");
+            if (!clusterSynced && !plugin.hasAnyOnlineNode()) {
+                redirect(resp, "/cluster?msg=no_cluster_connection");
+            } else {
+                redirect(resp, "/cluster");
+            }
         } else {
             plugin.logPoliceIncident("Security Patrol", "Fallo de credenciales para usuario '" + user + "'", "WARN",
                     "Acceso denegado");
@@ -659,7 +678,12 @@ public class App {
             clusterMsg = "Verificación de encendido y reconexión del nodo ejecutada.";
         else if ("nodes_checked".equals(msg))
             clusterMsg = "Conectividad TCP y latencia de nodos del clúster verificadas en tiempo real.";
-        else
+        else if ("no_cluster_connection".equals(msg)) {
+            String err = plugin.getLastConnectionSyncError();
+            clusterMsg = (err != null && !err.isBlank())
+                    ? err
+                    : "No hay conexión al clúster seleccionado. Ninguno de los nodos configurados responde.";
+        } else
             clusterMsg = msg;
 
         Widget content = new ClusterFluxView(clusterMsg);
@@ -1531,26 +1555,38 @@ public class App {
     private static void handleConnectionsGet(HttpRequest req, HttpResponse resp, JettraServer server) {
         if (!requireAuth(req, resp))
             return;
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
         String msg = req.getQueryParam("msg");
+        String editId = req.getQueryParam("edit");
+        ConnectionProfile editingProfile = (editId != null && !editId.isBlank())
+                ? plugin.findConnectionProfile(editId)
+                : null;
         String messageText = null;
         if ("connected".equals(msg))
-            messageText = "Conectado al perfil en caliente.";
+            messageText = "Conectado al perfil y sincronizado con cluster-state.config del nodo PRIMARY.";
         else if ("default_set".equals(msg))
             messageText = "Perfil establecido como predeterminado.";
         else if ("deleted".equals(msg))
             messageText = "Perfil de conexión eliminado.";
-        else if ("saved".equals(msg))
-            messageText = "Perfil guardado exitosamente.";
+        else if ("cannot_delete_last".equals(msg)) {
+            String err = plugin.getLastConnectionSyncError();
+            messageText = (err != null && !err.isBlank())
+                    ? err
+                    : "No se puede eliminar la única conexión configurada.";
+        } else if ("saved".equals(msg))
+            messageText = "Perfil de conexión guardado exitosamente.";
+        else if ("updated".equals(msg))
+            messageText = "Perfil de conexión actualizado exitosamente.";
         else if ("saved_conn".equals(msg))
             messageText = "Conexión guardada atómicamente en conecction.config y sincronizada con cluster-state.config del PRIMARY.";
         else if ("tested_conn".equals(msg))
             messageText = "Conexión aplicada en vivo y sincronizada desde cluster-state.config del PRIMARY.";
         else if ("conn_error".equals(msg)) {
-            String err = JettraStorePlugin.getInstance().getLastConnectionSyncError();
+            String err = plugin.getLastConnectionSyncError();
             messageText = "Error de conexión: " + (err != null && !err.isBlank() ? err : "Dirección host:port inválida.");
         }
 
-        Widget content = new ConnectionManagerFluxView(messageText);
+        Widget content = new ConnectionManagerFluxView(messageText, editingProfile);
         renderTemplate(resp, server, getLoggedUser(req), "Gestión de Conexiones a Clúster", "connections", content);
     }
 
@@ -1574,8 +1610,13 @@ public class App {
             return;
         } else if ("connect".equalsIgnoreCase(action)) {
             String id = form.get("id");
-            if (id != null)
-                plugin.connectProfile(id);
+            if (id != null) {
+                var res = plugin.connectProfile(id);
+                if (!res.success()) {
+                    redirect(resp, "/connections?msg=conn_error");
+                    return;
+                }
+            }
             redirect(resp, "/connections?msg=connected");
             return;
         } else if ("set_default".equalsIgnoreCase(action)) {
@@ -1586,21 +1627,75 @@ public class App {
             return;
         } else if ("delete".equalsIgnoreCase(action)) {
             String id = form.get("id");
-            if (id != null)
-                plugin.deleteProfile(id);
-            redirect(resp, "/connections?msg=deleted");
+            boolean ok = id != null && plugin.deleteProfile(id);
+            redirect(resp, ok ? "/connections?msg=deleted" : "/connections?msg=cannot_delete_last");
             return;
         } else if ("save".equalsIgnoreCase(action)) {
+            String originalId = form.get("originalId");
             String id = form.get("id");
             String name = form.get("name");
             String url = form.get("url");
             String username = form.get("username");
             String password = form.get("password");
-            plugin.saveOrUpdateProfile(new ConnectionProfile(id, name, url, username, password, false));
-            redirect(resp, "/connections?msg=saved");
+            String defaultFlag = form.get("isDefault");
+            boolean makeDefault = "SÍ".equalsIgnoreCase(defaultFlag) || "SI".equalsIgnoreCase(defaultFlag)
+                    || "true".equalsIgnoreCase(defaultFlag);
+            String effectiveUrl = url != null ? url.trim() : "";
+            try {
+                String normalizedEps = JettraStorePlugin.normalizeEndpointsFromUrl(effectiveUrl);
+                if (!effectiveUrl.toLowerCase(Locale.ROOT).startsWith("tcp://")
+                        && !effectiveUrl.toLowerCase(Locale.ROOT).startsWith("jettra://")) {
+                    effectiveUrl = "tcp://" + normalizedEps;
+                }
+            } catch (IllegalArgumentException ex) {
+                plugin.setLastConnectionSyncError(ex.getMessage());
+                redirect(resp, "/connections?msg=conn_error");
+                return;
+            }
+            boolean isEdit = originalId != null && !originalId.isBlank();
+            plugin.saveOrUpdateProfile(new ConnectionProfile(id, name, effectiveUrl, username, password, makeDefault),
+                    originalId);
+            redirect(resp, isEdit ? "/connections?msg=updated" : "/connections?msg=saved");
             return;
         }
         redirect(resp, "/connections");
+    }
+
+    private static void handleConnectionSwitchPost(HttpRequest req, HttpResponse resp) {
+        if (!requireAuth(req, resp)) {
+            return;
+        }
+        Map<String, String> form = parseFormBody(req.getBodyAsString());
+        String connectionId = firstNonBlank(form.get("connectionId"), req.getQueryParam("connectionId"));
+        String redirectTo = firstNonBlank(form.get("redirectTo"), req.getQueryParam("redirectTo"));
+        String safeTarget = sanitizeInSessionRedirectPath(redirectTo);
+
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        if (connectionId != null && !connectionId.isBlank()) {
+            var res = plugin.connectProfile(connectionId.trim());
+            if (!res.success() || (!res.primaryResolved() && !plugin.hasAnyOnlineNode())) {
+                String fallbackOfflinePage = "/connections".equals(safeTarget)
+                        ? "/connections?msg=conn_error"
+                        : "/cluster?msg=no_cluster_connection";
+                redirect(resp, fallbackOfflinePage);
+                return;
+            }
+        }
+        redirect(resp, safeTarget);
+    }
+
+    private static String sanitizeInSessionRedirectPath(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return "/cluster";
+        }
+        String trimmed = rawPath.trim();
+        int qIdx = trimmed.indexOf('?');
+        String basePath = qIdx >= 0 ? trimmed.substring(0, qIdx) : trimmed;
+        if (!basePath.startsWith("/") || basePath.startsWith("//") || basePath.startsWith("/login")
+                || basePath.startsWith("/api/") || basePath.equals("/connections/switch")) {
+            return "/cluster";
+        }
+        return basePath;
     }
 
     // --- Usuarios y Seguridad ---
@@ -1958,6 +2053,10 @@ public class App {
 
         var connState = plugin.getClusterConnectionState();
         var latestSnap = plugin.getLatestPrimaryClusterStatus();
+        ConnectionProfile activeProfile = plugin.getActiveConnection();
+        String activeConnId = activeProfile != null && activeProfile.getId() != null ? activeProfile.getId() : "";
+        String activeConnName = activeProfile != null && activeProfile.getName() != null ? activeProfile.getName() : "Local Clúster";
+        String activeConnUrl = activeProfile != null && activeProfile.getUrl() != null ? activeProfile.getUrl() : "";
         String activeSeeds = connState != null ? connState.clusterIpNodes() : "127.0.0.1:50001";
         String connSource = (connState != null && connState.loadedFromConnectionFile())
                 ? "conecction.config"
@@ -1969,6 +2068,9 @@ public class App {
         json.append("{");
         json.append("\"executionEnvironment\":\"")
                 .append(escapeJson(plugin.getLifecycleManager().detectExecutionEnvironment())).append("\",");
+        json.append("\"activeConnectionId\":\"").append(escapeJson(activeConnId)).append("\",");
+        json.append("\"activeConnectionName\":\"").append(escapeJson(activeConnName)).append("\",");
+        json.append("\"activeConnectionUrl\":\"").append(escapeJson(activeConnUrl)).append("\",");
         json.append("\"activeClusterIpNodes\":\"").append(escapeJson(activeSeeds)).append("\",");
         json.append("\"connectionConfigSource\":\"").append(escapeJson(connSource)).append("\",");
         json.append("\"clusterStatusVersion\":").append(clusterStatusVersion).append(",");

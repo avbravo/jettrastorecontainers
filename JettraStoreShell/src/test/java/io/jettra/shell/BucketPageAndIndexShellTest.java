@@ -103,25 +103,26 @@ public class BucketPageAndIndexShellTest {
                     client.insertDocument("pos_rf59_db", "Tickets", "T-1", Map.of("cajero", "Ana"));
                     client.insertDocument("pos_rf59_db", "Tickets", "T-2", Map.of("cajero", "Luis"));
 
-                    JettraStoreShellApp shell = new JettraStoreShellApp(client);
-                    shell.executeCommand("USE pos_rf59_db");
+                    try (JettraStoreShellApp shell = new JettraStoreShellApp(client)) {
+                        shell.executeCommand("USE pos_rf59_db");
 
-                    String statsOut = shell.executeCommand("STATS");
-                    JettraAssert.assertTrue(statsOut.contains("Modo Almacenamiento: OFF-HEAP"), statsOut);
-                    JettraAssert.assertTrue(statsOut.contains("Páginas .jettra:"), statsOut);
-                    JettraAssert.assertTrue(statsOut.contains("Tickets (2)"), statsOut);
+                        String statsOut = shell.executeCommand("STATS");
+                        JettraAssert.assertTrue(statsOut.contains("Modo Almacenamiento: OFF-HEAP"), statsOut);
+                        JettraAssert.assertTrue(statsOut.contains("Páginas .jettra:"), statsOut);
+                        JettraAssert.assertTrue(statsOut.contains("Tickets (2)"), statsOut);
 
-                    String bucketsOut = shell.executeCommand("SHOW BUCKETS");
-                    JettraAssert.assertTrue(bucketsOut.contains("Páginas (.jettra)"), bucketsOut);
-                    JettraAssert.assertTrue(bucketsOut.contains("1 pág"), bucketsOut);
+                        String bucketsOut = shell.executeCommand("SHOW BUCKETS");
+                        JettraAssert.assertTrue(bucketsOut.contains("Páginas (.jettra)"), bucketsOut);
+                        JettraAssert.assertTrue(bucketsOut.contains("1 pág"), bucketsOut);
 
-                    String descOut = shell.executeCommand("DESCRIBE BUCKET Tickets");
-                    JettraAssert.assertTrue(descOut.contains("Páginas .jettra: 1"), descOut);
-                    JettraAssert.assertTrue(descOut.contains("Directorio:"), descOut);
+                        String descOut = shell.executeCommand("DESCRIBE BUCKET Tickets");
+                        JettraAssert.assertTrue(descOut.contains("Páginas .jettra: 1"), descOut);
+                        JettraAssert.assertTrue(descOut.contains("Directorio:"), descOut);
 
-                    String idxOut = shell.executeCommand("SHOW INDEXES");
-                    JettraAssert.assertTrue(idxOut.contains("idx_tkt_num"), idxOut);
-                    JettraAssert.assertTrue(idxOut.contains("AUTO_INCREMENT") || idxOut.contains("2"), idxOut);
+                        String idxOut = shell.executeCommand("SHOW INDEXES");
+                        JettraAssert.assertTrue(idxOut.contains("idx_tkt_num"), idxOut);
+                        JettraAssert.assertTrue(idxOut.contains("AUTO_INCREMENT") || idxOut.contains("2"), idxOut);
+                    }
                 }
             } finally {
                 server.stop();
