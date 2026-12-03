@@ -345,12 +345,13 @@ public final class JettraStoreServer implements AutoCloseable {
                     config.getGrpcPort(), e.getMessage());
             }
 
-            this.replicationClient = new JettraClusterReplicationClient(config.getNodeId(), ringEngine.getPeers());
+            this.replicationClient = new JettraClusterReplicationClient(config.getNodeId(), ringEngine.getPeers(), config);
             this.replicationClient.setPeerRecoveryListener(recoveredPeer -> {
                 System.out.printf("[JettraStoreServer] 🟢 Nodo '%s' se ha reiniciado tras parada. Replicando estado y bases de datos desde PRIMARY...%n",
                     recoveredPeer.getId());
                 Thread.ofVirtual().name("jettra-peer-recovery-" + recoveredPeer.getId()).start(() -> {
-                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) { return; }
+                    if (stopping || !recoveredPeer.isOnline()) return;
                     if (config.getNodeRole() == ClusterNode.Role.PRIMARY) {
                         byte[] refreshed = JettraConfigValidator.updateNodeStatusInStateFile(
                             resolveClusterStateFile(), recoveredPeer.getId(), "RUNNING", config.getNodeId());
@@ -358,7 +359,9 @@ public final class JettraStoreServer implements AutoCloseable {
                             replicationClient.broadcastClusterConfigSync(refreshed);
                         }
                     }
-                    distributeAllDatabasesToPeer(recoveredPeer);
+                    if (!stopping && recoveredPeer.isOnline()) {
+                        distributeAllDatabasesToPeer(recoveredPeer);
+                    }
                 });
             });
 
@@ -369,9 +372,11 @@ public final class JettraStoreServer implements AutoCloseable {
                 startHeartbeatLoop();
             } else {
                 // Si es SECONDARY, sincronizar primero cluster-state.config con el PRIMARY activo (merge seguro sin sobreescrituras)
-                // y luego sincronizar catálogo y datos iniciales con el PRIMARY
+                // y luego realizar catch-up incremental (si existe checkpoint) o sincronización completa inicial con el PRIMARY
                 boolean configSynced = syncClusterConfigWithActivePrimary();
-                boolean synced = synchronizeFromPrimary();
+                boolean synced = (transportServer != null && transportServer.getLastAppliedSeq() > 0)
+                    ? catchUpFromPrimary()
+                    : synchronizeFromPrimary();
                 if (!configSynced || !synced) {
                     // Si el primario no estaba listo de inmediato, reintentar en segundo plano hasta completar la sincronización
                     this.secondarySyncRetryThread = Thread.ofVirtual().name("jettra-secondary-sync-retry").start(() -> {
@@ -1049,7 +1054,9 @@ public final class JettraStoreServer implements AutoCloseable {
                 + "\"timestamp\":" + System.currentTimeMillis() + ","
                 + "\"databases\":" + dbsJson + ","
                 + "\"activeProcesses\":" + procsJson + ","
-                + "\"recentEvents\":" + evJson
+                + "\"recentEvents\":" + evJson + ","
+                + "\"replication\":" + (replicationClient != null ? replicationClient.buildReplicationMetricsJson() : "null") + ","
+                + "\"replicationReceiver\":" + (transportServer != null ? transportServer.buildReceiverMetricsJson() : "null")
                 + "}";
     }
 
@@ -1228,7 +1235,7 @@ public final class JettraStoreServer implements AutoCloseable {
 
     public synchronized JettraClusterReplicationClient getOrCreateReplicationClient() {
         if (replicationClient == null && config.isClusterMultinodeActive()) {
-            replicationClient = new JettraClusterReplicationClient(config.getNodeId(), ringEngine.getPeers());
+            replicationClient = new JettraClusterReplicationClient(config.getNodeId(), ringEngine.getPeers(), config);
             replicationClient.setPeerRecoveryListener(recoveredPeer -> {
                 System.out.printf("[JettraStoreServer] 🟢 Nodo '%s' se ha reiniciado tras parada. Replicando estado y bases de datos desde PRIMARY...%n",
                     recoveredPeer.getId());
@@ -1534,9 +1541,22 @@ public final class JettraStoreServer implements AutoCloseable {
             }
         }
         if (config.getNodeId().equalsIgnoreCase(newLeaderId)) {
+            long appliedSeq = transportServer != null ? transportServer.getLastAppliedSeq() : 0L;
+            if (replicationClient != null) {
+                replicationClient.advanceTermAndSequence(newTerm, appliedSeq);
+            }
+            if (transportServer != null) {
+                transportServer.advanceTermAndCheckpoint(newTerm, appliedSeq);
+            }
             promoteSelfUsingClusterStateFile(null);
             startHeartbeatLoop();
         } else {
+            if (transportServer != null) {
+                transportServer.advanceTermAndCheckpoint(newTerm, transportServer.getLastAppliedSeq());
+            }
+            if (replicationClient != null) {
+                replicationClient.advanceTermAndSequence(newTerm, replicationClient.getCurrentLogIndex());
+            }
             config.setNodeRole(ClusterNode.Role.SECONDARY);
             lastLeaderHeartbeatTime = System.currentTimeMillis();
         }
@@ -1769,9 +1789,15 @@ public final class JettraStoreServer implements AutoCloseable {
                 startHeartbeatLoop();
 
                 JettraClusterReplicationClient activeReplClient = getOrCreateReplicationClient();
-                long newTerm = (activeReplClient != null) ? activeReplClient.getCurrentTerm() + 1 : 2;
+                long localAppliedSeq = transportServer != null ? transportServer.getLastAppliedSeq() : 0L;
+                long localTransportTerm = transportServer != null ? transportServer.getCurrentTerm() : 1L;
+                long baseTerm = Math.max(localTransportTerm, activeReplClient != null ? activeReplClient.getCurrentTerm() : 1L);
+                long newTerm = baseTerm + 1;
+                if (transportServer != null) {
+                    transportServer.advanceTermAndCheckpoint(newTerm, localAppliedSeq);
+                }
                 if (activeReplClient != null) {
-                    activeReplClient.incrementTerm();
+                    activeReplClient.advanceTermAndSequence(newTerm, localAppliedSeq);
                     final long promoteTerm = newTerm;
                     Thread.ofVirtual().name("jettra-failover-promote-" + config.getNodeId()).start(() -> {
                         try {
@@ -1832,7 +1858,7 @@ public final class JettraStoreServer implements AutoCloseable {
             this.replicationClient = getOrCreateReplicationClient();
         }
         if (replicationClient == null && ringEngine != null) {
-            this.replicationClient = new JettraClusterReplicationClient(config.getNodeId(), ringEngine.getPeers());
+            this.replicationClient = new JettraClusterReplicationClient(config.getNodeId(), ringEngine.getPeers(), config);
         }
         if (replicationClient == null || ringEngine == null) {
             return false;
@@ -2356,8 +2382,97 @@ public final class JettraStoreServer implements AutoCloseable {
         return new ArrayList<>(set);
     }
 
+    /**
+     * Resincronización incremental (catch-up) desde el PRIMARY usando {@code lastAppliedSeq} (RF-66).
+     * Si el desfase supera la ventana de log del PRIMARY, realiza fallback automático a snapshot completo
+     * ({@link #synchronizeFromPrimary()}) sin corromper páginas activas.
+     */
+    public synchronized boolean catchUpFromPrimary() {
+        JettraClusterReplicationClient client = getOrCreateReplicationClient();
+        if (client == null || ringEngine == null) {
+            return false;
+        }
+        ClusterNode primaryPeer = null;
+        for (ClusterNode peer : ringEngine.getPeers()) {
+            if (peer.getRole() == ClusterNode.Role.PRIMARY) {
+                primaryPeer = peer;
+                break;
+            }
+        }
+        if (primaryPeer == null) {
+            primaryPeer = ringEngine.getPeer("node-01");
+        }
+        if (primaryPeer == null && !ringEngine.getPeers().isEmpty()) {
+            primaryPeer = ringEngine.getPeers().get(0);
+        }
+        if (primaryPeer == null) {
+            return false;
+        }
+
+        long fromSeq = transportServer != null ? transportServer.getLastAppliedSeq() : 0L;
+        int batchLimit = Math.max(64, config.getReplicationBatchMaxSize() * 4);
+        int totalApplied = 0;
+        setSyncState("SYNCING");
+        System.out.printf("[JettraStoreServer] 🔄 [CATCHUP] Iniciando resincronización incremental en '%s' desde seq=%d contra PRIMARY '%s' (%s:%d)...%n",
+            config.getNodeId(), fromSeq, primaryPeer.getId(), primaryPeer.getIp(), primaryPeer.getPort());
+
+        while (!stopping) {
+            JettraClusterReplicationClient.CatchUpResponse resp =
+                client.requestCatchUp(primaryPeer.getIp(), primaryPeer.getPort(), fromSeq, batchLimit);
+            if (resp == null) {
+                return false;
+            }
+            if (resp.snapshotRequired()) {
+                System.out.printf("[JettraStoreServer] 📸 [CATCHUP] Desfase de '%s' supera ventana del PRIMARY (latestSeq=%d). Ejecutando snapshot consistente...%n",
+                    config.getNodeId(), resp.latestSeq());
+                boolean snapOk = synchronizeFromPrimary();
+                if (snapOk && transportServer != null) {
+                    transportServer.advanceTermAndCheckpoint(resp.term(), resp.latestSeq());
+                }
+                return snapOk;
+            }
+            if (resp.entries().isEmpty()) {
+                if (transportServer != null) {
+                    transportServer.advanceTermAndCheckpoint(resp.term(), Math.max(fromSeq, resp.latestSeq()));
+                }
+                setSyncState("SYNCED");
+                recordSyncProcess("Catch-up completed", primaryPeer.getId(),
+                    "Resincronización incremental completada (+" + totalApplied + " ops, seq=" + fromSeq + ")", 100);
+                System.out.printf("[JettraStoreServer] ✅ [CATCHUP] Nodo '%s' sincronizado incrementalmente (+%d ops, lastAppliedSeq=%d).%n",
+                    config.getNodeId(), totalApplied, fromSeq);
+                return true;
+            }
+            try {
+                if (transportServer != null) {
+                    totalApplied += transportServer.applyCatchUpEntries(resp.entries());
+                    fromSeq = transportServer.getLastAppliedSeq();
+                } else {
+                    fromSeq = resp.entries().get(resp.entries().size() - 1).logIndex();
+                    totalApplied += resp.entries().size();
+                }
+            } catch (Exception ex) {
+                System.err.printf("[JettraStoreServer] ❌ Error aplicando lote de catch-up en '%s': %s%n",
+                    config.getNodeId(), ex.getMessage());
+                return false;
+            }
+            if (fromSeq >= resp.latestSeq()) {
+                setSyncState("SYNCED");
+                recordSyncProcess("Catch-up completed", primaryPeer.getId(),
+                    "Resincronización incremental completada (+" + totalApplied + " ops, seq=" + fromSeq + ")", 100);
+                System.out.printf("[JettraStoreServer] ✅ [CATCHUP] Nodo '%s' alcanzó al PRIMARY (+%d ops, lastAppliedSeq=%d).%n",
+                    config.getNodeId(), totalApplied, fromSeq);
+                return true;
+            }
+        }
+        return false;
+    }
+
     public JettraClusterReplicationClient getReplicationClient() {
         return replicationClient;
+    }
+
+    public JettraClusterTransportServer getTransportServer() {
+        return transportServer;
     }
 
     public static void main(String[] args) throws IOException {

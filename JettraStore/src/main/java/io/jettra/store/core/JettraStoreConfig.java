@@ -58,6 +58,29 @@ public final class JettraStoreConfig {
     private final int queryMaxLimit;
     private final int queryPageSize;
 
+    // Configuración RF-66: Optimización de Replicación PRIMARY -> SECONDARY
+    private final int replicationBatchMaxSize;
+    private final int replicationBatchMaxBytes;
+    private final long replicationBatchFlushMs;
+    private final int replicationMaxInflightBatches;
+    private final int replicationQueueCapacity;
+    private final boolean replicationCompressionEnabled;
+    private final int replicationCompressionThresholdBytes;
+    private final io.jettra.store.cluster.ReplicationDurabilityMode replicationDurabilityMode;
+    private final int replicationLogWindowSize;
+    private final int replicationCheckpointInterval;
+    private final String replicationAuthSecret;
+    private final boolean replicationTlsEnabled;
+    private final String replicationTlsKeystorePath;
+    private final String replicationTlsKeystorePassword;
+    private final String replicationTlsTruststorePath;
+    private final String replicationTlsTruststorePassword;
+    private final boolean replicationTlsClientAuth;
+    private final long replicationBackoffInitialMs;
+    private final long replicationBackoffMaxMs;
+    private final int replicationCircuitFailureThreshold;
+    private final long replicationCircuitOpenMs;
+
     public static String getPropOrEnv(Properties props, String sysProp, String envVar, String defaultVal) {
         return getPropOrEnv(props, new String[]{sysProp}, new String[]{envVar}, defaultVal);
     }
@@ -362,6 +385,50 @@ public final class JettraStoreConfig {
         this.queryMaxLimit = Integer.parseInt(props.getProperty("jettra.query.max.limit", "5000"));
         this.queryPageSize = Integer.parseInt(props.getProperty("jettra.query.pagesize", "50"));
 
+        // RF-66: Parámetros de replicación PRIMARY -> SECONDARY
+        this.replicationBatchMaxSize = Math.max(1, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.batch.max.size", "JETTRA_REPLICATION_BATCH_MAX_SIZE", "64")));
+        this.replicationBatchMaxBytes = Math.max(1024, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.batch.max.bytes", "JETTRA_REPLICATION_BATCH_MAX_BYTES", "524288")));
+        this.replicationBatchFlushMs = Math.max(1L, Long.parseLong(getPropOrEnv(
+            props, "jettra.replication.batch.flush.ms", "JETTRA_REPLICATION_BATCH_FLUSH_MS", "10")));
+        this.replicationMaxInflightBatches = Math.max(1, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.max.inflight.batches", "JETTRA_REPLICATION_MAX_INFLIGHT_BATCHES", "8")));
+        this.replicationQueueCapacity = Math.max(16, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.queue.capacity", "JETTRA_REPLICATION_QUEUE_CAPACITY", "4096")));
+        this.replicationCompressionEnabled = Boolean.parseBoolean(getPropOrEnv(
+            props, "jettra.replication.compression.enabled", "JETTRA_REPLICATION_COMPRESSION_ENABLED", "true"));
+        this.replicationCompressionThresholdBytes = Math.max(256, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.compression.threshold.bytes", "JETTRA_REPLICATION_COMPRESSION_THRESHOLD_BYTES", "4096")));
+        this.replicationDurabilityMode = io.jettra.store.cluster.ReplicationDurabilityMode.fromString(getPropOrEnv(
+            props, "jettra.replication.durability.mode", "JETTRA_REPLICATION_DURABILITY_MODE", "LOCAL_PERSIST"));
+        this.replicationLogWindowSize = Math.max(64, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.log.window.size", "JETTRA_REPLICATION_LOG_WINDOW_SIZE", "10000")));
+        this.replicationCheckpointInterval = Math.max(1, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.checkpoint.interval", "JETTRA_REPLICATION_CHECKPOINT_INTERVAL", "100")));
+        this.replicationAuthSecret = getPropOrEnv(
+            props, "jettra.replication.auth.secret", "JETTRA_REPLICATION_AUTH_SECRET", "");
+        this.replicationTlsEnabled = Boolean.parseBoolean(getPropOrEnv(
+            props, "jettra.replication.tls.enabled", "JETTRA_REPLICATION_TLS_ENABLED", "false"));
+        this.replicationTlsKeystorePath = getPropOrEnv(
+            props, "jettra.replication.tls.keystore.path", "JETTRA_REPLICATION_TLS_KEYSTORE_PATH", "");
+        this.replicationTlsKeystorePassword = getPropOrEnv(
+            props, "jettra.replication.tls.keystore.password", "JETTRA_REPLICATION_TLS_KEYSTORE_PASSWORD", "");
+        this.replicationTlsTruststorePath = getPropOrEnv(
+            props, "jettra.replication.tls.truststore.path", "JETTRA_REPLICATION_TLS_TRUSTSTORE_PATH", "");
+        this.replicationTlsTruststorePassword = getPropOrEnv(
+            props, "jettra.replication.tls.truststore.password", "JETTRA_REPLICATION_TLS_TRUSTSTORE_PASSWORD", "");
+        this.replicationTlsClientAuth = Boolean.parseBoolean(getPropOrEnv(
+            props, "jettra.replication.tls.client.auth", "JETTRA_REPLICATION_TLS_CLIENT_AUTH", "false"));
+        this.replicationBackoffInitialMs = Math.max(5L, Long.parseLong(getPropOrEnv(
+            props, "jettra.replication.backoff.initial.ms", "JETTRA_REPLICATION_BACKOFF_INITIAL_MS", "50")));
+        this.replicationBackoffMaxMs = Math.max(this.replicationBackoffInitialMs, Long.parseLong(getPropOrEnv(
+            props, "jettra.replication.backoff.max.ms", "JETTRA_REPLICATION_BACKOFF_MAX_MS", "5000")));
+        this.replicationCircuitFailureThreshold = Math.max(1, Integer.parseInt(getPropOrEnv(
+            props, "jettra.replication.circuit.failure.threshold", "JETTRA_REPLICATION_CIRCUIT_FAILURE_THRESHOLD", "5")));
+        this.replicationCircuitOpenMs = Math.max(100L, Long.parseLong(getPropOrEnv(
+            props, "jettra.replication.circuit.open.ms", "JETTRA_REPLICATION_CIRCUIT_OPEN_MS", "3000")));
+
         // Resolver pares del clúster con IPs y puertos configurados
         List<ClusterNode> peersList = new ArrayList<>();
         boolean hasExplicitPeersEnv = (this.clusterPeers != null && !this.clusterPeers.isBlank());
@@ -476,6 +543,29 @@ public final class JettraStoreConfig {
     public int getQueryDefaultLimit() { return queryDefaultLimit; }
     public int getQueryMaxLimit() { return queryMaxLimit; }
     public int getQueryPageSize() { return queryPageSize; }
+
+    // RF-66: Getters de configuración de replicación PRIMARY -> SECONDARY
+    public int getReplicationBatchMaxSize() { return replicationBatchMaxSize; }
+    public int getReplicationBatchMaxBytes() { return replicationBatchMaxBytes; }
+    public long getReplicationBatchFlushMs() { return replicationBatchFlushMs; }
+    public int getReplicationMaxInflightBatches() { return replicationMaxInflightBatches; }
+    public int getReplicationQueueCapacity() { return replicationQueueCapacity; }
+    public boolean isReplicationCompressionEnabled() { return replicationCompressionEnabled; }
+    public int getReplicationCompressionThresholdBytes() { return replicationCompressionThresholdBytes; }
+    public io.jettra.store.cluster.ReplicationDurabilityMode getReplicationDurabilityMode() { return replicationDurabilityMode; }
+    public int getReplicationLogWindowSize() { return replicationLogWindowSize; }
+    public int getReplicationCheckpointInterval() { return replicationCheckpointInterval; }
+    public String getReplicationAuthSecret() { return replicationAuthSecret; }
+    public boolean isReplicationTlsEnabled() { return replicationTlsEnabled; }
+    public String getReplicationTlsKeystorePath() { return replicationTlsKeystorePath; }
+    public String getReplicationTlsKeystorePassword() { return replicationTlsKeystorePassword; }
+    public String getReplicationTlsTruststorePath() { return replicationTlsTruststorePath; }
+    public String getReplicationTlsTruststorePassword() { return replicationTlsTruststorePassword; }
+    public boolean isReplicationTlsClientAuth() { return replicationTlsClientAuth; }
+    public long getReplicationBackoffInitialMs() { return replicationBackoffInitialMs; }
+    public long getReplicationBackoffMaxMs() { return replicationBackoffMaxMs; }
+    public int getReplicationCircuitFailureThreshold() { return replicationCircuitFailureThreshold; }
+    public long getReplicationCircuitOpenMs() { return replicationCircuitOpenMs; }
 
     public boolean isClusterMultinodeActive() { return clusterMultinodeActive; }
     public String getClusterMultinodeActive() { return clusterMultinodeActive ? "on" : "off"; }

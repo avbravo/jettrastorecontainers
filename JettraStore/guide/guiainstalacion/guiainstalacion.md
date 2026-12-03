@@ -637,6 +637,33 @@ Iniciar un nodo
 docker compose stop
 
 
+## Ver la base de datos en la imagen de Docker
+
+Ejecute el comando
+
+```bash
+docker ps -a
+```
+
+Ahora ingrese en la imagen
+
+```bash
+docker exec -it <id-imagen> sh
+
+```
+
+Ingrese al directorio /jettra
+
+```bash
+cd \
+cd jettra\data
+ls
+
+```
+
+
+
+
 
 ## Copiar directorios mediante ssh
 

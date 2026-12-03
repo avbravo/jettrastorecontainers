@@ -2,24 +2,28 @@ package io.jettra.store.cluster;
 
 import io.jettra.store.JettraStoreServer;
 import io.jettra.store.core.JettraDatabase;
+import io.jettra.store.core.JettraStoreConfig;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
-import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Servidor de transporte de clúster de alto rendimiento basado en Java 25 Virtual Threads.
@@ -39,9 +43,131 @@ public final class JettraClusterTransportServer implements AutoCloseable {
     private ExecutorService virtualThreadExecutor;
     private volatile Thread listenerThread;
 
+    // RF-66: Estado de secuencia monotónica, fencing de término, durabilidad, checkpoint y métricas de recepción
+    private final Object sequenceLock = new Object();
+    private final AtomicLong currentTerm = new AtomicLong(1L);
+    private final AtomicLong lastAppliedSeq = new AtomicLong(0L);
+    private final AtomicLong opsSinceCheckpoint = new AtomicLong(0L);
+    private final AtomicLong totalAppliedOps = new AtomicLong(0L);
+    private final AtomicLong totalAppliedBatches = new AtomicLong(0L);
+    private final AtomicLong corruptFramesRejected = new AtomicLong(0L);
+    private final AtomicLong authFailuresRejected = new AtomicLong(0L);
+    private final AtomicLong staleWritesRejected = new AtomicLong(0L);
+    private final AtomicLong outOfOrderFramesRejected = new AtomicLong(0L);
+    private final AtomicLong duplicateFramesIgnored = new AtomicLong(0L);
+    private volatile long artificialDelayMs = 0L;
+
     public JettraClusterTransportServer(int port, JettraStoreServer server) {
         this.port = port;
         this.server = server;
+    }
+
+    public long getCurrentTerm() { return currentTerm.get(); }
+    public long getLastAppliedSeq() { return lastAppliedSeq.get(); }
+    public long getCorruptFramesRejected() { return corruptFramesRejected.get(); }
+    public long getAuthFailuresRejected() { return authFailuresRejected.get(); }
+    public long getStaleWritesRejected() { return staleWritesRejected.get(); }
+    public long getOutOfOrderFramesRejected() { return outOfOrderFramesRejected.get(); }
+    public long getDuplicateFramesIgnored() { return duplicateFramesIgnored.get(); }
+    public long getTotalAppliedOps() { return totalAppliedOps.get(); }
+    public long getTotalAppliedBatches() { return totalAppliedBatches.get(); }
+
+    public void setArtificialDelayMs(long delayMs) {
+        this.artificialDelayMs = Math.max(0L, delayMs);
+    }
+
+    public void advanceTermAndCheckpoint(long newTerm, long seq) {
+        synchronized (sequenceLock) {
+            if (newTerm > currentTerm.get()) {
+                currentTerm.set(newTerm);
+            }
+            if (seq > lastAppliedSeq.get()) {
+                lastAppliedSeq.set(seq);
+            }
+            persistCheckpointAtomically();
+        }
+    }
+
+    private JettraStoreConfig getConfig() {
+        return server != null ? server.getConfig() : null;
+    }
+
+    private byte[] resolveAuthSecret() {
+        return ReplicationChannelSecurity.resolveAuthSecretBytes(getConfig());
+    }
+
+    private ReplicationDurabilityMode resolveDurabilityMode() {
+        JettraStoreConfig cfg = getConfig();
+        return cfg != null ? cfg.getReplicationDurabilityMode() : ReplicationDurabilityMode.LOCAL_PERSIST;
+    }
+
+    private int resolveCheckpointInterval() {
+        JettraStoreConfig cfg = getConfig();
+        return cfg != null ? cfg.getReplicationCheckpointInterval() : 100;
+    }
+
+    private Path resolveCheckpointFile() {
+        JettraStoreConfig cfg = getConfig();
+        if (cfg == null || cfg.getStoragePath() == null || cfg.getStoragePath().isBlank()) {
+            return null;
+        }
+        return Path.of(cfg.getStoragePath(), "replication_checkpoint.properties");
+    }
+
+    private void loadCheckpointIfExists() {
+        Path cpFile = resolveCheckpointFile();
+        if (cpFile == null || !Files.exists(cpFile)) return;
+        try (var is = Files.newInputStream(cpFile)) {
+            Properties props = new Properties();
+            props.load(is);
+            long savedTerm = Long.parseLong(props.getProperty("term", "1").trim());
+            long savedSeq = Long.parseLong(props.getProperty("lastAppliedSeq", "0").trim());
+            if (savedTerm > currentTerm.get()) {
+                currentTerm.set(savedTerm);
+            }
+            if (savedSeq > lastAppliedSeq.get()) {
+                lastAppliedSeq.set(savedSeq);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void persistCheckpointAtomically() {
+        Path cpFile = resolveCheckpointFile();
+        if (cpFile == null) return;
+        try {
+            if (cpFile.getParent() != null) {
+                Files.createDirectories(cpFile.getParent());
+            }
+            Properties props = new Properties();
+            props.setProperty("term", String.valueOf(currentTerm.get()));
+            props.setProperty("lastAppliedSeq", String.valueOf(lastAppliedSeq.get()));
+            props.setProperty("durabilityMode", resolveDurabilityMode().name());
+            props.setProperty("updatedAt", String.valueOf(System.currentTimeMillis()));
+            Path tmp = cpFile.resolveSibling(cpFile.getFileName().toString() + ".tmp");
+            try (var os = Files.newOutputStream(tmp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                props.store(os, "JettraStore Replication Checkpoint (RF-66)");
+            }
+            try {
+                Files.move(tmp, cpFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (Exception e) {
+                Files.move(tmp, cpFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    public String buildReceiverMetricsJson() {
+        return "{"
+            + "\"term\":" + currentTerm.get() + ","
+            + "\"lastAppliedSeq\":" + lastAppliedSeq.get() + ","
+            + "\"durabilityMode\":\"" + resolveDurabilityMode().name() + "\","
+            + "\"totalAppliedOps\":" + totalAppliedOps.get() + ","
+            + "\"totalAppliedBatches\":" + totalAppliedBatches.get() + ","
+            + "\"corruptFramesRejected\":" + corruptFramesRejected.get() + ","
+            + "\"authFailuresRejected\":" + authFailuresRejected.get() + ","
+            + "\"staleWritesRejected\":" + staleWritesRejected.get() + ","
+            + "\"outOfOrderFramesRejected\":" + outOfOrderFramesRejected.get() + ","
+            + "\"duplicateFramesIgnored\":" + duplicateFramesIgnored.get()
+            + "}";
     }
 
     private static void registerShutdownHook() {
@@ -79,10 +205,9 @@ public final class JettraClusterTransportServer implements AutoCloseable {
     public void start() throws IOException {
         if (running.compareAndSet(false, true)) {
             registerShutdownHook();
+            loadCheckpointIfExists();
             try {
-                ServerSocket ss = new ServerSocket();
-                ss.setReuseAddress(true);
-                ss.bind(new InetSocketAddress(port));
+                ServerSocket ss = ReplicationChannelSecurity.createServerSocket(port, getConfig());
                 this.serverSocket = ss;
                 this.virtualThreadExecutor = Executors.newVirtualThreadPerTaskExecutor();
                 ACTIVE_TRANSPORTS.add(this);
@@ -102,8 +227,10 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
             // Hilo virtual de despacho de conexiones
             final ServerSocket boundSocket = this.serverSocket;
+            final boolean tlsActive = getConfig() != null && getConfig().isReplicationTlsEnabled();
             this.listenerThread = Thread.ofVirtual().name("jettra-cluster-listener-" + port).start(() -> {
-                System.out.printf("[JettraClusterTransport] Servidor TCP de Replicación Raft activo en 0.0.0.0:%d (Virtual Threads)%n", port);
+                System.out.printf("[JettraClusterTransport] Servidor %s de Replicación Raft activo en 0.0.0.0:%d (Virtual Threads, durabilidad=%s, lastAppliedSeq=%d)%n",
+                    tlsActive ? "TLS/mTLS" : "TCP", port, resolveDurabilityMode().name(), lastAppliedSeq.get());
                 while (running.get() && boundSocket != null && !boundSocket.isClosed()) {
                     try {
                         Socket clientSocket = boundSocket.accept();
@@ -125,21 +252,56 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
     private void handleConnection(Socket socket) {
         activeClientSockets.add(socket);
+        byte[] authSecret = resolveAuthSecret();
+        boolean compressResp = getConfig() == null || getConfig().isReplicationCompressionEnabled();
+        int compressThresh = getConfig() != null ? getConfig().getReplicationCompressionThresholdBytes() : 4096;
+        String localNodeId = server != null ? server.getConfig().getNodeId() : "local";
+
         try (socket;
              BufferedInputStream bis = new BufferedInputStream(socket.getInputStream(), 65536);
              BufferedOutputStream bos = new BufferedOutputStream(socket.getOutputStream(), 65536)) {
 
             while (running.get() && !socket.isClosed()) {
-                JettraRaftFrame frame;
+                JettraClusterProtocol.DecodedFrame decoded;
                 try {
-                    frame = JettraClusterProtocol.readFrame(bis);
+                    decoded = JettraClusterProtocol.readFrameWithVersion(bis, authSecret);
+                } catch (JettraClusterProtocol.CorruptFrameException cfe) {
+                    corruptFramesRejected.incrementAndGet();
+                    System.err.printf("[JettraClusterTransport] ❌ Trama corrupta descartada (CRC32/formato): %s%n", cfe.getMessage());
+                    try {
+                        JettraRaftFrame nack = JettraRaftFrame.nack(currentTerm.get(), lastAppliedSeq.get(), localNodeId, "CORRUPT_FRAME:" + cfe.getMessage());
+                        JettraClusterProtocol.writeFrameV2(bos, nack, false, compressThresh, authSecret, true);
+                    } catch (Exception ignored) {}
+                    break;
+                } catch (JettraClusterProtocol.AuthenticationException ae) {
+                    authFailuresRejected.incrementAndGet();
+                    System.err.printf("[JettraClusterTransport] 🔒 Trama no autenticada rechazada: %s%n", ae.getMessage());
+                    try {
+                        JettraRaftFrame nack = JettraRaftFrame.nack(currentTerm.get(), lastAppliedSeq.get(), localNodeId, "AUTH_FAILED:" + ae.getMessage());
+                        JettraClusterProtocol.writeFrameV2(bos, nack, false, compressThresh, authSecret, true);
+                    } catch (Exception ignored) {}
+                    break;
                 } catch (Exception e) {
                     break; // Fin de conexión o stream cerrado
                 }
 
-                JettraRaftFrame response = processFrame(frame);
+                long delay = artificialDelayMs;
+                if (delay > 0L) {
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+
+                JettraRaftFrame response = processFrame(decoded.frame());
                 if (response != null) {
-                    JettraClusterProtocol.writeFrame(bos, response);
+                    if (decoded.isV2() || (authSecret != null && authSecret.length > 0)) {
+                        JettraClusterProtocol.writeFrameV2(bos, response, compressResp, compressThresh, authSecret, true);
+                    } else {
+                        JettraClusterProtocol.writeFrame(bos, response);
+                    }
                 }
             }
         } catch (Exception ignored) {
@@ -148,9 +310,137 @@ public final class JettraClusterTransportServer implements AutoCloseable {
         }
     }
 
+    private enum SequenceDecision {
+        APPLY,
+        DUPLICATE_IGNORE,
+        REJECT_STALE_TERM,
+        REJECT_OUT_OF_ORDER
+    }
+
+    private record SequenceCheck(SequenceDecision decision, long expectedSeq, long activeTerm) {}
+
+    private static boolean isExternalClientSender(String senderNodeId) {
+        return "jettra-explorer".equalsIgnoreCase(senderNodeId)
+            || "jettra-client".equalsIgnoreCase(senderNodeId)
+            || "jettra-driver".equalsIgnoreCase(senderNodeId);
+    }
+
+    /**
+     * Valida fencing de término (split-brain / stale primary) y orden estricto de secuencia monotónica.
+     */
+    private SequenceCheck checkTermAndSequence(JettraRaftFrame frame, boolean allowSnapshotJump) {
+        long incomingTerm = frame.term();
+        long incomingSeq = frame.logIndex();
+        if (isExternalClientSender(frame.senderNodeId()) || incomingSeq <= 0L) {
+            return new SequenceCheck(SequenceDecision.APPLY, lastAppliedSeq.get() + 1, currentTerm.get());
+        }
+        synchronized (sequenceLock) {
+            long localTerm = currentTerm.get();
+            if (incomingTerm > 0L && incomingTerm < localTerm) {
+                staleWritesRejected.incrementAndGet();
+                return new SequenceCheck(SequenceDecision.REJECT_STALE_TERM, lastAppliedSeq.get() + 1, localTerm);
+            }
+            if (incomingTerm > localTerm) {
+                currentTerm.set(incomingTerm);
+                localTerm = incomingTerm;
+            }
+            long applied = lastAppliedSeq.get();
+            if (incomingSeq <= applied) {
+                duplicateFramesIgnored.incrementAndGet();
+                return new SequenceCheck(SequenceDecision.DUPLICATE_IGNORE, applied + 1, localTerm);
+            }
+            if (!allowSnapshotJump && incomingSeq > applied + 1) {
+                outOfOrderFramesRejected.incrementAndGet();
+                return new SequenceCheck(SequenceDecision.REJECT_OUT_OF_ORDER, applied + 1, localTerm);
+            }
+            return new SequenceCheck(SequenceDecision.APPLY, applied + 1, localTerm);
+        }
+    }
+
+    private void commitAppliedSequence(JettraRaftFrame frame, JettraDatabase touchedDb) {
+        long incomingSeq = frame.logIndex();
+        boolean persistNow = resolveDurabilityMode() == ReplicationDurabilityMode.LOCAL_PERSIST;
+        if (persistNow && touchedDb != null) {
+            touchedDb.flushPersistentStorage();
+        }
+        synchronized (sequenceLock) {
+            if (frame.term() > currentTerm.get()) {
+                currentTerm.set(frame.term());
+            }
+            if (incomingSeq > lastAppliedSeq.get()) {
+                lastAppliedSeq.set(incomingSeq);
+            }
+            totalAppliedOps.incrementAndGet();
+            long pending = opsSinceCheckpoint.incrementAndGet();
+            if (persistNow) {
+                opsSinceCheckpoint.set(0L);
+                persistCheckpointAtomically();
+            } else if (pending >= resolveCheckpointInterval()) {
+                opsSinceCheckpoint.set(0L);
+                final JettraDatabase dbToFlush = touchedDb;
+                Thread.ofVirtual().name("jettra-async-checkpoint").start(() -> {
+                    if (dbToFlush != null) {
+                        try { dbToFlush.flushPersistentStorage(); } catch (Exception ignored) {}
+                    }
+                    persistCheckpointAtomically();
+                });
+            }
+        }
+    }
+
+    private static boolean isSequencedSingleMutation(byte frameType) {
+        return switch (frameType) {
+            case JettraRaftFrame.TYPE_CREATE_DATABASE,
+                 JettraRaftFrame.TYPE_DISTRIBUTE_DATABASE,
+                 JettraRaftFrame.TYPE_DROP_DATABASE,
+                 JettraRaftFrame.TYPE_CREATE_ENGINE,
+                 JettraRaftFrame.TYPE_DROP_ENGINE,
+                 JettraRaftFrame.TYPE_PUT_RECORD,
+                 JettraRaftFrame.TYPE_DELETE_RECORD,
+                 JettraRaftFrame.TYPE_PUT_DOCUMENT,
+                 JettraRaftFrame.TYPE_DELETE_DOCUMENT,
+                 JettraRaftFrame.TYPE_CREATE_INDEX,
+                 JettraRaftFrame.TYPE_DROP_INDEX -> true;
+            default -> false;
+        };
+    }
+
     private JettraRaftFrame processFrame(JettraRaftFrame frame) {
+        String localId = server != null ? server.getConfig().getNodeId() : "local";
+        if (isSequencedSingleMutation(frame.frameType())) {
+            boolean allowSnapshotJump = frame.frameType() == JettraRaftFrame.TYPE_DISTRIBUTE_DATABASE
+                || frame.frameType() == JettraRaftFrame.TYPE_CREATE_DATABASE;
+            SequenceCheck check = checkTermAndSequence(frame, allowSnapshotJump);
+            if (check.decision() == SequenceDecision.REJECT_STALE_TERM) {
+                System.err.printf("[JettraClusterTransport] ⛔ Escritura obsoleta rechazada (STALE_TERM) desde '%s': term=%d < activeTerm=%d, seq=%d%n",
+                    frame.senderNodeId(), frame.term(), check.activeTerm(), frame.logIndex());
+                return JettraRaftFrame.nack(check.activeTerm(), lastAppliedSeq.get(), localId,
+                    "STALE_TERM:incoming=" + frame.term() + ",current=" + check.activeTerm());
+            }
+            if (check.decision() == SequenceDecision.REJECT_OUT_OF_ORDER) {
+                System.err.printf("[JettraClusterTransport] ⚠️ Trama fuera de orden rechazada desde '%s': expected=%d, received=%d%n",
+                    frame.senderNodeId(), check.expectedSeq(), frame.logIndex());
+                return JettraRaftFrame.nack(check.activeTerm(), lastAppliedSeq.get(), localId,
+                    "OUT_OF_ORDER:expected=" + check.expectedSeq() + ",received=" + frame.logIndex());
+            }
+            if (check.decision() == SequenceDecision.DUPLICATE_IGNORE) {
+                return JettraRaftFrame.ack(check.activeTerm(), lastAppliedSeq.get(), localId, "DUPLICATE_IGNORED");
+            }
+            JettraRaftFrame resp = processFrameBody(frame);
+            if (resp != null && resp.frameType() == JettraRaftFrame.TYPE_ACK) {
+                commitAppliedSequence(frame, null);
+            }
+            return resp;
+        }
+        return processFrameBody(frame);
+    }
+
+    private JettraRaftFrame processFrameBody(JettraRaftFrame frame) {
         switch (frame.frameType()) {
             case JettraRaftFrame.TYPE_HEARTBEAT -> {
+                if (frame.term() > currentTerm.get()) {
+                    currentTerm.set(frame.term());
+                }
                 if (server != null) {
                     server.recordLeaderHeartbeat(frame.senderNodeId());
                     if (server.getRingEngine() != null) {
@@ -160,7 +450,112 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         }
                     }
                 }
-                return JettraRaftFrame.heartbeatAck(frame.term(), server != null ? server.getConfig().getNodeId() : "node-local");
+                return JettraRaftFrame.heartbeatAck(Math.max(frame.term(), currentTerm.get()), server != null ? server.getConfig().getNodeId() : "node-local");
+            }
+
+            case JettraRaftFrame.TYPE_REPLICATION_BATCH -> {
+                String localId = server != null ? server.getConfig().getNodeId() : "local";
+                long localTerm = currentTerm.get();
+                if (frame.term() > 0L && frame.term() < localTerm) {
+                    staleWritesRejected.incrementAndGet();
+                    System.err.printf("[JettraClusterTransport] ⛔ Lote obsoleto rechazado (STALE_TERM) desde '%s': term=%d < activeTerm=%d%n",
+                        frame.senderNodeId(), frame.term(), localTerm);
+                    return JettraRaftFrame.nack(localTerm, lastAppliedSeq.get(), localId,
+                        "STALE_TERM:incoming=" + frame.term() + ",current=" + localTerm);
+                }
+                try {
+                    List<JettraRaftFrame> entries = JettraClusterProtocol.decodeBatch(frame.payload());
+                    if (entries.isEmpty()) {
+                        return JettraRaftFrame.checkpointAck(currentTerm.get(), lastAppliedSeq.get(), localId, resolveDurabilityMode().name());
+                    }
+                    Set<JettraDatabase> touchedDbs = new LinkedHashSet<>();
+                    int appliedInBatch = 0;
+                    synchronized (sequenceLock) {
+                        if (frame.term() > currentTerm.get()) {
+                            currentTerm.set(frame.term());
+                        }
+                        for (JettraRaftFrame entry : entries) {
+                            long entryTerm = entry.term();
+                            if (entryTerm > 0L && entryTerm < currentTerm.get()) {
+                                staleWritesRejected.incrementAndGet();
+                                return JettraRaftFrame.nack(currentTerm.get(), lastAppliedSeq.get(), localId,
+                                    "STALE_TERM:incoming=" + entryTerm + ",current=" + currentTerm.get());
+                            }
+                            if (entryTerm > currentTerm.get()) {
+                                currentTerm.set(entryTerm);
+                            }
+                            long seq = entry.logIndex();
+                            long applied = lastAppliedSeq.get();
+                            if (seq > 0L && seq <= applied) {
+                                duplicateFramesIgnored.incrementAndGet();
+                                continue;
+                            }
+                            boolean allowJump = entry.frameType() == JettraRaftFrame.TYPE_DISTRIBUTE_DATABASE
+                                || entry.frameType() == JettraRaftFrame.TYPE_CREATE_DATABASE;
+                            if (seq > 0L && !allowJump && seq > applied + 1) {
+                                outOfOrderFramesRejected.incrementAndGet();
+                                return JettraRaftFrame.nack(currentTerm.get(), applied, localId,
+                                    "OUT_OF_ORDER:expected=" + (applied + 1) + ",received=" + seq);
+                            }
+                            applyBatchEntryToStorage(entry, touchedDbs);
+                            if (seq > lastAppliedSeq.get()) {
+                                lastAppliedSeq.set(seq);
+                            }
+                            appliedInBatch++;
+                            totalAppliedOps.incrementAndGet();
+                        }
+                        totalAppliedBatches.incrementAndGet();
+                        boolean persistNow = resolveDurabilityMode() == ReplicationDurabilityMode.LOCAL_PERSIST;
+                        if (persistNow) {
+                            for (JettraDatabase db : touchedDbs) {
+                                db.flushPersistentStorage();
+                            }
+                            opsSinceCheckpoint.set(0L);
+                            persistCheckpointAtomically();
+                        } else {
+                            long pending = opsSinceCheckpoint.addAndGet(appliedInBatch);
+                            if (pending >= resolveCheckpointInterval()) {
+                                opsSinceCheckpoint.set(0L);
+                                final List<JettraDatabase> snapshotDbs = List.copyOf(touchedDbs);
+                                Thread.ofVirtual().name("jettra-batch-async-checkpoint").start(() -> {
+                                    for (JettraDatabase db : snapshotDbs) {
+                                        try { db.flushPersistentStorage(); } catch (Exception ignored) {}
+                                    }
+                                    persistCheckpointAtomically();
+                                });
+                            }
+                        }
+                    }
+                    return JettraRaftFrame.checkpointAck(currentTerm.get(), lastAppliedSeq.get(), localId, resolveDurabilityMode().name());
+                } catch (Exception ex) {
+                    System.err.printf("[JettraClusterTransport] ❌ Error aplicando lote de replicación desde '%s': %s%n",
+                        frame.senderNodeId(), ex.getMessage());
+                    return JettraRaftFrame.nack(currentTerm.get(), lastAppliedSeq.get(), localId, "BATCH_ERROR:" + ex.getMessage());
+                }
+            }
+
+            case JettraRaftFrame.TYPE_CATCHUP_REQ -> {
+                String localId = server != null ? server.getConfig().getNodeId() : "local";
+                long fromSeq = frame.logIndex();
+                int maxEntries = 256;
+                try {
+                    if (frame.key() != null && !frame.key().isBlank()) {
+                        maxEntries = Math.max(1, Integer.parseInt(frame.key().trim()));
+                    }
+                } catch (Exception ignored) {}
+
+                JettraClusterReplicationClient replClient = server != null ? server.getReplicationClient() : null;
+                if (replClient == null) {
+                    return JettraRaftFrame.catchUpResp(currentTerm.get(), lastAppliedSeq.get(), localId, true, new byte[0]);
+                }
+                ReplicationLog.CatchUpSlice slice = replClient.getReplicationLog().getEntriesAfter(fromSeq, maxEntries);
+                if (slice.snapshotRequired()) {
+                    System.out.printf("[JettraClusterTransport] 📸 [CATCHUP] Nodo '%s' (fromSeq=%d) fuera de ventana (oldest=%d). Indicando SNAPSHOT_REQUIRED.%n",
+                        frame.senderNodeId(), fromSeq, slice.oldestAvailableSeq());
+                    return JettraRaftFrame.catchUpResp(slice.currentTerm(), slice.latestSeq(), localId, true, new byte[0]);
+                }
+                byte[] encoded = JettraClusterProtocol.encodeBatch(slice.entries());
+                return JettraRaftFrame.catchUpResp(slice.currentTerm(), slice.latestSeq(), localId, false, encoded);
             }
 
             case JettraRaftFrame.TYPE_CREATE_DATABASE -> {
@@ -659,12 +1054,21 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
             case JettraRaftFrame.TYPE_NEW_LEADER_PROMOTED -> {
                 String newLeader = frame.senderNodeId();
+                synchronized (sequenceLock) {
+                    if (frame.term() > currentTerm.get()) {
+                        currentTerm.set(frame.term());
+                    }
+                    if (frame.logIndex() > lastAppliedSeq.get()) {
+                        lastAppliedSeq.set(frame.logIndex());
+                    }
+                    persistCheckpointAtomically();
+                }
                 System.out.printf("[JettraClusterTransport] ⚡ Nodo '%s' ha sido promovido a nuevo PRIMARY (Term %d)%n",
                     newLeader, frame.term());
                 if (server != null) {
                     server.handleNewLeaderPromoted(newLeader, frame.term());
                 }
-                return JettraRaftFrame.ack(frame.term(), frame.logIndex(), 
+                return JettraRaftFrame.ack(currentTerm.get(), lastAppliedSeq.get(),
                     server != null ? server.getConfig().getNodeId() : "local", "Leader promotion accepted");
             }
 
@@ -858,6 +1262,7 @@ public final class JettraClusterTransportServer implements AutoCloseable {
     public void stop() {
         ACTIVE_TRANSPORTS.remove(this);
         if (running.compareAndSet(true, false)) {
+            persistCheckpointAtomically();
             try {
                 if (serverSocket != null && !serverSocket.isClosed()) {
                     serverSocket.close();
@@ -899,6 +1304,164 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
     public boolean isRunning() {
         return running.get();
+    }
+
+    /**
+     * Aplica un conjunto de entradas obtenidas por resincronización incremental (catch-up)
+     * respetando estrictamente la secuencia monotónica y el modo de durabilidad.
+     */
+    public int applyCatchUpEntries(List<JettraRaftFrame> entries) throws IOException {
+        if (entries == null || entries.isEmpty()) return 0;
+        Set<JettraDatabase> touchedDbs = new LinkedHashSet<>();
+        int applied = 0;
+        synchronized (sequenceLock) {
+            for (JettraRaftFrame entry : entries) {
+                if (entry.term() > currentTerm.get()) {
+                    currentTerm.set(entry.term());
+                }
+                long seq = entry.logIndex();
+                if (seq > 0L && seq <= lastAppliedSeq.get()) {
+                    duplicateFramesIgnored.incrementAndGet();
+                    continue;
+                }
+                applyBatchEntryToStorage(entry, touchedDbs);
+                if (seq > lastAppliedSeq.get()) {
+                    lastAppliedSeq.set(seq);
+                }
+                applied++;
+                totalAppliedOps.incrementAndGet();
+            }
+            for (JettraDatabase db : touchedDbs) {
+                db.flushPersistentStorage();
+            }
+            persistCheckpointAtomically();
+        }
+        return applied;
+    }
+
+    private void applyBatchEntryToStorage(JettraRaftFrame entry, Set<JettraDatabase> touchedDbs) throws IOException {
+        if (server == null) return;
+        switch (entry.frameType()) {
+            case JettraRaftFrame.TYPE_PUT_DOCUMENT -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    String colName = entry.bucketName();
+                    String id = entry.key();
+                    Map<String, Object> doc = parseDocumentPayloadToMap(entry.getPayloadAsString(), id);
+                    db.getDocumentEngine(colName).applyReplicatedInsert(id, doc);
+                    db.getIndexManager().onDocumentInsert(colName, id, doc);
+                    touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_DELETE_DOCUMENT -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    db.getDocumentEngine(entry.bucketName()).applyReplicatedDelete(entry.key());
+                    db.getIndexManager().onDocumentDelete(entry.bucketName(), entry.key(), null);
+                    touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_PUT_RECORD -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    String colName = (entry.bucketName() != null && !entry.bucketName().isEmpty()) ? entry.bucketName() : "default";
+                    db.getKeyValueEngine(colName).applyReplicatedPut(entry.key(), entry.payload());
+                    touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_DELETE_RECORD -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    String colName = (entry.bucketName() != null && !entry.bucketName().isEmpty()) ? entry.bucketName() : "default";
+                    db.getKeyValueEngine(colName).applyReplicatedRemove(entry.key());
+                    touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_CREATE_DATABASE, JettraRaftFrame.TYPE_DISTRIBUTE_DATABASE -> {
+                String dbName = entry.databaseName();
+                byte[] payload = entry.payload();
+                Path storageDir = Path.of(server.getConfig().getStoragePath());
+                Files.createDirectories(storageDir);
+                Path targetMeta = storageDir.resolve(dbName + "_meta.json");
+                if (payload != null && payload.length > 0) {
+                    Files.write(targetMeta, payload, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                }
+                JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
+                if (db != null) {
+                    if (Files.exists(targetMeta) && payload != null && payload.length > 0) {
+                        db.loadFromDisk(targetMeta);
+                    }
+                    if (db.isPersistentDiskMode()) {
+                        Files.createDirectories(storageDir.resolve(dbName));
+                        touchedDbs.add(db);
+                    } else {
+                        Files.deleteIfExists(targetMeta);
+                    }
+                }
+            }
+            case JettraRaftFrame.TYPE_DROP_DATABASE -> {
+                server.dropDatabaseInternal(entry.databaseName(), false);
+            }
+            case JettraRaftFrame.TYPE_CREATE_ENGINE -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    String engineName = entry.bucketName();
+                    String engineType = entry.key();
+                    String payloadStr = entry.getPayloadAsString();
+                    boolean bucketRegistered = false;
+                    if (payloadStr != null) {
+                        String trimmedPayload = payloadStr.trim();
+                        if (trimmedPayload.startsWith("[") || trimmedPayload.startsWith("{")) {
+                            String arrayJson = trimmedPayload.startsWith("{") ? "[" + trimmedPayload + "]" : trimmedPayload;
+                            var parsedBuckets = io.jettra.store.core.JettraBucketSchema.parseBucketsCatalogJson(arrayJson);
+                            for (var bm : parsedBuckets) {
+                                db.applyReplicatedBucket(bm.engineType(), bm.bucketName(), bm.structureType(), bm.attributes());
+                                bucketRegistered = true;
+                            }
+                        }
+                    }
+                    if (!bucketRegistered) {
+                        db.ensureEngineInternal(engineType, engineName, entry.payload());
+                        if (db.getBucketMetadata(engineType, engineName) == null) {
+                            db.applyReplicatedBucket(engineType, engineName,
+                                io.jettra.store.core.JettraBucketSchema.StructureType.NONE, List.of());
+                        }
+                    }
+                    touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_DROP_ENGINE -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    db.dropBucket(entry.key(), entry.bucketName());
+                    touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_CREATE_INDEX -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    String meta = entry.getPayloadAsString();
+                    String[] parts = meta.split(":", 3);
+                    String field = parts.length > 0 ? parts[0] : entry.key();
+                    String type = parts.length > 1 ? parts[1] : "BTREE";
+                    boolean unique = parts.length > 2 && Boolean.parseBoolean(parts[2]);
+                    if (db.getIndexManager().getIndex(entry.key()) == null) {
+                        db.getIndexManager().applyReplicatedIndex(entry.bucketName(), entry.key(), field, type, unique, db.getDocumentEngine(entry.bucketName()));
+                    }
+                    touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_DROP_INDEX -> {
+                JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
+                if (db != null) {
+                    db.getIndexManager().applyReplicatedDropIndex(entry.key());
+                    touchedDbs.add(db);
+                }
+            }
+            default -> {
+                // Otros tipos de control no modifican storage dentro de un batch
+            }
+        }
     }
 
     @SuppressWarnings("unchecked")

@@ -3879,3 +3879,71 @@ Seleccione 1 o 2.
 
 * **Opción `1` (por defecto al presionar Enter):** Conserva el valor configurado en `cluster.node.ip` dentro de `src/main/resources/META-INF/microprofile-config.properties` (por defecto `127.0.0.1`).
 * **Opción `2`:** Detecta automáticamente la IP de red activa del equipo actual mediante `ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}'` (con respaldo `hostname -I`) y la escribe en `cluster.node.ip` de cada nodo creado.
+
+
+---
+
+### 7.16 Optimización de Replicación `PRIMARY` a `SECONDARY` (RF-66)
+
+El subsistema de replicación de `JettraStore` implementa un pipeline binario de alto rendimiento y cero pérdida de datos entre el nodo `PRIMARY` y todos los nodos `SECONDARY`, aprovechando **Java 25 Virtual Threads**, **Project Panama (`Arena` / `MemorySegment`)**, **compresión selectiva**, **integridad CRC32**, **autenticación HMAC-SHA256 / TLS-mTLS**, **ordenamiento estricto con fencing de término**, **resincronización incremental (*catch-up*)** y **observabilidad detallada por peer**.
+
+#### 1. Arquitectura y Protocolo Binario v2 (`JettraClusterProtocol`)
+
+Para mantener compatibilidad total con clientes existentes (`JettraStoreDriver`, `JettraStoreShell`, `JettraStoreExplorer`), `JettraClusterProtocol` negocia de forma transparente dos versiones de trama:
+
+* **Protocolo v1 (`MAGIC = 0x4A54 'JT'`):** Compatible con clientes heredados que envían tramas individuales.
+* **Protocolo v2 (`MAGIC_V2 = 0x4A55 'JU'`):** Usado por defecto en la replicación `PRIMARY` ↔ `SECONDARY`:
+  * `[2B Magic: 0x4A55]` + `[1B Flags]` (`bit 0 = COMPRESSED`, `bit 1 = AUTHENTICATED`, `bit 2 = OFFHEAP_ENCODED`) + `[4B BodyLength]`.
+  * `[Body Bytes]`: Codificado en una `Arena.ofConfined()` off-heap con `MemorySegment` para minimizar copias y presión sobre `ZGC` junto con `-XX:+UseCompactObjectHeaders`.
+  * **Compresión selectiva:** Si el cuerpo supera `jettra.replication.compression.threshold.bytes`, se aplica `Deflate (BEST_SPEED)` únicamente cuando reduce efectivamente el tamaño en red.
+  * `[4B CRC32]`: Suma de verificación calculada sobre cabecera + cuerpo y validada **antes** de aplicar cualquier operación al motor `.jettra`; cualquier alteración produce `NACK("CORRUPT_FRAME:...")` y cierra la conexión sin corromper páginas activas.
+  * `[32B HMAC-SHA256 opcional]`: Cuando `jettra.replication.auth.secret` está configurado, toda trama se firma y verifica en tiempo constante (`MessageDigest.isEqual`). Además, el canal TCP admite cifrado **TLSv1.3 / mTLS** mediante `jettra.replication.tls.enabled=true`.
+
+#### 2. Batching, Pipelining, Backpressure y Circuit Breaker (`PeerReplicationWorker`)
+
+Cada nodo `SECONDARY` cuenta con un worker dedicado en un **Virtual Thread** (`jettra-repl-worker-<peerId>`) sobre conexión TCP/TLS persistente (`keep-alive`):
+
+* **Micro-batching y Pipelining:** Las mutaciones encoladas mediante `enqueuePutDocument`, `enqueueDeleteDocument`, `enqueuePutRecord`, `enqueueDeleteRecord` o `broadcastBatch` se agrupan por tamaño (`batch.max.size`), volumen (`batch.max.bytes`) o ventana temporal (`batch.flush.ms`) en tramas `TYPE_REPLICATION_BATCH (0x1D)`, despachando hasta `max.inflight.batches` lotes en *pipeline* antes de drenar las confirmaciones en orden FIFO.
+* **Backpressure acotado:** Cada worker utiliza una cola acotada (`queue.capacity`). Si un `SECONDARY` está lento o saturado, el `PRIMARY` aplica espera acotada y registra `backpressureWaits` sin agotar memoria ni degradar el servicio del `PRIMARY`.
+* **Reintentos y Circuit Breaker:** Ante errores transitorios se aplica *backoff* exponencial con *jitter* (`±25%`). Al alcanzar `circuit.failure.threshold` fallos consecutivos, el circuito pasa a `OPEN` durante `circuit.open.ms`, aislando el nodo caído hasta su recuperación (`HALF_OPEN` → `CLOSED`).
+
+#### 3. Consistencia, Durabilidad, Catch-Up y Fencing en Failover
+
+* **Secuencia monotónica estricta (`ReplicationLog`):** Cada mutación en el `PRIMARY` recibe un `logIndex` estrictamente creciente y se almacena en la ventana acotada `ReplicationLog` (`log.window.size`). El `SECONDARY` valida orden estricto:
+  * **Duplicados (`seq <= lastAppliedSeq`):** Ignorados de forma idempotente (`ACK("DUPLICATE_IGNORED")`).
+  * **Huecos (`seq > lastAppliedSeq + 1`):** Rechazados con `NACK("OUT_OF_ORDER:expected=...")` disparando resincronización incremental.
+* **Política de durabilidad y Checkpoints (`ReplicationDurabilityMode`):**
+  * `LOCAL_PERSIST` *(por defecto)*: El `SECONDARY` sincroniza el lote en el almacenamiento `.jettra` y persiste atómicamente `replication_checkpoint.properties` (`term`, `lastAppliedSeq`) **antes** de devolver `TYPE_CHECKPOINT_ACK (0x20)`. Evita falsos ACKs.
+  * `MEMORY_ACK`: Aplica en memoria/Off-Heap, responde ACK inmediato para mínima latencia y ejecuta *checkpoints* asíncronos cada `checkpoint.interval` operaciones.
+* **Catch-up incremental y fallback a Snapshot:** Al reconectarse tras una caída o pausa, el `SECONDARY` carga su último `lastAppliedSeq` desde `replication_checkpoint.properties` y solicita `TYPE_CATCHUP_REQ (0x1E)`. Si las operaciones faltantes están en `ReplicationLog`, se aplican incrementalmente; si el rezago supera la ventana disponible, el `PRIMARY` responde `SNAPSHOT_REQUIRED` y el `SECONDARY` ejecuta una transferencia de *snapshot* consistente (`synchronizeFromPrimary()`).
+* **Semántica de Failover y Split-Brain Fencing:** Al promover un `SECONDARY` a `PRIMARY`, el término Raft (`term`) se incrementa y la secuencia continúa desde `lastAppliedSeq` sin pérdidas. Toda escritura tardía proveniente de un antiguo `PRIMARY` con `term < activeTerm` es rechazada inmediatamente con `NACK("STALE_TERM:...")`, impidiendo sobrescribir estados más recientes.
+
+#### 4. Parámetros de Configuración (`microprofile-config.properties` / ENV)
+
+| Propiedad | Variable de Entorno | Defecto | Descripción |
+| :--- | :--- | :--- | :--- |
+| `jettra.replication.batch.max.size` | `JETTRA_REPLICATION_BATCH_MAX_SIZE` | `64` | Máximo de operaciones por lote `TYPE_REPLICATION_BATCH`. |
+| `jettra.replication.batch.max.bytes` | `JETTRA_REPLICATION_BATCH_MAX_BYTES` | `524288` | Límite de bytes (512 KB) por lote antes de despachar. |
+| `jettra.replication.batch.flush.ms` | `JETTRA_REPLICATION_BATCH_FLUSH_MS` | `10` | Ventana máxima (ms) para agrupar escrituras concurrentes. |
+| `jettra.replication.max.inflight.batches` | `JETTRA_REPLICATION_MAX_INFLIGHT_BATCHES` | `8` | Ventana de *pipelining* (lotes en vuelo simultáneos por peer). |
+| `jettra.replication.queue.capacity` | `JETTRA_REPLICATION_QUEUE_CAPACITY` | `4096` | Capacidad de cola acotada por `SECONDARY` (*backpressure*). |
+| `jettra.replication.compression.enabled` | `JETTRA_REPLICATION_COMPRESSION_ENABLED` | `true` | Habilita compresión selectiva rápida (`Deflate BEST_SPEED`). |
+| `jettra.replication.compression.threshold.bytes` | `JETTRA_REPLICATION_COMPRESSION_THRESHOLD_BYTES` | `4096` | Umbral mínimo en bytes para evaluar compresión de trama. |
+| `jettra.replication.durability.mode` | `JETTRA_REPLICATION_DURABILITY_MODE` | `LOCAL_PERSIST` | Política de ACK: `LOCAL_PERSIST` (disco + checkpoint) o `MEMORY_ACK`. |
+| `jettra.replication.log.window.size` | `JETTRA_REPLICATION_LOG_WINDOW_SIZE` | `10000` | Entradas retenidas en `ReplicationLog` para *catch-up* incremental. |
+| `jettra.replication.checkpoint.interval` | `JETTRA_REPLICATION_CHECKPOINT_INTERVAL` | `100` | Operaciones entre *checkpoints* asíncronos en modo `MEMORY_ACK`. |
+| `jettra.replication.auth.secret` | `JETTRA_REPLICATION_AUTH_SECRET` | *(vacío)* | Secreto compartido para firma/validación HMAC-SHA256 por trama. |
+| `jettra.replication.tls.enabled` | `JETTRA_REPLICATION_TLS_ENABLED` | `false` | Activa transporte cifrado TLSv1.3 en el canal inter-nodo. |
+| `jettra.replication.tls.client.auth` | `JETTRA_REPLICATION_TLS_CLIENT_AUTH` | `false` | Exige autenticación mutua mTLS (`needClientAuth`) en el servidor. |
+| `jettra.replication.backoff.initial.ms` | `JETTRA_REPLICATION_BACKOFF_INITIAL_MS` | `50` | Espera inicial (ms) para reintentos con *backoff* exponencial + *jitter*. |
+| `jettra.replication.backoff.max.ms` | `JETTRA_REPLICATION_BACKOFF_MAX_MS` | `5000` | Límite superior (ms) del *backoff* entre reintentos. |
+| `jettra.replication.circuit.failure.threshold` | `JETTRA_REPLICATION_CIRCUIT_FAILURE_THRESHOLD` | `5` | Fallos consecutivos para abrir el *circuit breaker* de un peer. |
+| `jettra.replication.circuit.open.ms` | `JETTRA_REPLICATION_CIRCUIT_OPEN_MS` | `3000` | Duración (ms) de aislamiento en estado `OPEN` antes de probar `HALF_OPEN`. |
+
+#### 5. Métricas y Observabilidad (`/api/v1/cluster/metrics`)
+
+El endpoint REST `GET /api/v1/cluster/metrics` expone dos bloques adicionales:
+
+* **`replication`** *(en el `PRIMARY`)*: término actual, `primarySeq`, ocupación de `ReplicationLog`, modo de durabilidad, flags de seguridad (`tlsEnabled`, `hmacAuthEnabled`) y un arreglo `peers[]` con métricas por cada `SECONDARY`: `syncState`, `circuitState`, `ackSeq`, `lagOps`, `lagMs`, `opsPerSec`, `mbPerSec`, `avgAckLatencyMs`, `p95AckLatencyMs`, `totalOps`, `totalBatches`, `compressedBatches`, `compressionRatio`, `retries`, `connectionDrops`, `backpressureWaits`, `incrementalCatchUps` y `snapshotFallbacks`.
+* **`replicationReceiver`** *(en cada `SECONDARY`)*: `term`, `lastAppliedSeq`, `durabilityMode`, `totalAppliedOps`, `totalAppliedBatches`, `corruptFramesRejected`, `authFailuresRejected`, `staleWritesRejected`, `outOfOrderFramesRejected` y `duplicateFramesIgnored`.
+

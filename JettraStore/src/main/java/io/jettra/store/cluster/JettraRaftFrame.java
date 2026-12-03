@@ -47,6 +47,10 @@ public record JettraRaftFrame(
     public static final byte TYPE_GET_CLUSTER_CONFIG_REQ  = 0x1A;
     public static final byte TYPE_GET_CLUSTER_CONFIG_RESP = 0x1B;
     public static final byte TYPE_DROP_ENGINE             = 0x1C;
+    public static final byte TYPE_REPLICATION_BATCH       = 0x1D;
+    public static final byte TYPE_CATCHUP_REQ             = 0x1E;
+    public static final byte TYPE_CATCHUP_RESP            = 0x1F;
+    public static final byte TYPE_CHECKPOINT_ACK          = 0x20;
 
     public static JettraRaftFrame heartbeat(long term, String senderNodeId) {
         return new JettraRaftFrame(TYPE_HEARTBEAT, term, 0, senderNodeId, "", "", "", new byte[0], System.currentTimeMillis());
@@ -184,6 +188,28 @@ public record JettraRaftFrame(
     public static JettraRaftFrame getClusterConfigResp(long term, String primaryNodeId, byte[] clusterConfigBytes) {
         return new JettraRaftFrame(TYPE_GET_CLUSTER_CONFIG_RESP, term, 0, primaryNodeId, "", "", "",
             clusterConfigBytes != null ? clusterConfigBytes : new byte[0], System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame replicationBatch(long term, long highestLogIndex, String senderNodeId, int entryCount, byte[] encodedBatchPayload) {
+        return new JettraRaftFrame(TYPE_REPLICATION_BATCH, term, highestLogIndex, senderNodeId,
+            "", "", String.valueOf(entryCount),
+            encodedBatchPayload != null ? encodedBatchPayload : new byte[0], System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame catchUpReq(long term, long lastAppliedSeq, String secondaryNodeId, int maxEntries) {
+        return new JettraRaftFrame(TYPE_CATCHUP_REQ, term, lastAppliedSeq, secondaryNodeId,
+            "", "", String.valueOf(Math.max(1, maxEntries)), new byte[0], System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame catchUpResp(long term, long latestSeq, String primaryNodeId, boolean snapshotRequired, byte[] encodedBatchPayload) {
+        return new JettraRaftFrame(TYPE_CATCHUP_RESP, term, latestSeq, primaryNodeId,
+            snapshotRequired ? "SNAPSHOT_REQUIRED" : "INCREMENTAL", "", "",
+            encodedBatchPayload != null ? encodedBatchPayload : new byte[0], System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame checkpointAck(long term, long lastAppliedSeq, String secondaryNodeId, String durabilityMode) {
+        byte[] bytes = durabilityMode != null ? durabilityMode.getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
+        return new JettraRaftFrame(TYPE_CHECKPOINT_ACK, term, lastAppliedSeq, secondaryNodeId, "", "", "", bytes, System.currentTimeMillis());
     }
 
     public String getPayloadAsString() {
