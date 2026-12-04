@@ -1,15 +1,1 @@
-[ {
-  "id" : "node-02",
-  "name" : "node-02",
-  "role" : "PRIMARY",
-  "host" : "127.0.0.1",
-  "port" : 36157,
-  "heapMaxMb" : 2048
-}, {
-  "id" : "node-03",
-  "name" : "node-03",
-  "role" : "FOLLOWER",
-  "host" : "127.0.0.1",
-  "port" : 8770,
-  "heapMaxMb" : 2048
-} ]
+[ ]
