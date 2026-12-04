@@ -206,7 +206,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
 
         // Conexión Activa
         ConnectionProfile conn = plugin.getActiveConnection();
-        String connName = conn != null ? conn.getName() : "Local Clúster";
+        String connName = conn != null ? conn.getName() : (plugin.isClusterConnected() ? "Local Clúster" : "Sin conexión activa");
         Div connBadge = Div.of(Text.of("🔌 " + connName));
         connBadge.id("topbar-connection-name");
         connBadge.modifier(new Modifier()
@@ -418,10 +418,10 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         String activeId = (activeConn != null && activeConn.getId() != null) ? activeConn.getId() : "";
         String activeName = (activeConn != null && activeConn.getName() != null && !activeConn.getName().isBlank())
                 ? activeConn.getName()
-                : "Local Clúster";
+                : ((plugin != null && plugin.isClusterConnected()) ? "Local Clúster" : "Sin conexión activa");
         String activeUrl = (activeConn != null && activeConn.getUrl() != null && !activeConn.getUrl().isBlank())
                 ? activeConn.getUrl()
-                : "tcp://127.0.0.1:50001";
+                : ((plugin != null && plugin.isClusterConnected()) ? "tcp://127.0.0.1:50001" : "Desconectado");
 
         Span prefixLbl = Span.of("🔌 Conexión actual:");
         prefixLbl.modifier(new Modifier().style("font-size: 0.78rem; color: var(--text-muted); font-weight: 700;"));
@@ -1653,8 +1653,19 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 const hasLivePrimaryInNodes = Array.isArray(data.nodes) && data.nodes.some(isHealthyPrimaryNodeEntry);
                 return topFlag && hasLivePrimaryInNodes;
               }
+              let lastObservedSwitchEpoch = 0;
+              let pollAbortController = null;
+              let switchAbortController = null;
+              let switchSequence = 0;
+
               function applyTopbarClusterData(data) {
                 if (!data) return;
+                if (typeof data.connectionSwitchEpoch === 'number') {
+                  if (data.connectionSwitchEpoch < lastObservedSwitchEpoch) {
+                    return;
+                  }
+                  lastObservedSwitchEpoch = data.connectionSwitchEpoch;
+                }
                 const primaryHealthy = hasHealthyPrimaryCluster(data);
                 const unavailableReason = data.primaryStatusReason || 'Consola SQL deshabilitada: no hay ningún nodo PRIMARY activo y saludable en el clúster.';
                 const badge = document.getElementById('topbar-primary-status');
@@ -1684,16 +1695,16 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                   nodeChip.textContent = primaryHealthy && data.primaryNodeId ? ('[' + data.primaryNodeId + ']') : '[Sin PRIMARY]';
                 }
                 const connBadgeEl = document.getElementById('topbar-connection-name');
-                if (connBadgeEl && data.activeConnectionName) {
-                  connBadgeEl.textContent = '🔌 ' + data.activeConnectionName;
+                if (connBadgeEl && data.activeConnectionName !== undefined) {
+                  connBadgeEl.textContent = '🔌 ' + (data.activeConnectionName || 'Sin conexión activa');
                 }
                 const bannerNameEl = document.getElementById('active-connection-banner-name');
-                if (bannerNameEl && data.activeConnectionName) {
-                  bannerNameEl.textContent = data.activeConnectionName;
+                if (bannerNameEl && data.activeConnectionName !== undefined) {
+                  bannerNameEl.textContent = data.activeConnectionName || 'Sin conexión activa';
                 }
                 const bannerUrlEl = document.getElementById('active-connection-banner-url');
-                if (bannerUrlEl && data.activeConnectionUrl) {
-                  bannerUrlEl.textContent = '(' + data.activeConnectionUrl + ')';
+                if (bannerUrlEl && data.activeConnectionUrl !== undefined) {
+                  bannerUrlEl.textContent = '(' + (data.activeConnectionUrl || 'Desconectado') + ')';
                 }
                 const switcherEl = document.getElementById('global-connection-switcher');
                 if (switcherEl && data.activeConnectionId && switcherEl.value !== data.activeConnectionId) {
@@ -1801,18 +1812,42 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                     el.setAttribute('title', 'Todos los nodos del clúster están detenidos. Inicie al menos un nodo del clúster para habilitar Nodos, Mapa, Grafo 3D, Estatus, Bases de Datos, Ejemplos y Backups.');
                   }
                 });
-                const sig = primaryHealthy + ':' + clusterConnected + ':' + canManageUsers + ':' + (data.primaryNodeId || '') + ':' + (data.nodes || []).map(n => n.id + ':' + n.role + ':' + n.raftState + ':' + n.online).join('|');
+                const sig = primaryHealthy + ':' + clusterConnected + ':' + canManageUsers + ':' + (data.primaryNodeId || '') + ':' + (data.catalogSignature || '') + ':' + (data.nodes || []).map(n => n.id + ':' + n.role + ':' + n.raftState + ':' + n.online + ':' + (n.syncState || '')).join('|');
                 if (lastClusterSig !== sig) {
                   lastClusterSig = sig;
                   if (typeof window.applyClusterLiveData === 'function') {
                     window.applyClusterLiveData(data);
                   }
                 }
+                const path = window.location.pathname || '';
+                if (data.catalogSignature && (path.startsWith('/databases') || path.startsWith('/explorer') || path.startsWith('/users'))) {
+                  if (!window._jettraInitialCatalogSig) {
+                    window._jettraInitialCatalogSig = data.catalogSignature;
+                  } else if (window._jettraInitialCatalogSig !== data.catalogSignature) {
+                    const activeEl = document.activeElement;
+                    const editing = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
+                    const modalOpen = Array.from(document.querySelectorAll('.ui-dialog,[role="dialog"]')).some(m => m.style && m.style.display === 'flex');
+                    if (!editing && !modalOpen && !window._jettraCatalogReloadPending) {
+                      window._jettraCatalogReloadPending = true;
+                      window._jettraInitialCatalogSig = data.catalogSignature;
+                      setTimeout(function() { window.location.reload(); }, 450);
+                    }
+                  }
+                }
               }
 
               async function pollClusterHealth() {
+                if (pollAbortController) {
+                  try { pollAbortController.abort(); } catch (e) {}
+                }
+                pollAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+                const reqEpochBefore = lastObservedSwitchEpoch;
                 try {
-                  const res = await fetch('/api/cluster/status', { cache: 'no-store', credentials: 'same-origin' });
+                  const res = await fetch('/api/cluster/status', {
+                    cache: 'no-store',
+                    credentials: 'same-origin',
+                    signal: pollAbortController ? pollAbortController.signal : undefined
+                  });
                   if (res.status === 401) {
                     if (!window.location.pathname.startsWith('/login')) {
                       window.location.href = '/login?error=session_expired';
@@ -1821,8 +1856,12 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                   }
                   if (!res.ok) return;
                   const data = await res.json();
+                  if (typeof data.connectionSwitchEpoch === 'number' && data.connectionSwitchEpoch < reqEpochBefore) {
+                    return;
+                  }
                   applyTopbarClusterData(data);
                 } catch (e) {
+                  if (e && e.name === 'AbortError') return;
                   applyTopbarClusterData({
                     primaryOnline: false,
                     primaryActive: false,
@@ -1833,6 +1872,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                   });
                 }
               }
+              window.refreshTopbarClusterStatus = pollClusterHealth;
 
               function initThemedSelects() {
                 const selects = document.querySelectorAll('select.app-input');
@@ -1963,22 +2003,64 @@ public class StoreExplorerFluxTemplateView extends FluxView {
               const globalConnSwitcher = document.getElementById('global-connection-switcher');
               if (globalConnSwitcher && globalConnSwitcher.dataset.switchBound !== '1') {
                 globalConnSwitcher.dataset.switchBound = '1';
-                globalConnSwitcher.addEventListener('change', function() {
+                globalConnSwitcher.addEventListener('change', async function() {
                   const selOpt = globalConnSwitcher.options[globalConnSwitcher.selectedIndex];
-                  const connLabel = selOpt ? selOpt.text : globalConnSwitcher.value;
+                  const connId = globalConnSwitcher.value;
+                  const connLabel = selOpt ? selOpt.text : connId;
+                  const mySeq = ++switchSequence;
+                  if (switchAbortController) {
+                    try { switchAbortController.abort(); } catch (e) {}
+                  }
+                  if (pollAbortController) {
+                    try { pollAbortController.abort(); } catch (e) {}
+                  }
+                  switchAbortController = typeof AbortController === 'function' ? new AbortController() : null;
+
                   if (typeof window.showJettraProgressBar === 'function') {
                     window.showJettraProgressBar(
                       '⏳ Cambiando conexión de clúster...',
                       'Conectando a "' + connLabel + '" y sincronizando cluster-state.config. Por favor espere...'
                     );
                   }
-                  const form = document.getElementById('connection-switch-form');
-                  if (form) {
-                    const redir = form.querySelector('input[name="redirectTo"]');
-                    if (redir && window.location && window.location.pathname && window.location.pathname !== '/login') {
-                      redir.value = window.location.pathname;
+                  try {
+                    const res = await fetch('/api/connections/switch', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                      credentials: 'same-origin',
+                      signal: switchAbortController ? switchAbortController.signal : undefined,
+                      body: JSON.stringify({ connectionId: connId })
+                    });
+                    if (mySeq !== switchSequence) return;
+                    const data = await res.json().catch(function() { return null; });
+                    if (mySeq !== switchSequence) return;
+                    if (res.ok && data && data.success) {
+                      if (data.clusterStatus) {
+                        applyTopbarClusterData(data.clusterStatus);
+                      } else {
+                        await pollClusterHealth();
+                      }
+                      const currPath = window.location ? (window.location.pathname || '') : '';
+                      if (currPath.startsWith('/databases') || currPath.startsWith('/explorer') || currPath.startsWith('/users') || currPath.startsWith('/connections')) {
+                        window.location.href = currPath;
+                      }
+                      return;
                     }
-                    setTimeout(function() { form.submit(); }, 30);
+                  } catch (err) {
+                    if (err && err.name === 'AbortError') return;
+                  } finally {
+                    if (mySeq === switchSequence && typeof window.hideJettraProgressBar === 'function') {
+                      window.hideJettraProgressBar();
+                    }
+                  }
+                  if (mySeq === switchSequence) {
+                    const form = document.getElementById('connection-switch-form');
+                    if (form) {
+                      const redir = form.querySelector('input[name="redirectTo"]');
+                      if (redir && window.location && window.location.pathname && window.location.pathname !== '/login') {
+                        redir.value = window.location.pathname;
+                      }
+                      form.submit();
+                    }
                   }
                 });
               }

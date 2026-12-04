@@ -3325,3 +3325,15 @@ Cuando **JettraStoreShell** se conecta a un servidor o clúster remoto (`CONNECT
 
 
 
+
+
+---
+
+## Monitoreo de Sincronización en Tiempo Real y Usuarios del Clúster (RF-84)
+
+1. **Inspección en vivo por nodo (`show nodes` y `show sync`):**
+   - `show nodes` consulta en paralelo la salud y métricas reales (`/api/v1/cluster/metrics`) de cada nodo del anillo, mostrando las columnas **`Sync`** (`SYNCED` / `SYNCING` / `OFFLINE`) y **`Datos (BD/Bkt/Reg/Idx/Us)`** junto al rol Raft y estado operativo.
+   - El comando **`show sync`** (`sync status`) combina la matriz de nodos en vivo con el flujo reciente de eventos de replicación del clúster (`cluster live 15`).
+   - El canal en vivo (`registerClusterConfigSyncListener`) procesa eventos de bases de datos, buckets, índices, registros y transferencia de usuarios para refrescar el estado en tiempo real ante paradas, reinicios y *failover*.
+2. **Administración sincronizada de usuarios y roles:**
+   - Los comandos `show users`, `show grants for <user>`, `create user`, `drop user`, `alter user`, `grant` y `revoke` se sincronizan directamente con el nodo `PRIMARY` vigente mediante `/api/v1/cluster/users` (`JettraClient`), garantizando su replicación hacia todos los `SECONDARY` y visibilidad inmediata en **JettraStoreExplorer**.

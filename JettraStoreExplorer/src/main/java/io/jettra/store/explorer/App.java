@@ -485,6 +485,8 @@ public class App {
         server.get("/connections", (req, resp) -> handleConnectionsGet(req, resp, server));
         server.post("/connections", (req, resp) -> handleConnectionsPost(req, resp));
         server.post("/connections/switch", (req, resp) -> handleConnectionSwitchPost(req, resp));
+        server.post("/api/connections/switch", (req, resp) -> handleConnectionSwitchApi(req, resp));
+        server.post("/api/connections/delete", (req, resp) -> handleConnectionsDeleteApi(req, resp));
 
         // 8. Seguridad y Usuarios (/users)
         server.get("/users", (req, resp) -> handleUsersGet(req, resp, server));
@@ -841,7 +843,7 @@ public class App {
             int restPort = n.getRestPort() > 0 ? n.getRestPort()
                     : (n.getPort() >= 50001 && n.getPort() <= 50099 ? 60000 + (n.getPort() - 50000) : 60001);
             String syncState = n.isActive() ? "ONLINE" : "OFFLINE";
-            long dbCount = 0, bucketCount = 0, recordCount = 0, totalBytes = 0;
+            long dbCount = 0, bucketCount = 0, recordCount = 0, indexCount = 0, userCount = 0, totalBytes = 0;
             String dbsArray = "[]";
             String raw = liveMetricsByNode.get(n.getId());
             if (raw != null) {
@@ -851,6 +853,8 @@ public class App {
                     dbCount = tree.path("databaseCount").asLong(0);
                     bucketCount = tree.path("totalBuckets").asLong(0);
                     recordCount = tree.path("totalRecords").asLong(0);
+                    indexCount = tree.path("totalIndexes").asLong(0);
+                    userCount = tree.path("userCount").asLong(0);
                     totalBytes = tree.path("totalBytes").asLong(0);
                     if (tree.has("databases") && tree.get("databases").isArray()) {
                         dbsArray = tree.get("databases").toString();
@@ -884,6 +888,8 @@ public class App {
                      .append("\"databaseCount\":").append(dbCount).append(",")
                      .append("\"totalBuckets\":").append(bucketCount).append(",")
                      .append("\"totalRecords\":").append(recordCount).append(",")
+                     .append("\"totalIndexes\":").append(indexCount).append(",")
+                     .append("\"userCount\":").append(userCount).append(",")
                      .append("\"totalBytes\":").append(totalBytes).append(",")
                      .append("\"databases\":").append(dbsArray)
                      .append("}");
@@ -1569,8 +1575,12 @@ public class App {
         JettraStorePlugin plugin = JettraStorePlugin.getInstance();
         String msg = req.getQueryParam("msg");
         String editId = req.getQueryParam("edit");
+        String confirmDeleteId = req.getQueryParam("confirm_delete");
         ConnectionProfile editingProfile = (editId != null && !editId.isBlank())
                 ? plugin.findConnectionProfile(editId)
+                : null;
+        ConnectionProfile confirmDeleteProfile = (confirmDeleteId != null && !confirmDeleteId.isBlank())
+                ? plugin.findConnectionProfile(confirmDeleteId)
                 : null;
         String messageText = null;
         if ("connected".equals(msg))
@@ -1578,12 +1588,14 @@ public class App {
         else if ("default_set".equals(msg))
             messageText = "Perfil establecido como predeterminado.";
         else if ("deleted".equals(msg))
-            messageText = "Perfil de conexión eliminado.";
-        else if ("cannot_delete_last".equals(msg)) {
+            messageText = plugin.getActiveConnection() == null
+                    ? "Perfil de conexión eliminado. La sesión activa se cerró de forma segura; seleccione o conecte otro perfil."
+                    : "Perfil de conexión eliminado.";
+        else if ("cannot_delete_last".equals(msg) || "delete_error".equals(msg)) {
             String err = plugin.getLastConnectionSyncError();
             messageText = (err != null && !err.isBlank())
                     ? err
-                    : "No se puede eliminar la única conexión configurada.";
+                    : "Error: no se pudo eliminar la conexión seleccionada.";
         } else if ("saved".equals(msg))
             messageText = "Perfil de conexión guardado exitosamente.";
         else if ("updated".equals(msg))
@@ -1597,7 +1609,7 @@ public class App {
             messageText = "Error de conexión: " + (err != null && !err.isBlank() ? err : "Dirección host:port inválida.");
         }
 
-        Widget content = new ConnectionManagerFluxView(messageText, editingProfile);
+        Widget content = new ConnectionManagerFluxView(messageText, editingProfile, confirmDeleteProfile);
         renderTemplate(resp, server, getLoggedUser(req), "Gestión de Conexiones a Clúster", "connections", content);
     }
 
@@ -1639,7 +1651,7 @@ public class App {
         } else if ("delete".equalsIgnoreCase(action)) {
             String id = form.get("id");
             boolean ok = id != null && plugin.deleteProfile(id);
-            redirect(resp, ok ? "/connections?msg=deleted" : "/connections?msg=cannot_delete_last");
+            redirect(resp, ok ? "/connections?msg=deleted" : "/connections?msg=delete_error");
             return;
         } else if ("save".equalsIgnoreCase(action)) {
             String originalId = form.get("originalId");
@@ -1670,6 +1682,96 @@ public class App {
             return;
         }
         redirect(resp, "/connections");
+    }
+
+    private static void handleConnectionsDeleteApi(HttpRequest req, HttpResponse resp) {
+        if (getLoggedUser(req) == null) {
+            resp.status(HttpStatus.UNAUTHORIZED)
+                    .contentType("application/json; charset=UTF-8")
+                    .body("{\"success\":false,\"error\":\"Sesión no autenticada.\"}");
+            return;
+        }
+        String id = extractRequestParam(req, "id");
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        ConnectionProfile existing = (id != null && !id.isBlank()) ? plugin.findConnectionProfile(id.trim()) : null;
+        boolean wasActive = existing != null && plugin.getActiveConnection() != null
+                && plugin.getActiveConnection().getId().equalsIgnoreCase(existing.getId());
+        String deletedName = existing != null && existing.getName() != null ? existing.getName() : (id != null ? id : "");
+
+        boolean ok = id != null && plugin.deleteProfile(id);
+        if (!ok) {
+            String err = plugin.getLastConnectionSyncError();
+            if (err == null || err.isBlank()) {
+                err = "Error: no se pudo eliminar la conexión seleccionada.";
+            }
+            resp.status(HttpStatus.BAD_REQUEST)
+                    .contentType("application/json; charset=UTF-8")
+                    .body("{\"success\":false,\"error\":\"" + escapeJson(err) + "\"}");
+            return;
+        }
+
+        String msg = wasActive
+                ? "Perfil de conexión '" + deletedName + "' eliminado. La sesión activa fue cerrada de forma segura."
+                : "Perfil de conexión '" + deletedName + "' eliminado exitosamente.";
+        String json = "{"
+                + "\"success\":true,"
+                + "\"deletedId\":\"" + escapeJson(existing != null ? existing.getId() : id.trim()) + "\","
+                + "\"deletedName\":\"" + escapeJson(deletedName) + "\","
+                + "\"wasActive\":" + wasActive + ","
+                + "\"clusterConnected\":" + plugin.isClusterConnected() + ","
+                + "\"canManageUsers\":" + plugin.canManageUsers() + ","
+                + "\"remainingCount\":" + plugin.getConnectionProfiles().size() + ","
+                + "\"message\":\"" + escapeJson(msg) + "\""
+                + "}";
+        resp.status(HttpStatus.OK)
+                .contentType("application/json; charset=UTF-8")
+                .body(json);
+    }
+
+    private static void handleConnectionSwitchApi(HttpRequest req, HttpResponse resp) {
+        if (getLoggedUser(req) == null) {
+            resp.status(HttpStatus.UNAUTHORIZED)
+                    .contentType("application/json; charset=UTF-8")
+                    .body("{\"success\":false,\"error\":\"Sesión no autenticada.\"}");
+            return;
+        }
+        String connectionId = extractRequestParam(req, "connectionId");
+        if (connectionId == null || connectionId.isBlank()) {
+            resp.status(HttpStatus.BAD_REQUEST)
+                    .contentType("application/json; charset=UTF-8")
+                    .body("{\"success\":false,\"error\":\"Debe especificar connectionId.\"}");
+            return;
+        }
+        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        long t0 = System.nanoTime();
+        var res = plugin.connectProfile(connectionId.trim());
+        long switchMs = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
+        if (!res.success()) {
+            resp.status(HttpStatus.BAD_REQUEST)
+                    .contentType("application/json; charset=UTF-8")
+                    .body("{\"success\":false,\"error\":\"" + escapeJson(res.message()) + "\",\"switchLatencyMs\":" + switchMs + "}");
+            return;
+        }
+        ConnectionProfile active = plugin.getActiveConnection();
+        String statusJson = buildClusterStatusJson(plugin);
+        String json = "{"
+                + "\"success\":true,"
+                + "\"activeConnectionId\":\"" + escapeJson(active != null && active.getId() != null ? active.getId() : connectionId.trim()) + "\","
+                + "\"activeConnectionName\":\"" + escapeJson(active != null && active.getName() != null ? active.getName() : "") + "\","
+                + "\"activeConnectionUrl\":\"" + escapeJson(active != null && active.getUrl() != null ? active.getUrl() : "") + "\","
+                + "\"primaryResolved\":" + res.primaryResolved() + ","
+                + "\"primaryNodeId\":\"" + escapeJson(res.primaryNodeId()) + "\","
+                + "\"clusterConnected\":" + plugin.isClusterConnected() + ","
+                + "\"canManageUsers\":" + plugin.canManageUsers() + ","
+                + "\"switchLatencyMs\":" + switchMs + ","
+                + "\"connectionSwitchEpoch\":" + plugin.getConnectionSwitchEpoch() + ","
+                + "\"message\":\"" + escapeJson(res.message()) + "\","
+                + "\"clusterStatus\":" + statusJson
+                + "}";
+        resp.status(HttpStatus.OK)
+                .contentType("application/json; charset=UTF-8")
+                .header("Cache-Control", "no-store, no-cache, must-revalidate")
+                .body(json);
     }
 
     private static void handleConnectionSwitchPost(HttpRequest req, HttpResponse resp) {
@@ -1714,6 +1816,7 @@ public class App {
         if (!requireAuth(req, resp))
             return;
         JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        plugin.syncUsersWithClusterIfConnected();
         String loggedUsername = getLoggedUser(req);
         boolean isAdmin = isLoggedUserAdmin(req);
         String editParam = req.getQueryParam("edit");
@@ -1761,6 +1864,7 @@ public class App {
         Map<String, String> form = parseFormBody(req.getBodyAsString());
         String action = form.get("action");
         JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+        plugin.syncUsersWithClusterIfConnected();
         String loggedUsername = getLoggedUser(req);
         boolean isAdmin = isLoggedUserAdmin(req);
 
@@ -2084,11 +2188,20 @@ public class App {
         long totalPanama = nodes.stream().filter(ServerNodeInfo::isActive).mapToLong(ServerNodeInfo::getPanamaDirectMb)
                 .sum();
 
+        Map<String, String> liveNodeMetrics = fetchLiveSyncMetricsForNodes(plugin, nodes);
+        var metricsMapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        long clusterTotalDbs = 0, clusterTotalBuckets = 0, clusterTotalRecords = 0, clusterTotalIndexes = 0, clusterTotalUsers = 0;
+        long clusterUsersVersion = 0;
+        StringBuilder sigSb = new StringBuilder();
+        sigSb.append(primaryNodeId).append('|').append(activeCount).append('|');
+
         var connState = plugin.getClusterConnectionState();
         var latestSnap = plugin.getLatestPrimaryClusterStatus();
         ConnectionProfile activeProfile = plugin.getActiveConnection();
         String activeConnId = activeProfile != null && activeProfile.getId() != null ? activeProfile.getId() : "";
-        String activeConnName = activeProfile != null && activeProfile.getName() != null ? activeProfile.getName() : "Local Clúster";
+        String activeConnName = activeProfile != null && activeProfile.getName() != null
+                ? activeProfile.getName()
+                : (plugin.isClusterConnected() ? "Local Clúster" : "Sin conexión activa");
         String activeConnUrl = activeProfile != null && activeProfile.getUrl() != null ? activeProfile.getUrl() : "";
         String activeSeeds = connState != null ? connState.clusterIpNodes() : "127.0.0.1:50001";
         String connSource = (connState != null && connState.loadedFromConnectionFile())
@@ -2106,6 +2219,8 @@ public class App {
         json.append("\"activeConnectionUrl\":\"").append(escapeJson(activeConnUrl)).append("\",");
         json.append("\"activeClusterIpNodes\":\"").append(escapeJson(activeSeeds)).append("\",");
         json.append("\"connectionConfigSource\":\"").append(escapeJson(connSource)).append("\",");
+        json.append("\"connectionSwitchEpoch\":").append(plugin.getConnectionSwitchEpoch()).append(",");
+        json.append("\"lastConnectionSwitchMs\":").append(plugin.getLastConnectionSwitchMs()).append(",");
         json.append("\"clusterStatusVersion\":").append(clusterStatusVersion).append(",");
         json.append("\"resolvedPrimaryEndpoint\":\"").append(escapeJson(resolvedPrimaryEndpoint)).append("\",");
         json.append("\"primaryNodeId\":\"").append(escapeJson(primaryNodeId)).append("\",");
@@ -2135,6 +2250,32 @@ public class App {
             ServerNodeInfo n = nodes.get(i);
             if (i > 0)
                 json.append(",");
+            String nSyncState = n.isActive() ? "ONLINE" : "OFFLINE";
+            long nDbs = 0, nBuckets = 0, nRecords = 0, nIndexes = 0, nUsers = 0, nUsersVer = 0;
+            String rawMetric = liveNodeMetrics.get(n.getId());
+            if (rawMetric != null) {
+                try {
+                    var mt = metricsMapper.readTree(rawMetric);
+                    if (mt.has("syncState")) nSyncState = mt.path("syncState").asText(nSyncState);
+                    nDbs = mt.path("databaseCount").asLong(0);
+                    nBuckets = mt.path("totalBuckets").asLong(0);
+                    nRecords = mt.path("totalRecords").asLong(0);
+                    nIndexes = mt.path("totalIndexes").asLong(0);
+                    nUsers = mt.path("userCount").asLong(0);
+                    nUsersVer = mt.path("usersVersion").asLong(0);
+                    if (n == primary || clusterTotalDbs == 0) {
+                        clusterTotalDbs = nDbs;
+                        clusterTotalBuckets = nBuckets;
+                        clusterTotalRecords = nRecords;
+                        clusterTotalIndexes = nIndexes;
+                        clusterTotalUsers = nUsers;
+                        clusterUsersVersion = Math.max(clusterUsersVersion, nUsersVer);
+                    }
+                } catch (Exception ignored) {}
+            }
+            sigSb.append(n.getId()).append(':').append(nSyncState).append(':')
+                 .append(nDbs).append(':').append(nBuckets).append(':').append(nRecords)
+                 .append(':').append(nIndexes).append(':').append(nUsers).append(';');
             json.append("{");
             json.append("\"id\":\"").append(escapeJson(n.getId())).append("\",");
             json.append("\"name\":\"").append(escapeJson(n.getName())).append("\",");
@@ -2145,6 +2286,12 @@ public class App {
             json.append("\"port\":").append(n.getPort()).append(",");
             json.append("\"status\":\"").append(n.getStatus()).append("\",");
             json.append("\"state\":\"").append(n.isActive() ? "ONLINE" : "OFFLINE").append("\",");
+            json.append("\"syncState\":\"").append(escapeJson(nSyncState)).append("\",");
+            json.append("\"databaseCount\":").append(nDbs).append(",");
+            json.append("\"totalBuckets\":").append(nBuckets).append(",");
+            json.append("\"totalRecords\":").append(nRecords).append(",");
+            json.append("\"totalIndexes\":").append(nIndexes).append(",");
+            json.append("\"userCount\":").append(nUsers).append(",");
             json.append("\"active\":").append(n.isActive()).append(",");
             json.append("\"online\":").append(n.isOnline()).append(",");
             json.append("\"latencyMs\":").append(String.format(Locale.US, "%.2f", n.getLatencyMs())).append(",");
@@ -2159,7 +2306,14 @@ public class App {
                     .append(n.getLastError() != null ? "\"" + escapeJson(n.getLastError()) + "\"" : "null");
             json.append("}");
         }
-        json.append("],\"recentTransfers\":[");
+        json.append("],\"totalDatabases\":").append(clusterTotalDbs)
+            .append(",\"totalBuckets\":").append(clusterTotalBuckets)
+            .append(",\"totalRecords\":").append(clusterTotalRecords)
+            .append(",\"totalIndexes\":").append(clusterTotalIndexes)
+            .append(",\"totalUsers\":").append(clusterTotalUsers)
+            .append(",\"usersVersion\":").append(clusterUsersVersion)
+            .append(",\"catalogSignature\":\"").append(escapeJson(sigSb.toString())).append("\"")
+            .append(",\"recentTransfers\":[");
         try {
             List<io.jettra.store.cluster.ClusterLiveEvent> events = io.jettra.store.cluster.JettraClusterEventBus
                     .getInstance().getRecentEvents(20);
@@ -2181,6 +2335,30 @@ public class App {
         }
         json.append("]}");
         return json.toString();
+    }
+
+    private static Map<String, String> fetchLiveSyncMetricsForNodes(JettraStorePlugin plugin, List<ServerNodeInfo> nodes) {
+        Map<String, String> liveMetricsByNode = new java.util.concurrent.ConcurrentHashMap<>();
+        if (nodes == null || nodes.isEmpty()) return liveMetricsByNode;
+        try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            List<java.util.concurrent.Future<?>> futs = new ArrayList<>();
+            for (ServerNodeInfo n : nodes) {
+                if (n.isActive()) {
+                    futs.add(exec.submit(() -> {
+                        int restPort = n.getRestPort() > 0 ? n.getRestPort()
+                                : (n.getPort() >= 50001 && n.getPort() <= 50099 ? 60000 + (n.getPort() - 50000) : 60001);
+                        String json = plugin.getDriverClient().fetchNodeSyncMetricsJson(n.getHost(), restPort, 300);
+                        if (json != null && !json.isBlank()) {
+                            liveMetricsByNode.put(n.getId(), json);
+                        }
+                    }));
+                }
+            }
+            for (var f : futs) {
+                try { f.get(); } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
+        return liveMetricsByNode;
     }
 
     private static void handleNodeShutdownApi(HttpRequest req, HttpResponse resp) {
@@ -2263,22 +2441,34 @@ public class App {
     }
 
     private static String extractNodeIdParam(HttpRequest req) {
-        String id = req.getQueryParam("nodeId");
-        if (id != null && !id.isBlank())
-            return id.trim();
+        return extractRequestParam(req, "nodeId");
+    }
+
+    /**
+     * Extrae un campo por query param, JSON simple o formulario URL-encoded.
+     */
+    private static String extractRequestParam(HttpRequest req, String fieldName) {
+        String direct = req.getQueryParam(fieldName);
+        if (direct != null && !direct.isBlank()) {
+            return direct.trim();
+        }
         String body = req.getBodyAsString();
-        if (body == null || body.isBlank())
+        if (body == null || body.isBlank()) {
             return null;
+        }
         String trimmed = body.trim();
         if (trimmed.startsWith("{")) {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"nodeId\"\\s*:\\s*\"([^\"]+)\"")
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("\"" + java.util.regex.Pattern.quote(fieldName) + "\"\\s*:\\s*\"([^\"]*)\"")
                     .matcher(trimmed);
-            if (m.find())
-                return m.group(1).trim();
+            if (m.find()) {
+                String v = m.group(1).trim();
+                return v.isBlank() ? null : v;
+            }
         }
         Map<String, String> form = parseFormBody(trimmed);
-        String fId = form.get("nodeId");
-        return (fId != null && !fId.isBlank()) ? fId.trim() : null;
+        String fVal = form.get(fieldName);
+        return (fVal != null && !fVal.isBlank()) ? fVal.trim() : null;
     }
 
     private static String escapeJson(String s) {

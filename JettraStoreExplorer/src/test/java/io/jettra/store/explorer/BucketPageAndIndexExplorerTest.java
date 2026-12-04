@@ -37,6 +37,9 @@ public class BucketPageAndIndexExplorerTest {
     private static String prevStateDir;
     private static String prevClusterNodesFile;
     private static String prevConnFile;
+    private static String prevConnDir;
+    private static String prevConnJsonFile;
+    private static String prevClusterCfgPath;
 
     @BeforeAll
     public static void backupConfiguredState() throws Exception {
@@ -45,6 +48,9 @@ public class BucketPageAndIndexExplorerTest {
         prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
         prevClusterNodesFile = System.getProperty("jettra.explorer.cluster.nodes.file");
         prevConnFile = System.getProperty("jettra.connection.config.file");
+        prevConnDir = System.getProperty("jettra.explorer.connections.dir");
+        prevConnJsonFile = System.getProperty("jettra.explorer.connections.file");
+        prevClusterCfgPath = System.getProperty("cluster.config.path");
 
         tempTestDir = Files.createTempDirectory("jettra-rf59-explorer-");
         System.setProperty("jettra.storage.path", tempTestDir.resolve("data").toAbsolutePath().toString());
@@ -53,6 +59,10 @@ public class BucketPageAndIndexExplorerTest {
                 tempTestDir.resolve("config/explorer-nodes.properties").toAbsolutePath().toString());
         System.setProperty("jettra.connection.config.file",
                 tempTestDir.resolve("config/connection.properties").toAbsolutePath().toString());
+        System.setProperty("jettra.explorer.connections.dir",
+                tempTestDir.resolve("conecction").toAbsolutePath().toString());
+        System.setProperty("jettra.explorer.connections.file",
+                tempTestDir.resolve("config/connections.json").toAbsolutePath().toString());
     }
 
     @AfterAll
@@ -69,6 +79,12 @@ public class BucketPageAndIndexExplorerTest {
             restoreProp("jettra.cluster_state_config_dir", prevStateDir);
             restoreProp("jettra.explorer.cluster.nodes.file", prevClusterNodesFile);
             restoreProp("jettra.connection.config.file", prevConnFile);
+            restoreProp("jettra.explorer.connections.dir", prevConnDir);
+            restoreProp("jettra.explorer.connections.file", prevConnJsonFile);
+            restoreProp("cluster.config.path", prevClusterCfgPath);
+            try {
+                JettraStorePlugin.getInstance().reloadRuntimeConfiguration();
+            } catch (Exception ignored) {}
             if (suiteStateBackup != null) {
                 suiteStateBackup.close();
                 suiteStateBackup = null;
@@ -115,12 +131,26 @@ public class BucketPageAndIndexExplorerTest {
         sProps.setProperty("jettra.security.enabled", "false");
         sProps.setProperty("jettra.samples.autoload", "false");
 
+        Path cfgDir = Files.createDirectories(tempTestDir.resolve("config"));
+        Path clusterCfg = cfgDir.resolve("cluster.config");
+        var topo = List.of(new io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo(
+                "node-exp-rf59", "PRIMARY", "127.0.0.1", grpcPort, restPort, storageDir.toAbsolutePath().toString()));
+        byte[] stateBytes = io.jettra.store.core.JettraConfigValidator.buildCanonicalClusterStateBytes(
+                topo, Map.of("node-exp-rf59", "RUNNING"), null, 1L, "rf59-exp");
+        io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(clusterCfg, stateBytes);
+        io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(
+                stateDir.resolve(io.jettra.store.core.JettraConfigValidator.CLUSTER_STATE_FILENAME), stateBytes);
+        System.setProperty("cluster.config.path", clusterCfg.toAbsolutePath().toString());
+        Files.writeString(cfgDir.resolve("connection.properties"),
+                "cluster.ip.nodes=127.0.0.1:" + grpcPort + "\nusername=admin\nmultinode=false\n");
+
         JettraStoreServer server = new JettraStoreServer(new JettraStoreConfig(sProps, new Properties(), sProps));
         server.start();
         String dbName = "almacen_rf59_db";
         JettraStorePlugin plugin = JettraStorePlugin.getInstance();
         try {
             plugin.reloadRuntimeConfiguration();
+            plugin.applyAndSaveClusterConnection("127.0.0.1:" + grpcPort, "admin", false);
             plugin.setExplorerServerEndpoint("127.0.0.1", grpcPort);
 
             var db = server.getOrCreateDatabase(dbName);

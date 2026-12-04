@@ -961,3 +961,45 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
 
 
 
+
+
+---
+
+## Sincronización Integral en Tiempo Real de Estado, Datos y Usuarios (RF-84)
+
+1. **Actualización reactiva vía SSE (`/api/cluster/events`) y `/api/cluster/status`:**
+   - **JettraStoreExplorer** consulta en paralelo las métricas reales `/api/v1/cluster/metrics` de cada nodo activo (`App.fetchLiveSyncMetricsForNodes`) e incluye por nodo `syncState`, `databaseCount`, `totalBuckets`, `totalRecords`, `totalIndexes`, `userCount` y `catalogSignature`.
+   - En la vista `/cluster` (`ClusterFluxView`), cada tarjeta de nodo actualiza en vivo los indicadores `Sincronización` (`SYNCED` / `SYNCING` / `LAGGING` / `OFFLINE`) e `Inventario Nodo` (`BDs / Buckets / Registros / Índices / Usuarios`).
+   - En `/databases`, `/explorer` y `/users` (`StoreExplorerFluxTemplateView`), al detectar cambios en `catalogSignature` sin edición activa de formularios ni modales abiertos, la vista se actualiza automáticamente sin recarga manual.
+2. **Propagación de usuarios hacia el clúster:**
+   - Las altas, ediciones, bajas y asignaciones de permisos por base de datos en `JettraStorePlugin` se sincronizan con el nodo `PRIMARY` activo (`JettraClient.syncClusterUserAction`) para su replicación hacia todos los `SECONDARY`, y `/users` refresca automáticamente las cuentas creadas desde **JettraStoreShell**.
+
+---
+
+## Diálogo de Confirmación al Eliminar Conexiones en `/connections` (RF-85)
+
+1. **Modal de confirmación JettraFlux / Flowbite CSS / Vanilla JS (`ConnectionManagerFluxView`):**
+   - Al hacer clic en **🗑️ Eliminar** (`.js-delete-connection-btn` o envío de `.js-connection-delete-form`) en `/connections`, Vanilla JS intercepta la acción sin usar `window.confirm` nativo y abre el diálogo modal `#deleteConnectionModal` (`role="dialog"`, `aria-modal="true"`).
+   - El modal muestra el nombre/alias (`#deleteConnModalName`), el identificador (`#deleteConnModalId`), el destino host/puerto (`#deleteConnModalUrl`), una advertencia cuando la conexión está activa (`#deleteConnActiveWarning`) y el aviso de que la acción es irreversible.
+2. **Cancelación, cierre seguro y manejo de errores:**
+   - Presionar **Cancelar** (`#cancelDeleteConnectionBtn`), el botón de cierre (`#closeDeleteConnectionModalBtn`), hacer clic fuera de la tarjeta del modal o pulsar la tecla `Escape` cierra el diálogo sin eliminar la conexión ni modificar la lista en `/connections`.
+   - Si el backend rechaza la eliminación (por ejemplo, perfil inexistente o último perfil restante), `#deleteConnModalError` muestra el error dentro del modal y restaura el botón de confirmación para no bloquear la interfaz.
+3. **Eliminación reactiva y limpieza de sesión activa (`App` y `JettraStorePlugin`):**
+   - Al confirmar (`#confirmDeleteConnectionBtn`), se envía `POST /api/connections/delete` de forma asíncrona mostrando el indicador global de progreso (`showJettraProgressBar` / `hideJettraProgressBar`), se cierra el modal, se refresca reactivamente `#connections-profiles-grid` junto con `#global-connection-switcher` y se muestra la notificación de éxito en `#connections-reactive-flash`.
+   - Cuando la conexión eliminada era la activa, `JettraStorePlugin.deleteProfile(String)` cierra `driverClient`, limpia `activeConnection`, establece `connected = false` y emite `notifyClusterChanged()`, actualizando `/api/cluster/status` (`Sin conexión activa`, `clusterConnected=false`, `canManageUsers=false`) y deshabilitando de inmediato los controles dependientes como el botón **Usuarios**.
+
+---
+
+## Optimización de Rendimiento y Latencia al Cambiar de Conexión (RF-87)
+
+1. **Eliminación de cuellos de botella en `JettraStorePlugin` y `JettraClient`:**
+   - **Paso único sin duplicidad:** `JettraStorePlugin.connectProfile(String)` ejecuta un flujo unificado (`applyEndpointsInternal`) evitando el doble parseo de `cluster-state.config`, doble cierre/reapertura de cliente y doble sincronización que ocurrían anteriormente. Además, `JettraClient.connect(..., boolean clusterMultinodeActive)` evita releer `microprofile-config.properties` en cada cambio de conexión.
+   - **Descubrimiento y sondeo paralelo con Virtual Threads:** `JettraClient.fetchPrimaryClusterStatus(...)` sondea las semillas del clúster (y candidatos de failover) concurrentemente mediante `Executors.newVirtualThreadPerTaskExecutor()`, retornando en cuanto responde el `PRIMARY` vigente en lugar de esperar timeouts secuenciales `O(N * timeout)`. Del mismo modo, `JettraStorePlugin` verifica la alcanzabilidad TCP de todos los nodos en paralelo y difiere la persistencia de nodos y la sincronización ligera de catálogo a un Virtual Thread en segundo plano sin bloquear el cambio de conexión.
+2. **Liberación asíncrona de recursos y protección contra *race conditions*:**
+   - Al cambiar o desconectar una conexión, `closeDriverClientAsync(...)` desacopla de inmediato el `JettraClient` previo (`0 ms` de bloqueo) y libera sus recursos en un Virtual Thread dedicado.
+   - `JettraStorePlugin` mantiene una época monotónica (`connectionSwitchEpoch`) verificada antes y después de las fases de red y en `refreshAllNodeStatuses(...)` / `syncDatabasesFromPrimary(...)`, descartando cualquier respuesta tardía o huérfana de conexiones previas.
+3. **Conmutación reactiva en la UI y trazabilidad de latencia (`App` y `StoreExplorerFluxTemplateView`):**
+   - El selector `#global-connection-switcher` invoca de forma asíncrona `POST /api/connections/switch` usando `AbortController` y secuencia monotónica (`switchSequence`), abortando tanto cambios previos en curso como sondeos `/api/cluster/status` obsoletos, e ignora respuestas con `connectionSwitchEpoch` menor al vigente.
+   - El backend registra `[JettraStore Explorer] ⚡ Cambio de conexión ... completado en X ms` y expone `switchLatencyMs`, `lastConnectionSwitchMs` y `connectionSwitchEpoch` en `/api/connections/switch` y `/api/cluster/status`.
+
+

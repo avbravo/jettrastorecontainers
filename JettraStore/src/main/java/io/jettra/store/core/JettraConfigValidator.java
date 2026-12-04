@@ -217,6 +217,8 @@ public final class JettraConfigValidator {
                 if (parent != null) {
                     Path siblingMp = parent.resolve("microprofile-config.properties");
                     if (Files.exists(siblingMp)) return siblingMp;
+                    Path siblingConfMp = parent.resolve("conf/microprofile-config.properties");
+                    if (Files.exists(siblingConfMp)) return siblingConfMp;
                     Path siblingCfgMp = parent.resolve("config/microprofile-config.properties");
                     if (Files.exists(siblingCfgMp)) return siblingCfgMp;
                     Path siblingMetaMp = parent.resolve("META-INF/microprofile-config.properties");
@@ -226,11 +228,14 @@ public final class JettraConfigValidator {
         }
 
         Path[] candidates = {
+            Path.of("/conf/microprofile-config.properties"),
+            Path.of("conf/microprofile-config.properties"),
             Path.of(DEFAULT_MICROPROFILE_CONFIG_PATH),
             Path.of("/config/microprofile-config.properties"),
             Path.of("microprofile-config.properties"),
             Path.of("src/main/resources/META-INF/microprofile-config.properties"),
             Path.of("src/main/resources/microprofile-config.properties"),
+            Path.of("../conf/microprofile-config.properties"),
             Path.of("../config/microprofile-config.properties"),
             Path.of("../microprofile-config.properties"),
             Path.of("config/jettraserver.config"),
@@ -311,10 +316,13 @@ public final class JettraConfigValidator {
         }
 
         Path[] candidates = {
+            Path.of("/conf/cluster.config"),
+            Path.of("conf/cluster.config"),
             Path.of(DEFAULT_CLUSTER_CONFIG_PATH),
             Path.of("cluster.config"),
             Path.of("config/cluster-config.properties"),
             Path.of("cluster-config.properties"),
+            Path.of("../conf/cluster.config"),
             Path.of("../config/cluster.config"),
             Path.of("../cluster.config"),
             Path.of("config/jettra.config"),
@@ -614,13 +622,10 @@ public final class JettraConfigValidator {
             mpStateDir = firstNonBlankProperty(mpProps, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
         }
         if (configured == null && mpStateDir == null) {
-            String explicitMp = System.getProperty("microprofile.config.file", System.getenv("MP_CONFIG_FILE"));
-            if (explicitMp != null && !explicitMp.isBlank()) {
-                Path explicitMpPath = Path.of(expandPathPlaceholders(explicitMp));
-                if (Files.exists(explicitMpPath)) {
-                    Properties loadedMp = loadProperties(explicitMpPath);
-                    mpStateDir = firstNonBlankProperty(loadedMp, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
-                }
+            Path externalMp = locateExternalConfMicroProfileConfig();
+            if (externalMp != null && Files.exists(externalMp)) {
+                Properties loadedMp = loadProperties(externalMp);
+                mpStateDir = firstNonBlankProperty(loadedMp, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
             }
         }
         boolean mpIsDefault = (mpStateDir == null
@@ -671,7 +676,205 @@ public final class JettraConfigValidator {
                 : (isDockerEnvironment() ? "/jettra/cluster-state" : DEFAULT_CLUSTER_STATE_CONFIG_DIR);
         }
         String expanded = expandPathPlaceholders(configured);
-        return Path.of(expanded).toAbsolutePath().normalize();
+        try {
+            return Path.of(expanded).toAbsolutePath().normalize();
+        } catch (java.nio.file.InvalidPathException ex) {
+            String msg = "Ruta inválida en 'jettra.cluster_state_config_dir' ('" + configured + "'): " + ex.getMessage();
+            System.err.println("[JettraStore] " + msg);
+            throw new JettraConfigurationException(msg, ex);
+        }
+    }
+
+    /**
+     * Resuelve el directorio configurado en {@code jettra.storage.path}
+     * (propiedad del sistema, variable de entorno, {@code microprofile-config.properties} o valor por defecto).
+     */
+    public static Path resolveStoragePathDirPath(Properties mpProps) {
+        String configured = null;
+        for (String sp : new String[]{"jettra.storage.path", "storage.path", "data.dir"}) {
+            String val = System.getProperty(sp);
+            if (val != null && !val.isBlank()) {
+                configured = val.trim();
+                break;
+            }
+        }
+        if (configured == null) {
+            for (String ev : new String[]{"JETTRA_STORAGE_PATH", "STORAGE_PATH", "JETTRA_DATA_DIR", "DATA_DIR"}) {
+                String val = System.getenv(ev);
+                if (val != null && !val.isBlank()) {
+                    configured = val.trim();
+                    break;
+                }
+            }
+        }
+        if (configured == null && mpProps != null) {
+            configured = firstNonBlankProperty(mpProps, "jettra.storage.path", "storage.path", "data.dir");
+        }
+        if (configured == null) {
+            Path externalMp = locateExternalConfMicroProfileConfig();
+            if (externalMp != null && Files.exists(externalMp)) {
+                Properties loadedMp = loadProperties(externalMp);
+                configured = firstNonBlankProperty(loadedMp, "jettra.storage.path", "storage.path", "data.dir");
+            }
+        }
+        if (configured == null || configured.isBlank()) {
+            configured = isDockerEnvironment() ? "/jettra/data" : "~/jettra/data";
+        }
+        String expanded = expandPathPlaceholders(configured);
+        try {
+            return Path.of(expanded).toAbsolutePath().normalize();
+        } catch (java.nio.file.InvalidPathException ex) {
+            String msg = "Ruta inválida en 'jettra.storage.path' ('" + configured + "'): " + ex.getMessage();
+            System.err.println("[JettraStore] " + msg);
+            throw new JettraConfigurationException(msg, ex);
+        }
+    }
+
+    /**
+     * Garantiza de forma idempotente que {@code dir} exista (creando directorios padres con
+     * {@link Files#createDirectories}) y posea permisos efectivos de lectura y escritura.
+     */
+    public static Path ensureDirectoryReady(Path dir, String propertyKey) {
+        if (dir == null) {
+            String msg = "La ruta configurada para '" + propertyKey + "' es nula o inválida.";
+            System.err.println("[JettraStore] " + msg);
+            throw new JettraConfigurationException(msg);
+        }
+        try {
+            if (!Files.exists(dir)) {
+                Files.createDirectories(dir);
+                System.out.printf("[JettraStore] Directorio '%s' creado automáticamente en: %s%n",
+                    propertyKey, dir.toAbsolutePath().normalize());
+            }
+            if (!Files.isDirectory(dir)) {
+                String msg = "La ruta '" + propertyKey + "' existe pero no es un directorio válido: " + dir;
+                System.err.println("[JettraStore] " + msg);
+                throw new JettraConfigurationException(msg);
+            }
+            if (!Files.isReadable(dir) || !Files.isWritable(dir)) {
+                String msg = "Permisos insuficientes (lectura/escritura requeridos) en '" + propertyKey + "': " + dir;
+                System.err.println("[JettraStore] " + msg);
+                throw new JettraConfigurationException(msg);
+            }
+            return dir;
+        } catch (JettraConfigurationException ex) {
+            throw ex;
+        } catch (IOException | RuntimeException ex) {
+            String msg = "No se pudo crear o acceder al directorio '" + propertyKey + "' ('" + dir + "'): " + ex.getMessage();
+            System.err.println("[JettraStore] " + msg);
+            throw new JettraConfigurationException(msg, ex);
+        }
+    }
+
+    /**
+     * Si una ruta {@code /jettra/...} no es accesible fuera de contenedor Docker, resuelve de forma segura
+     * el respaldo equivalente bajo {@code user.home/jettra/...}.
+     */
+    public static Path resolveEffectiveStorageDirectory(Path candidate, String resolvedPath) {
+        if (candidate == null || resolvedPath == null) {
+            return candidate;
+        }
+        String norm = resolvedPath.trim();
+        boolean isContainerJettraPath = norm.equals("/jettra") || norm.startsWith("/jettra/") || norm.startsWith("/jettra\\");
+        if (isContainerJettraPath && !isDockerEnvironment() && !canCreateOrWriteDirectory(candidate)) {
+            String userHome = System.getProperty("user.home");
+            if (userHome != null && !userHome.isBlank()) {
+                return Path.of(userHome, norm.substring(1)).toAbsolutePath().normalize();
+            }
+        }
+        return candidate;
+    }
+
+    private static boolean canCreateOrWriteDirectory(Path dir) {
+        try {
+            if (Files.exists(dir)) {
+                return Files.isDirectory(dir) && Files.isWritable(dir) && Files.isReadable(dir);
+            }
+            Path probe = dir.toAbsolutePath().normalize();
+            while (probe != null && !Files.exists(probe)) {
+                probe = probe.getParent();
+            }
+            return probe != null && Files.isDirectory(probe) && Files.isWritable(probe);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Localiza un archivo {@code microprofile-config.properties} externo en disco
+     * (propiedad explícita, {@code /conf/microprofile-config.properties}, {@code conf/microprofile-config.properties},
+     * {@code /config/microprofile-config.properties} o {@code config/microprofile-config.properties}).
+     */
+    public static Path locateExternalConfMicroProfileConfig() {
+        String explicitMp = System.getProperty("microprofile.config.file", System.getenv("MP_CONFIG_FILE"));
+        if (explicitMp != null && !explicitMp.isBlank()) {
+            try {
+                Path p = Path.of(expandPathPlaceholders(explicitMp.trim()));
+                if (Files.exists(p)) {
+                    return p;
+                }
+            } catch (Exception ignored) {}
+        }
+        Path[] externalCandidates = {
+            Path.of("/conf/microprofile-config.properties"),
+            Path.of("conf/microprofile-config.properties"),
+            Path.of("/config/microprofile-config.properties"),
+            Path.of("config/microprofile-config.properties")
+        };
+        for (Path c : externalCandidates) {
+            if (Files.exists(c)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * RF-88: Verifica en cada instancia de JettraStore si existen {@code /conf/microprofile-config.properties}
+     * (o rutas {@code conf/} / {@code config/}) y crea automáticamente {@code jettra.storage.path} y
+     * {@code jettra.cluster_state_config_dir} cuando aún no existen.
+     */
+    public static void ensureConfiguredDirectoriesFromConfFile(Path confFile) {
+        if (confFile == null || !Files.exists(confFile)) {
+            return;
+        }
+        Properties confProps = loadProperties(confFile);
+        if (confProps.isEmpty()) {
+            return;
+        }
+        String rawStorage = firstNonBlankProperty(confProps, "jettra.storage.path", "storage.path", "data.dir");
+        if (rawStorage != null) {
+            String expandedStorage = expandPathPlaceholders(rawStorage);
+            try {
+                Path candidate = Path.of(expandedStorage).toAbsolutePath().normalize();
+                Path effective = resolveEffectiveStorageDirectory(candidate, expandedStorage);
+                ensureDirectoryReady(effective, "jettra.storage.path");
+            } catch (java.nio.file.InvalidPathException ex) {
+                throw new JettraConfigurationException(
+                    "Ruta inválida en 'jettra.storage.path' ('" + rawStorage + "'): " + ex.getMessage(), ex);
+            }
+        }
+        String rawStateDir = firstNonBlankProperty(confProps, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
+        if (rawStateDir != null) {
+            String expandedState = expandPathPlaceholders(rawStateDir);
+            try {
+                Path stateDir = Path.of(expandedState).toAbsolutePath().normalize();
+                ensureDirectoryReady(stateDir, "jettra.cluster_state_config_dir");
+            } catch (java.nio.file.InvalidPathException ex) {
+                throw new JettraConfigurationException(
+                    "Ruta inválida en 'jettra.cluster_state_config_dir' ('" + rawStateDir + "'): " + ex.getMessage(), ex);
+            }
+        }
+    }
+
+    /**
+     * Garantiza que {@code jettra.storage.path} exista (creándolo con {@code Files.createDirectories})
+     * y posea permisos efectivos de lectura y escritura antes de iniciar el nodo.
+     */
+    public static Path ensureStoragePathDirExists(Properties mpProps) {
+        Path raw = resolveStoragePathDirPath(mpProps);
+        Path effective = resolveEffectiveStorageDirectory(raw, raw.toString());
+        return ensureDirectoryReady(effective, "jettra.storage.path");
     }
 
     /**
@@ -679,24 +882,7 @@ public final class JettraConfigValidator {
      * y posea permisos efectivos de lectura y escritura antes de iniciar el nodo.
      */
     public static Path ensureClusterStateConfigDirExists(Properties mpProps) {
-        Path dir = resolveClusterStateConfigDirPath(mpProps);
-        try {
-            if (!Files.exists(dir)) {
-                Files.createDirectories(dir);
-                System.out.printf("[JettraStore] Directorio de estado del clúster creado automáticamente en: %s%n", dir);
-            }
-            if (!Files.isDirectory(dir)) {
-                throw new JettraConfigurationException("La ruta 'jettra.cluster_state_config_dir' no es un directorio válido: " + dir);
-            }
-            if (!Files.isReadable(dir) || !Files.isWritable(dir)) {
-                throw new JettraConfigurationException(
-                    "Permisos insuficientes (lectura/escritura requeridos) en 'jettra.cluster_state_config_dir': " + dir);
-            }
-            return dir;
-        } catch (IOException ex) {
-            throw new JettraConfigurationException(
-                "No se pudo crear o acceder al directorio 'jettra.cluster_state_config_dir' ('" + dir + "'): " + ex.getMessage());
-        }
+        return ensureDirectoryReady(resolveClusterStateConfigDirPath(mpProps), "jettra.cluster_state_config_dir");
     }
 
     /**
@@ -760,6 +946,7 @@ public final class JettraConfigValidator {
             dbPath = target;
         }
         Properties mpProps = loadProperties(dbPath, "/META-INF/microprofile-config.properties", "/microprofile-config.properties");
+        ensureStoragePathDirExists(mpProps);
         ensureClusterStateConfigDirExists(mpProps);
     }
 
@@ -2248,6 +2435,227 @@ cluster.index.max.inmemory.keys = 100000
     }
 
     /**
+     * Edita atómicamente los atributos de un nodo existente (rol, IP, puerto gRPC, puerto REST y estado)
+     * en {@code cluster-state.config}, validando integridad/unicidad de puertos y aumentando {@code cluster.state.version}.
+     * Los parámetros nulos/vacíos o puertos {@code <= 0} conservan el valor actual del nodo.
+     */
+    public static byte[] editNodeInStateFile(
+            Path stateFile,
+            String nodeId,
+            String newRole,
+            String newIp,
+            int newGrpcPort,
+            int newRestPort,
+            String newStatus,
+            String updatedBy) {
+        if (stateFile == null || nodeId == null || nodeId.isBlank()) {
+            return null;
+        }
+        ReentrantLock lock = lockForStateFile(stateFile);
+        lock.lock();
+        try {
+            if (!Files.exists(stateFile) || Files.size(stateFile) == 0L) {
+                return null;
+            }
+            Properties props = new Properties();
+            try (InputStream is = Files.newInputStream(stateFile)) {
+                props.load(is);
+            }
+            List<ClusterNodeInfo> before = parseExplicitClusterNodes(props);
+            ClusterNodeInfo existing = findNodeInCluster(before, nodeId.trim());
+            if (existing == null) {
+                return null;
+            }
+            String resolvedRole = (newRole != null && !newRole.isBlank())
+                ? newRole.trim().toUpperCase(Locale.ROOT)
+                : existing.role();
+            String resolvedIp = (newIp != null && !newIp.isBlank())
+                ? newIp.trim()
+                : existing.ip();
+            int resolvedGrpc = newGrpcPort > 0 ? newGrpcPort : existing.grpcPort();
+            int resolvedRest = newRestPort > 0 ? newRestPort : existing.restPort();
+
+            ValidationResult candidateCheck = validateCandidateNode(
+                before, existing.id(), resolvedIp, resolvedGrpc, resolvedRest, true);
+            if (!candidateCheck.isValid()) {
+                throw new IllegalArgumentException(candidateCheck.getSummary());
+            }
+
+            Map<String, String> statuses = parseClusterNodeStatuses(props);
+            List<ClusterNodeInfo> updatedNodes = new ArrayList<>(before.size());
+            boolean promotingToPrimary = "PRIMARY".equalsIgnoreCase(resolvedRole);
+            for (ClusterNodeInfo cn : before) {
+                if (cn.id().equalsIgnoreCase(existing.id())) {
+                    updatedNodes.add(new ClusterNodeInfo(
+                        existing.id(), resolvedRole, resolvedIp, resolvedGrpc, resolvedRest, cn.storagePath(), cn.nodeNumber()));
+                } else if (promotingToPrimary && "PRIMARY".equalsIgnoreCase(cn.role())) {
+                    updatedNodes.add(new ClusterNodeInfo(
+                        cn.id(), "SECONDARY", cn.ip(), cn.grpcPort(), cn.restPort(), cn.storagePath(), cn.nodeNumber()));
+                } else {
+                    updatedNodes.add(cn);
+                }
+            }
+            if (newStatus != null && !newStatus.isBlank()) {
+                statuses.put(existing.id().toLowerCase(Locale.ROOT), newStatus.trim().toUpperCase(Locale.ROOT));
+            }
+
+            long nextVer = Math.max(1L, parseClusterStateVersion(props) + 1L);
+            byte[] newBytes = buildCanonicalClusterStateBytes(updatedNodes, statuses, props, nextVer, updatedBy);
+            ValidationResult integrity = validateClusterConfigIntegrity(newBytes);
+            if (!integrity.isValid()) {
+                throw new IllegalArgumentException("Integridad fallida al editar nodo '" + existing.id() + "': " + integrity.getSummary());
+            }
+            writeClusterConfigAtomically(stateFile, newBytes);
+            return newBytes;
+        } catch (IOException ex) {
+            throw new RuntimeException("Error editando nodo '" + nodeId + "' en '" + stateFile + "': " + ex.getMessage(), ex);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Remueve atómicamente un nodo no-PRIMARY de {@code cluster-state.config}, re-indexando la topología,
+     * incrementando {@code cluster.state.version} y devolviendo los bytes canónicos persistidos (o {@code null} si no existía).
+     */
+    public static byte[] removeNodeFromStateFile(Path stateFile, String nodeId, String updatedBy) {
+        if (stateFile == null || nodeId == null || nodeId.isBlank()) {
+            return null;
+        }
+        ReentrantLock lock = lockForStateFile(stateFile);
+        lock.lock();
+        try {
+            if (!Files.exists(stateFile) || Files.size(stateFile) == 0L) {
+                return null;
+            }
+            Properties props = new Properties();
+            try (InputStream is = Files.newInputStream(stateFile)) {
+                props.load(is);
+            }
+            List<ClusterNodeInfo> nodes = parseExplicitClusterNodes(props);
+            String cleanTargetId = nodeId.trim();
+            ClusterNodeInfo target = findNodeInCluster(nodes, cleanTargetId);
+            if (target == null) {
+                return null;
+            }
+            if ("PRIMARY".equalsIgnoreCase(target.role())) {
+                throw new IllegalArgumentException("No se puede remover el nodo PRIMARY activo ('" + target.id() + "').");
+            }
+            List<ClusterNodeInfo> remaining = new ArrayList<>();
+            for (ClusterNodeInfo cn : nodes) {
+                if (!cn.id().equalsIgnoreCase(target.id())) {
+                    remaining.add(cn);
+                }
+            }
+            if (remaining.isEmpty()) {
+                return null;
+            }
+            Map<String, String> statuses = parseClusterNodeStatuses(props);
+            statuses.remove(target.id().toLowerCase(Locale.ROOT));
+
+            long nextVer = Math.max(1L, parseClusterStateVersion(props) + 1L);
+            byte[] newBytes = buildCanonicalClusterStateBytes(remaining, statuses, props, nextVer, updatedBy);
+            ValidationResult integrity = validateClusterConfigIntegrity(newBytes);
+            if (!integrity.isValid()) {
+                throw new IllegalArgumentException("Integridad fallida tras remover nodo '" + target.id() + "': " + integrity.getSummary());
+            }
+            writeClusterConfigAtomically(stateFile, newBytes);
+            return newBytes;
+        } catch (IOException ex) {
+            throw new RuntimeException("Error removiendo nodo '" + nodeId + "' de '" + stateFile + "': " + ex.getMessage(), ex);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Normaliza un {@code cluster-state.config} recibido en el PRIMARY asignándole la siguiente versión
+     * autoritativa ({@code >= minNextVersion}) y preservando nodos, estados y metadatos de clúster.
+     */
+    public static byte[] canonicalizeClusterStateWithNextVersion(
+            byte[] incomingBytes, long minNextVersion, String updatedBy) throws IOException {
+        if (incomingBytes == null || incomingBytes.length == 0) {
+            return new byte[0];
+        }
+        Properties props = new Properties();
+        try (var bais = new java.io.ByteArrayInputStream(incomingBytes)) {
+            props.load(bais);
+        }
+        List<ClusterNodeInfo> nodes = parseExplicitClusterNodes(props);
+        if (nodes.isEmpty()) {
+            return new byte[0];
+        }
+        Map<String, String> statuses = parseClusterNodeStatuses(props);
+        long incomingVer = parseClusterStateVersion(props);
+        long effectiveVer = Math.max(Math.max(1L, minNextVersion), incomingVer);
+        return buildCanonicalClusterStateBytes(nodes, statuses, props, effectiveVer, updatedBy);
+    }
+
+    /**
+     * Determina si existen diferencias semánticas (nodos, roles, IPs, puertos, estados o propiedades de clúster)
+     * entre dos snapshots de {@code cluster-state.config}, ignorando metadatos volátiles como versión y epoch.
+     */
+    public static boolean hasSemanticTopologyDifference(Properties a, Properties b) {
+        if (a == null && b == null) return false;
+        if (a == null || b == null) return true;
+        List<ClusterNodeInfo> nodesA = parseExplicitClusterNodes(a);
+        List<ClusterNodeInfo> nodesB = parseExplicitClusterNodes(b);
+        if (nodesA.size() != nodesB.size()) {
+            return true;
+        }
+        Map<String, String> stA = parseClusterNodeStatuses(a);
+        Map<String, String> stB = parseClusterNodeStatuses(b);
+        Map<String, ClusterNodeInfo> mapB = new HashMap<>();
+        for (ClusterNodeInfo nb : nodesB) {
+            mapB.put(nb.id().toLowerCase(Locale.ROOT), nb);
+        }
+        for (ClusterNodeInfo na : nodesA) {
+            String key = na.id().toLowerCase(Locale.ROOT);
+            ClusterNodeInfo nb = mapB.get(key);
+            if (nb == null) return true;
+            if (!na.role().equalsIgnoreCase(nb.role())) return true;
+            if (!na.ip().equalsIgnoreCase(nb.ip())) return true;
+            if (na.grpcPort() != nb.grpcPort()) return true;
+            if (na.restPort() != nb.restPort()) return true;
+            String sa = stA.getOrDefault(key, "RUNNING");
+            String sb = stB.getOrDefault(key, "RUNNING");
+            if (!sa.equalsIgnoreCase(sb)) return true;
+        }
+        String[] metaKeys = {
+            "cluster.name", "cluster.consensus.protocol", "cluster.ring.enabled",
+            "cluster.heartbeat.interval.ms", "cluster.election.timeout.ms",
+            "cluster.index.initial.capacity", "cluster.index.max.inmemory.keys"
+        };
+        for (String mk : metaKeys) {
+            String va = a.getProperty(mk, "").trim();
+            String vb = b.getProperty(mk, "").trim();
+            if (!va.equals(vb)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Calcula una firma compacta {@code "<version>:<crc32hex>"} para detectar divergencias
+     * de {@code cluster-state.config} entre el nodo PRIMARY y los nodos SECONDARY en tiempo real.
+     */
+    public static String computeClusterStateSignature(byte[] rawBytes) {
+        if (rawBytes == null || rawBytes.length == 0) {
+            return "";
+        }
+        long ver = 0L;
+        try {
+            Properties props = new Properties();
+            try (var bais = new java.io.ByteArrayInputStream(rawBytes)) {
+                props.load(bais);
+            }
+            ver = parseClusterStateVersion(props);
+        } catch (Exception ignored) {}
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(rawBytes);
+        return ver + ":" + Long.toHexString(crc.getValue());
+    }
+
+    /**
      * Elimina dinámicamente un nodo del archivo de estado persistente especificado o de {@code cluster-state.config}.
      */
     public static synchronized boolean removeDynamicNodeFromClusterConfig(String nodeId) {
@@ -2393,6 +2801,7 @@ cluster.index.max.inmemory.keys = 100000
                 "PRIMARY");
             boolean isPrimaryDocker = "PRIMARY".equalsIgnoreCase(dockerRole);
 
+            ensureStoragePathDirExists(mpDocker);
             Path dockerStateDir = ensureClusterStateConfigDirExists(mpDocker);
             Path dockerStateFile = dockerStateDir.resolve(CLUSTER_STATE_FILENAME);
             Path dockerSeed = isPrimaryDocker

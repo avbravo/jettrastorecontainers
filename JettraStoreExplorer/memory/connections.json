@@ -1,28 +1,14 @@
 [ {
-  "id" : "conn_local",
-  "name" : "Clúster Activo (127.0.0.1:50001)",
+  "id" : "red-utp",
+  "name" : "red-utp",
   "url" : "tcp://127.0.0.1:50001",
   "username" : "admin",
   "password" : "admin123",
   "default" : true
 }, {
-  "id" : "red-utp",
-  "name" : "red-utp",
-  "url" : "tcp://192.168.20.243:50001",
-  "username" : "admin",
-  "password" : "admin123",
-  "default" : false
-}, {
-  "id" : "red-falas",
-  "name" : "red-flas",
-  "url" : "tcp://192.189.63.53",
-  "username" : "admin",
-  "password" : "admin123",
-  "default" : false
-}, {
-  "id" : "ss",
-  "name" : "sf",
-  "url" : "tcp://185.623.46.80",
+  "id" : "UTICA-RED",
+  "name" : "UTICA RED",
+  "url" : "tcp://192.168.60.243:50001",
   "username" : "admin",
   "password" : "admin123",
   "default" : false

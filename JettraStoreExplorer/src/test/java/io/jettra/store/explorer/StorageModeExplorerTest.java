@@ -30,6 +30,11 @@ public class StorageModeExplorerTest {
     private static String prevStateDir;
     private static String prevClusterNodesFile;
     private static String prevConnFile;
+    private static String prevClusterConfigPath;
+    private static String prevExplorerConfigFile;
+    private static String prevMicroprofileFile;
+    private static String prevConnectionsDir;
+    private static String prevConnectionsFile;
 
     @BeforeAll
     public static void backupConfiguredState() throws Exception {
@@ -38,14 +43,55 @@ public class StorageModeExplorerTest {
         prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
         prevClusterNodesFile = System.getProperty("jettra.explorer.cluster.nodes.file");
         prevConnFile = System.getProperty("jettra.connection.config.file");
+        prevClusterConfigPath = System.getProperty("cluster.config.path");
+        prevExplorerConfigFile = System.getProperty("jettra.explorer.config.file");
+        prevMicroprofileFile = System.getProperty("microprofile.config.file");
+        prevConnectionsDir = System.getProperty("jettra.explorer.connections.dir");
+        prevConnectionsFile = System.getProperty("jettra.explorer.connections.file");
 
         tempTestDir = Files.createTempDirectory("jettra-rf38-explorer-");
-        System.setProperty("jettra.storage.path", tempTestDir.resolve("data").toAbsolutePath().toString());
-        System.setProperty("jettra.cluster_state_config_dir", tempTestDir.resolve("state").toAbsolutePath().toString());
+        String dataDir = tempTestDir.resolve("data").toAbsolutePath().toString();
+        String stateDir = tempTestDir.resolve("state").toAbsolutePath().toString();
+        Path isolatedClusterCfg = tempTestDir.resolve("cluster.config");
+        Files.writeString(isolatedClusterCfg,
+                "cluster.name = jettra-rf38-test-cluster\n"
+                        + "cluster.consensus.protocol = RAFT\n"
+                        + "cluster.node.1.id = node-01\n"
+                        + "cluster.node.1.role = PRIMARY\n"
+                        + "cluster.node.1.ip = 127.0.0.1\n"
+                        + "cluster.node.1.grpc.port = 59201\n"
+                        + "cluster.node.1.rest.port = 59301\n"
+                        + "cluster.node.2.id = node-02\n"
+                        + "cluster.node.2.role = SECONDARY\n"
+                        + "cluster.node.2.ip = 127.0.0.1\n"
+                        + "cluster.node.2.grpc.port = 59202\n"
+                        + "cluster.node.2.rest.port = 59302\n"
+                        + "cluster.node.3.id = node-03\n"
+                        + "cluster.node.3.role = SECONDARY\n"
+                        + "cluster.node.3.ip = 127.0.0.1\n"
+                        + "cluster.node.3.grpc.port = 59203\n"
+                        + "cluster.node.3.rest.port = 59303\n");
+        Path isolatedMpCfg = tempTestDir.resolve("microprofile-config.properties");
+        Files.writeString(isolatedMpCfg,
+                "jettra.storage.path=" + dataDir + "\n"
+                        + "jettra.cluster_state_config_dir=" + stateDir + "\n"
+                        + "cluster.healthcheck.timeout.ms=60\n"
+                        + "cluster.heartbeat.interval.ms=60000\n"
+                        + "cluster.ip.nodes=127.0.0.1:59201,127.0.0.1:59202,127.0.0.1:59203\n");
+
+        System.setProperty("jettra.storage.path", dataDir);
+        System.setProperty("jettra.cluster_state_config_dir", stateDir);
+        System.setProperty("cluster.config.path", isolatedClusterCfg.toAbsolutePath().toString());
+        System.setProperty("jettra.explorer.config.file", isolatedMpCfg.toAbsolutePath().toString());
+        System.setProperty("microprofile.config.file", isolatedMpCfg.toAbsolutePath().toString());
         System.setProperty("jettra.explorer.cluster.nodes.file",
                 tempTestDir.resolve("cluster_nodes.json").toAbsolutePath().toString());
         System.setProperty("jettra.connection.config.file",
                 tempTestDir.resolve("conecction.config").toAbsolutePath().toString());
+        System.setProperty("jettra.explorer.connections.dir",
+                tempTestDir.resolve("connections").toAbsolutePath().toString());
+        System.setProperty("jettra.explorer.connections.file",
+                tempTestDir.resolve("connections.json").toAbsolutePath().toString());
         JettraStorePlugin.getInstance().reloadRuntimeConfiguration();
     }
 
@@ -62,6 +108,11 @@ public class StorageModeExplorerTest {
             restoreProp("jettra.cluster_state_config_dir", prevStateDir);
             restoreProp("jettra.explorer.cluster.nodes.file", prevClusterNodesFile);
             restoreProp("jettra.connection.config.file", prevConnFile);
+            restoreProp("cluster.config.path", prevClusterConfigPath);
+            restoreProp("jettra.explorer.config.file", prevExplorerConfigFile);
+            restoreProp("microprofile.config.file", prevMicroprofileFile);
+            restoreProp("jettra.explorer.connections.dir", prevConnectionsDir);
+            restoreProp("jettra.explorer.connections.file", prevConnectionsFile);
             try {
                 JettraStorePlugin.getInstance().reloadRuntimeConfiguration();
             } catch (Exception ignored) {

@@ -55,6 +55,9 @@ public class JettraStoreExplorerTest {
                         .followRedirects(HttpClient.Redirect.ALWAYS)
                         .build();
 
+        private static final String PREV_CONNECTIONS_DIR = System.getProperty("jettra.explorer.connections.dir");
+        private static final String PREV_CLUSTER_CONFIG_PATH = System.getProperty("cluster.config.path");
+
         private static java.nio.file.Path tempTestMicroprofileConfig;
         private static java.nio.file.Path tempTestClusterConfig;
         private static java.nio.file.Path tempTestClusterNodesFile;
@@ -89,7 +92,7 @@ public class JettraStoreExplorerTest {
                                                         + "app.title=JettraStore Explorer\n"
                                                         + "cluster.multinode.active=on\n"
                                                         + "cluster.healthcheck.timeout.ms=200\n"
-                                                        + "cluster.ip.nodes=127.0.0.1:59001,127.0.0.1:59002,127.0.0.1:59003\n",
+                                                        + "cluster.ip.nodes=127.0.0.1:57001,127.0.0.1:57002,127.0.0.1:57003\n",
                                         java.nio.charset.StandardCharsets.UTF_8);
                         tempTestClusterConfig = targetDir.resolve("cluster-test_db.config");
                         java.nio.file.Files.writeString(tempTestClusterConfig,
@@ -98,18 +101,18 @@ public class JettraStoreExplorerTest {
                                                         + "cluster.node.1.id = node-01\n"
                                                         + "cluster.node.1.role = PRIMARY\n"
                                                         + "cluster.node.1.ip = 127.0.0.1\n"
-                                                        + "cluster.node.1.grpc.port = 59001\n"
-                                                        + "cluster.node.1.rest.port = 69001\n"
+                                                        + "cluster.node.1.grpc.port = 57001\n"
+                                                        + "cluster.node.1.rest.port = 57101\n"
                                                         + "cluster.node.2.id = node-02\n"
                                                         + "cluster.node.2.role = SECONDARY\n"
                                                         + "cluster.node.2.ip = 127.0.0.1\n"
-                                                        + "cluster.node.2.grpc.port = 59002\n"
-                                                        + "cluster.node.2.rest.port = 69002\n"
+                                                        + "cluster.node.2.grpc.port = 57002\n"
+                                                        + "cluster.node.2.rest.port = 57102\n"
                                                         + "cluster.node.3.id = node-03\n"
                                                         + "cluster.node.3.role = SECONDARY\n"
                                                         + "cluster.node.3.ip = 127.0.0.1\n"
-                                                        + "cluster.node.3.grpc.port = 59003\n"
-                                                        + "cluster.node.3.rest.port = 69003\n",
+                                                        + "cluster.node.3.grpc.port = 57003\n"
+                                                        + "cluster.node.3.rest.port = 57103\n",
                                         java.nio.charset.StandardCharsets.UTF_8);
                         tempTestClusterNodesFile = targetDir.resolve("cluster_nodes_test_db.json");
                         tempTestConnectionsFile = targetDir.resolve("connections_test_db.json");
@@ -122,6 +125,8 @@ public class JettraStoreExplorerTest {
                                         tempTestClusterNodesFile.toAbsolutePath().toString());
                         System.setProperty("jettra.explorer.connections.file",
                                         tempTestConnectionsFile.toAbsolutePath().toString());
+                        System.setProperty("jettra.connection.config.file",
+                                        tempTestStorageDir.resolve("conecction.config").toAbsolutePath().toString());
                         System.setProperty("jettra.explorer.connections.dir",
                                         tempTestStorageDir.resolve("test-conecction").toAbsolutePath().toString());
                 } catch (Exception ignored) {
@@ -197,6 +202,8 @@ public class JettraStoreExplorerTest {
                 if (tempTestStorageDir != null) {
                         System.setProperty("jettra.cluster_state_config_dir",
                                         tempTestStorageDir.resolve("cluster-state").toAbsolutePath().toString());
+                        System.setProperty("jettra.connection.config.file",
+                                        tempTestStorageDir.resolve("conecction.config").toAbsolutePath().toString());
                         System.setProperty("jettra.explorer.connections.dir",
                                         tempTestStorageDir.resolve("test-conecction").toAbsolutePath().toString());
                 }
@@ -248,7 +255,9 @@ public class JettraStoreExplorerTest {
                 System.clearProperty("microprofile.config.file");
                 System.clearProperty("jettra.explorer.cluster.nodes.file");
                 System.clearProperty("jettra.explorer.connections.file");
-                System.clearProperty("jettra.explorer.connections.dir");
+                System.clearProperty("jettra.connection.config.file");
+                restoreOrClearProp("jettra.explorer.connections.dir", PREV_CONNECTIONS_DIR);
+                restoreOrClearProp("cluster.config.path", PREV_CLUSTER_CONFIG_PATH);
                 System.clearProperty("jettra.storage.path");
                 System.clearProperty("storage.path");
                 System.clearProperty("jettra.cluster_state_config_dir");
@@ -258,6 +267,14 @@ public class JettraStoreExplorerTest {
                 if (suiteStateBackup != null) {
                         suiteStateBackup.close();
                         suiteStateBackup = null;
+                }
+        }
+
+        private static void restoreOrClearProp(String key, String value) {
+                if (value == null) {
+                        System.clearProperty(key);
+                } else {
+                        System.setProperty(key, value);
                 }
         }
 
@@ -605,26 +622,32 @@ public class JettraStoreExplorerTest {
                 if (primary == null && !plugin.getServerNodes().isEmpty()) {
                         primary = plugin.getServerNodes().get(0);
                 }
-                int origPort = primary != null ? primary.getPort() : 59001;
+                int origPort = primary != null ? primary.getPort() : 57001;
+                int origRestPort = primary != null ? primary.getRestPort() : 57101;
                 String origRole = primary != null ? primary.getRole() : "PRIMARY";
                 boolean origOnline = primary != null && primary.isOnline();
                 String origRaft = primary != null ? primary.getRaftState() : "DISCONNECTED";
+                String origSyncError = plugin.getLastConnectionSyncError();
                 try (java.net.ServerSocket livePrimary = new java.net.ServerSocket(0)) {
                         if (primary != null) {
                                 primary.setRole("PRIMARY");
                                 primary.setPort(livePrimary.getLocalPort());
+                                primary.setRestPort(0);
                                 primary.setOnline(true);
                                 primary.setRaftState("LEADER");
                         }
+                        plugin.setConnected(true);
                         plugin.refreshAllNodeStatuses(true);
                         action.run();
                 } finally {
                         if (primary != null) {
                                 primary.setPort(origPort);
+                                primary.setRestPort(origRestPort);
                                 primary.setRole(origRole);
                                 primary.setOnline(origOnline);
                                 primary.setRaftState(origRaft);
                         }
+                        plugin.setLastConnectionSyncError(origSyncError);
                 }
         }
 
@@ -865,13 +888,13 @@ public class JettraStoreExplorerTest {
                         JettraAssert.assertEquals("/", plugin.getServerContextPath(),
                                         "El server.contextpath en microprofile-config.properties debe ser /");
 
-                        // 2. Nodo PRIMARY registrado con su puerto propio (59001 en
+                        // 2. Nodo PRIMARY registrado con su puerto propio (57001 en
                         // microprofile-config-test_db.properties)
                         JettraAssert.assertNotNull(primaryNode, "El nodo node-01 debe existir");
                         JettraAssert.assertEquals("PRIMARY", primaryNode.getRole(),
                                         "El rol de node-01 debe ser PRIMARY");
-                        JettraAssert.assertEquals(59001, originalPrimaryPort,
-                                        "El puerto de node-01 debe provenir de cluster.ip.nodes (59001), no de server.port");
+                        JettraAssert.assertEquals(57001, originalPrimaryPort,
+                                        "El puerto de node-01 debe provenir de cluster.ip.nodes (57001), no de server.port");
 
                         // 3. Aislar nodos secundarios y cerrar puerto de PRIMARY: todo el clúster
                         // OFFLINE
@@ -1690,7 +1713,15 @@ public class JettraStoreExplorerTest {
                                 JettraAssert.assertEquals(200, adminEditPage.statusCode(),
                                                 "Admin debe poder abrir edición de cualquier usuario");
                                 JettraAssert.assertTrue(adminEditPage.body().contains("Editar Usuario: " + testUser),
-                                                "Debe mostrar formulario de edición para " + testUser);
+                                                "Debe mostrar formulario de edición para " + testUser
+                                                                + " [canManageUsers=" + plugin.canManageUsers()
+                                                                + ", connected=" + plugin.isClusterConnected()
+                                                                + ", primary=" + plugin.hasActivePrimaryNode()
+                                                                + ", syncErr=" + plugin.getLastConnectionSyncError()
+                                                                + ", userExists=" + plugin.findUser(testUser).isPresent()
+                                                                + ", hasEditBlock=" + adminEditPage.body().contains("Edición bloqueada")
+                                                                + ", hasDenied=" + adminEditPage.body().contains("Acceso denegado")
+                                                                + ", bodyLen=" + adminEditPage.body().length() + "]");
 
                                 HttpResponse<String> adminSave = postForm("/users",
                                                 "action=save_user&username=" + testUser
@@ -4108,7 +4139,7 @@ public class JettraStoreExplorerTest {
 
                 int origPort1 = node01.getPort();
                 int origPort2 = node02.getPort();
-                int origPort3 = node03 != null ? node03.getPort() : 59003;
+                int origPort3 = node03 != null ? node03.getPort() : 57003;
                 int origRest2 = node02.getRestPort();
                 String origRole1 = node01.getRole();
                 String origRole2 = node02.getRole();
@@ -4267,7 +4298,7 @@ public class JettraStoreExplorerTest {
 
                 int origPort1 = node01.getPort();
                 int origPort2 = node02.getPort();
-                int origPort3 = node03 != null ? node03.getPort() : 59003;
+                int origPort3 = node03 != null ? node03.getPort() : 57003;
                 int origRest2 = node02.getRestPort();
                 String origRole1 = node01.getRole();
                 String origRole2 = node02.getRole();
@@ -4276,7 +4307,7 @@ public class JettraStoreExplorerTest {
                 boolean origOn3 = node03 != null && node03.isOnline();
                 String origRaft1 = node01.getRaftState();
                 String origRaft2 = node02.getRaftState();
-                boolean origConnected = plugin.isConnected();
+                String origSyncError = plugin.getLastConnectionSyncError();
 
                 int closedPort1;
                 int closedPort2;
@@ -4478,10 +4509,10 @@ public class JettraStoreExplorerTest {
                                 node03.setPort(origPort3);
                                 node03.setOnline(origOn3);
                         }
-                        if (origConnected) {
+                        if (origSyncError == null || origSyncError.isBlank()) {
                                 plugin.setConnected(true);
                         } else {
-                                plugin.disconnectFromCluster();
+                                plugin.setLastConnectionSyncError(origSyncError);
                         }
                 }
         }

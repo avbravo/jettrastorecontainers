@@ -1003,6 +1003,9 @@ public final class JettraDatabase implements AutoCloseable {
             // Usar Scanner Off-Heap de Project Panama si el archivo existe
             boolean loaded = loadUsingPanamaOffHeap(metaFile, shouldRing);
             this.indexManager.setDiskPersistenceEnabled(isPersistentDiskMode());
+            if (loaded) {
+                synchronizeLoadedIndexesWithEngines();
+            }
             return loaded;
         } catch (Throwable e) {
             return false;

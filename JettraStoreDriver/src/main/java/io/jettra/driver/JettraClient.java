@@ -107,10 +107,18 @@ public final class JettraClient implements AutoCloseable {
         try {
             multinode = JettraStoreConfig.load().isClusterMultinodeActive();
         } catch (Exception ignored) {}
+        return connect(host, port, user, pass, multinode);
+    }
+
+    /**
+     * Crea una instancia {@link JettraClient} sin releer {@code microprofile-config.properties} ni validar disco,
+     * reduciendo latencia al conmutar de conexión en tiempo real (RF-87).
+     */
+    public static JettraClient connect(String host, int port, String user, String pass, boolean clusterMultinodeActive) {
         JettraClientConfig cfg = JettraClientConfig.builder()
             .addClusterNode(host, port)
             .credentials(user, pass)
-            .clusterMultinodeActive(multinode)
+            .clusterMultinodeActive(clusterMultinodeActive)
             .build();
         return new JettraClient(cfg);
     }
@@ -949,10 +957,17 @@ public final class JettraClient implements AutoCloseable {
             }
             if (!config.getClusterEndpoints().isEmpty()) {
                 String ep = config.getClusterEndpoints().get(0);
-                if (ep.contains(":")) {
-                    host = ep.substring(0, ep.indexOf(':'));
+                int idx = ep.lastIndexOf(':');
+                if (idx > 0) {
+                    host = ep.substring(0, idx).trim();
+                    try {
+                        int epGrpc = Integer.parseInt(ep.substring(idx + 1).trim());
+                        if (scfg == null || scfg.getGrpcPort() != epGrpc) {
+                            restPort = deriveRestPortForNode(epGrpc);
+                        }
+                    } catch (Exception ignored) {}
                 } else {
-                    host = ep;
+                    host = ep.trim();
                 }
             }
 
@@ -1245,10 +1260,17 @@ public final class JettraClient implements AutoCloseable {
             }
             if (!config.getClusterEndpoints().isEmpty()) {
                 String ep = config.getClusterEndpoints().get(0);
-                if (ep.contains(":")) {
-                    host = ep.substring(0, ep.indexOf(':'));
+                int idx = ep.lastIndexOf(':');
+                if (idx > 0) {
+                    host = ep.substring(0, idx).trim();
+                    try {
+                        int epGrpc = Integer.parseInt(ep.substring(idx + 1).trim());
+                        if (scfg == null || scfg.getGrpcPort() != epGrpc) {
+                            restPort = deriveRestPortForNode(epGrpc);
+                        }
+                    } catch (Exception ignored) {}
                 } else {
-                    host = ep;
+                    host = ep.trim();
                 }
             }
 
@@ -2774,8 +2796,45 @@ public final class JettraClient implements AutoCloseable {
 
         if (cfgBytes != null && cfgBytes.length > 0) {
             distributeClusterConfigZeroDowntime(cfgBytes);
-            distributeClusterConfigToNode(effectiveIp, grpcPort, cfgBytes);
+            byte[] authoritative = cfgBytes;
+            String remote = fetchRemoteClusterStateIfReachable();
+            if (remote != null && !remote.isBlank()) {
+                authoritative = remote.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+            distributeClusterConfigToNode(effectiveIp, grpcPort, authoritative);
         }
+        return true;
+    }
+
+    /**
+     * Edita los atributos de un nodo existente en {@code cluster-state.config} (IP, puertos gRPC/REST, rol y/o estado),
+     * aplicando el cambio en el nodo {@code PRIMARY} y replicándolo en tiempo real a todos los nodos de la red.
+     */
+    public synchronized boolean editClusterNode(
+            String nodeId, String newIp, int newGrpcPort, int newRestPort, String newRole, String newStatus) {
+        assertClusterAvailable("editClusterNode");
+        assertAdminRole("editClusterNode");
+        if (nodeId == null || nodeId.isBlank()) {
+            throw new IllegalArgumentException("El ID del nodo es obligatorio.");
+        }
+        String cleanId = nodeId.trim();
+        java.nio.file.Path stateFile = prepareWritableClusterStateFile();
+        syncStateFileWithPrimaryBeforeMutation(stateFile);
+
+        byte[] cfgBytes = io.jettra.store.core.JettraConfigValidator.editNodeInStateFile(
+                stateFile, cleanId, newRole, newIp, newGrpcPort, newRestPort, newStatus, "jettra-driver-admin");
+        if (cfgBytes == null || cfgBytes.length == 0) {
+            return false;
+        }
+        Properties updatedProps = parsePropertiesText(new String(cfgBytes, java.nio.charset.StandardCharsets.UTF_8));
+        var updatedInfo = io.jettra.store.core.JettraConfigValidator.findNodeInCluster(
+                io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(updatedProps), cleanId);
+        if (updatedInfo != null) {
+            ClusterNode.Role r = "PRIMARY".equalsIgnoreCase(updatedInfo.role())
+                    ? ClusterNode.Role.PRIMARY : ClusterNode.Role.SECONDARY;
+            ringEngine.registerPeer(new ClusterNode(updatedInfo.id(), updatedInfo.ip(), updatedInfo.grpcPort(), r));
+        }
+        distributeClusterConfigZeroDowntime(cfgBytes);
         return true;
     }
 
@@ -2953,7 +3012,8 @@ public final class JettraClient implements AutoCloseable {
 
     /**
      * Conecta usando cualquier dirección semilla ({@code host:port}), identifica al nodo {@code PRIMARY} vigente
-     * y sigue la referencia hasta obtener el estado autoritativo de {@code cluster-state.config} directamente desde el {@code PRIMARY}.
+     * en paralelo mediante Virtual Threads y sigue la referencia hasta obtener el estado autoritativo de
+     * {@code cluster-state.config} directamente desde el {@code PRIMARY} (RF-87).
      */
     public static PrimaryClusterStatusSnapshot fetchPrimaryClusterStatus(
             List<String> seedHostPorts,
@@ -2962,109 +3022,204 @@ public final class JettraClient implements AutoCloseable {
         if (seedHostPorts == null || seedHostPorts.isEmpty()) {
             return null;
         }
+        List<String> validSeeds = new ArrayList<>();
         for (String rawEp : seedHostPorts) {
-            if (rawEp == null || rawEp.isBlank()) continue;
-            var eps = io.jettra.driver.config.JettraConnectionConfigManager.parseEndpoints(rawEp);
-            if (eps.isEmpty()) continue;
-            String host = eps.get(0).host();
-            int port = eps.get(0).port();
+            if (rawEp != null && !rawEp.isBlank()) {
+                validSeeds.add(rawEp.trim());
+            }
+        }
+        if (validSeeds.isEmpty()) {
+            return null;
+        }
+        if (validSeeds.size() == 1) {
+            return resolvePrimarySnapshotFromSeed(validSeeds.get(0), connectTimeoutMs, readTimeoutMs);
+        }
 
-            RemoteClusterConfigResult seedRes = queryClusterStatusFromNodeStatic(host, port, connectTimeoutMs, readTimeoutMs);
-            if (seedRes == null || seedRes.content() == null || seedRes.content().isBlank()) {
-                continue;
+        // RF-87: Sondeo paralelo de semillas con Virtual Threads para evitar latencia O(N * timeout)
+        PrimaryClusterStatusSnapshot bestFallback = null;
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var ecs = new java.util.concurrent.ExecutorCompletionService<PrimaryClusterStatusSnapshot>(executor);
+            List<java.util.concurrent.Future<PrimaryClusterStatusSnapshot>> submitted = new ArrayList<>(validSeeds.size());
+            for (String seed : validSeeds) {
+                submitted.add(ecs.submit(() -> resolvePrimarySnapshotFromSeed(seed, connectTimeoutMs, readTimeoutMs)));
             }
-            Properties props = parsePropertiesText(seedRes.content());
-            List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> parsedNodes =
-                    io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(props);
-            if (parsedNodes.isEmpty()) {
-                parsedNodes = io.jettra.store.core.JettraConfigValidator.parseClusterNodes(props);
-            }
-            if (parsedNodes.isEmpty()) {
-                continue;
-            }
-
-            io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo primaryCandidate = null;
-            for (var n : parsedNodes) {
-                if ("PRIMARY".equalsIgnoreCase(n.role())) {
-                    primaryCandidate = n;
+            long deadlineNs = System.nanoTime()
+                    + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(300L, (long) connectTimeoutMs + readTimeoutMs + 250L));
+            int pending = submitted.size();
+            while (pending > 0) {
+                long remNs = deadlineNs - System.nanoTime();
+                if (remNs <= 0L) {
                     break;
                 }
-            }
-            if (primaryCandidate == null) {
-                primaryCandidate = parsedNodes.get(0);
-            }
-
-            // Verificar si el nodo contactado ya es el PRIMARY o seguir hacia el PRIMARY activo
-            boolean contactedIsPrimary = seedRes.senderNodeId() != null
-                    && seedRes.senderNodeId().equalsIgnoreCase(primaryCandidate.id())
-                    && host.equalsIgnoreCase(primaryCandidate.ip())
-                    && port == primaryCandidate.grpcPort();
-
-            RemoteClusterConfigResult effectiveRes = seedRes;
-            boolean fromPrimary = contactedIsPrimary;
-
-            if (!contactedIsPrimary && primaryCandidate.ip() != null && !primaryCandidate.ip().isBlank() && primaryCandidate.grpcPort() > 0) {
-                RemoteClusterConfigResult primaryRes = queryClusterStatusFromNodeStatic(
-                        primaryCandidate.ip(), primaryCandidate.grpcPort(), connectTimeoutMs, readTimeoutMs);
-                if (primaryRes != null && primaryRes.content() != null && !primaryRes.content().isBlank()) {
-                    effectiveRes = primaryRes;
-                    fromPrimary = true;
+                java.util.concurrent.Future<PrimaryClusterStatusSnapshot> done = ecs.poll(remNs, java.util.concurrent.TimeUnit.NANOSECONDS);
+                if (done == null) {
+                    break;
+                }
+                pending--;
+                try {
+                    PrimaryClusterStatusSnapshot snap = done.get();
+                    if (snap != null) {
+                        if (snap.resolvedFromPrimary()) {
+                            for (var f : submitted) {
+                                f.cancel(true);
+                            }
+                            return snap;
+                        }
+                        if (bestFallback == null) {
+                            bestFallback = snap;
+                            // Conceder ventana breve por si otra semilla alcanza directamente al PRIMARY
+                            deadlineNs = Math.min(deadlineNs, System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(120L));
+                        }
+                    }
+                } catch (Exception ignored) {
                 }
             }
+            for (var f : submitted) {
+                f.cancel(true);
+            }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+        }
+        return bestFallback;
+    }
 
-            // Si aún no logramos contactar al PRIMARY nominal (posible failover), buscar un peer promovido a PRIMARY
-            if (!fromPrimary) {
+    private static PrimaryClusterStatusSnapshot resolvePrimarySnapshotFromSeed(
+            String rawEp,
+            int connectTimeoutMs,
+            int readTimeoutMs) {
+        var eps = io.jettra.driver.config.JettraConnectionConfigManager.parseEndpoints(rawEp);
+        if (eps.isEmpty()) {
+            return null;
+        }
+        String host = eps.get(0).host();
+        int port = eps.get(0).port();
+
+        RemoteClusterConfigResult seedRes = queryClusterStatusFromNodeStatic(host, port, connectTimeoutMs, readTimeoutMs);
+        if (seedRes == null || seedRes.content() == null || seedRes.content().isBlank()) {
+            return null;
+        }
+        Properties props = parsePropertiesText(seedRes.content());
+        List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> parsedNodes =
+                io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(props);
+        if (parsedNodes.isEmpty()) {
+            parsedNodes = io.jettra.store.core.JettraConfigValidator.parseClusterNodes(props);
+        }
+        if (parsedNodes.isEmpty()) {
+            return null;
+        }
+
+        io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo primaryCandidate = null;
+        for (var n : parsedNodes) {
+            if ("PRIMARY".equalsIgnoreCase(n.role())) {
+                primaryCandidate = n;
+                break;
+            }
+        }
+        if (primaryCandidate == null) {
+            primaryCandidate = parsedNodes.get(0);
+        }
+
+        // Verificar si el nodo contactado ya es el PRIMARY o seguir hacia el PRIMARY activo
+        boolean contactedIsPrimary = seedRes.senderNodeId() != null
+                && seedRes.senderNodeId().equalsIgnoreCase(primaryCandidate.id())
+                && host.equalsIgnoreCase(primaryCandidate.ip())
+                && port == primaryCandidate.grpcPort();
+
+        RemoteClusterConfigResult effectiveRes = seedRes;
+        boolean fromPrimary = contactedIsPrimary;
+
+        if (!contactedIsPrimary && primaryCandidate.ip() != null && !primaryCandidate.ip().isBlank() && primaryCandidate.grpcPort() > 0) {
+            RemoteClusterConfigResult primaryRes = queryClusterStatusFromNodeStatic(
+                    primaryCandidate.ip(), primaryCandidate.grpcPort(), connectTimeoutMs, readTimeoutMs);
+            if (primaryRes != null && primaryRes.content() != null && !primaryRes.content().isBlank()) {
+                effectiveRes = primaryRes;
+                fromPrimary = true;
+            }
+        }
+
+        // Si aún no logramos contactar al PRIMARY nominal (posible failover), buscar en paralelo un peer promovido a PRIMARY
+        if (!fromPrimary && parsedNodes.size() > 1) {
+            try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var ecs = new java.util.concurrent.ExecutorCompletionService<RemoteClusterConfigResult>(exec);
+                List<java.util.concurrent.Future<RemoteClusterConfigResult>> futures = new ArrayList<>();
+                Map<java.util.concurrent.Future<RemoteClusterConfigResult>, io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> candidateMap = new HashMap<>();
                 for (var candidate : parsedNodes) {
-                    NodeProbeResult probe = probeJettraNode(candidate.ip(), candidate.grpcPort(), candidate.restPort(), connectTimeoutMs);
-                    if (probe.alive() && "PRIMARY".equalsIgnoreCase(probe.reportedRole())) {
-                        RemoteClusterConfigResult promotedRes = queryClusterStatusFromNodeStatic(
-                                candidate.ip(), candidate.grpcPort(), connectTimeoutMs, readTimeoutMs);
+                    var fut = ecs.submit(() -> {
+                        NodeProbeResult probe = probeJettraNode(candidate.ip(), candidate.grpcPort(), candidate.restPort(), connectTimeoutMs);
+                        if (probe.alive() && "PRIMARY".equalsIgnoreCase(probe.reportedRole())) {
+                            return queryClusterStatusFromNodeStatic(candidate.ip(), candidate.grpcPort(), connectTimeoutMs, readTimeoutMs);
+                        }
+                        return null;
+                    });
+                    futures.add(fut);
+                    candidateMap.put(fut, candidate);
+                }
+                for (int i = 0; i < futures.size(); i++) {
+                    var done = ecs.poll(Math.max(250L, (long) connectTimeoutMs + readTimeoutMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+                    if (done == null) break;
+                    try {
+                        RemoteClusterConfigResult promotedRes = done.get();
                         if (promotedRes != null && promotedRes.content() != null && !promotedRes.content().isBlank()) {
                             effectiveRes = promotedRes;
-                            primaryCandidate = candidate;
+                            primaryCandidate = candidateMap.get(done);
                             fromPrimary = true;
+                            for (var f : futures) f.cancel(true);
                             break;
                         }
+                    } catch (Exception ignored) {}
+                }
+            } catch (Exception ignored) {}
+        } else if (!fromPrimary) {
+            for (var candidate : parsedNodes) {
+                NodeProbeResult probe = probeJettraNode(candidate.ip(), candidate.grpcPort(), candidate.restPort(), connectTimeoutMs);
+                if (probe.alive() && "PRIMARY".equalsIgnoreCase(probe.reportedRole())) {
+                    RemoteClusterConfigResult promotedRes = queryClusterStatusFromNodeStatic(
+                            candidate.ip(), candidate.grpcPort(), connectTimeoutMs, readTimeoutMs);
+                    if (promotedRes != null && promotedRes.content() != null && !promotedRes.content().isBlank()) {
+                        effectiveRes = promotedRes;
+                        primaryCandidate = candidate;
+                        fromPrimary = true;
+                        break;
                     }
                 }
             }
-
-            Properties finalProps = parsePropertiesText(effectiveRes.content());
-            List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> finalNodes =
-                    io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(finalProps);
-            if (finalNodes.isEmpty()) {
-                finalNodes = io.jettra.store.core.JettraConfigValidator.parseClusterNodes(finalProps);
-            }
-            Map<String, String> statuses = io.jettra.store.core.JettraConfigValidator.parseClusterNodeStatuses(finalProps);
-            long version = io.jettra.store.core.JettraConfigValidator.parseClusterStateVersion(finalProps);
-
-            for (var n : finalNodes) {
-                if ("PRIMARY".equalsIgnoreCase(n.role())) {
-                    primaryCandidate = n;
-                    break;
-                }
-            }
-
-            // Confirmar si la conexión semilla ya respondía como PRIMARY por salud REST si ip/host difieren (ej. docker vs localhost)
-            if (!fromPrimary && seedRes.senderNodeId() != null && primaryCandidate != null
-                    && seedRes.senderNodeId().equalsIgnoreCase(primaryCandidate.id())) {
-                fromPrimary = true;
-            }
-
-            return new PrimaryClusterStatusSnapshot(
-                    host + ":" + port,
-                    primaryCandidate.id(),
-                    primaryCandidate.ip(),
-                    primaryCandidate.grpcPort(),
-                    primaryCandidate.restPort(),
-                    fromPrimary,
-                    version,
-                    effectiveRes.content(),
-                    List.copyOf(finalNodes),
-                    statuses
-            );
         }
-        return null;
+
+        Properties finalProps = parsePropertiesText(effectiveRes.content());
+        List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> finalNodes =
+                io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(finalProps);
+        if (finalNodes.isEmpty()) {
+            finalNodes = io.jettra.store.core.JettraConfigValidator.parseClusterNodes(finalProps);
+        }
+        Map<String, String> statuses = io.jettra.store.core.JettraConfigValidator.parseClusterNodeStatuses(finalProps);
+        long version = io.jettra.store.core.JettraConfigValidator.parseClusterStateVersion(finalProps);
+
+        for (var n : finalNodes) {
+            if ("PRIMARY".equalsIgnoreCase(n.role())) {
+                primaryCandidate = n;
+                break;
+            }
+        }
+
+        // Confirmar si la conexión semilla ya respondía como PRIMARY por salud REST si ip/host difieren (ej. docker vs localhost)
+        if (!fromPrimary && seedRes.senderNodeId() != null && primaryCandidate != null
+                && seedRes.senderNodeId().equalsIgnoreCase(primaryCandidate.id())) {
+            fromPrimary = true;
+        }
+
+        return new PrimaryClusterStatusSnapshot(
+                host + ":" + port,
+                primaryCandidate.id(),
+                primaryCandidate.ip(),
+                primaryCandidate.grpcPort(),
+                primaryCandidate.restPort(),
+                fromPrimary,
+                version,
+                effectiveRes.content(),
+                List.copyOf(finalNodes),
+                statuses
+        );
     }
 
     private static RemoteClusterConfigResult queryClusterStatusFromNodeStatic(
@@ -3219,19 +3374,27 @@ public final class JettraClient implements AutoCloseable {
         } catch (Exception ignored) {}
         var nodes = io.jettra.store.core.JettraConfigValidator.parseClusterNodes(props);
         nodes.sort((a, b) -> Boolean.compare("PRIMARY".equalsIgnoreCase(b.role()), "PRIMARY".equalsIgnoreCase(a.role())));
-        var frame = io.jettra.store.cluster.JettraRaftFrame.syncClusterConfig(1L, "jettra-driver-admin", cfgBytes);
+        byte[] authoritativeBytes = cfgBytes;
         for (var n : nodes) {
             if (n.ip() == null || n.ip().isBlank() || n.grpcPort() <= 0) continue;
+            var frame = io.jettra.store.cluster.JettraRaftFrame.syncClusterConfig(1L, "jettra-driver-admin", authoritativeBytes);
             try (java.net.Socket s = new java.net.Socket()) {
                 s.setTcpNoDelay(true);
                 s.connect(new java.net.InetSocketAddress(n.ip(), n.grpcPort()), 1000);
-                s.setSoTimeout(1500);
+                s.setSoTimeout(2000);
                 try (var bos = new java.io.BufferedOutputStream(s.getOutputStream(), 8192);
                      var bis = new java.io.BufferedInputStream(s.getInputStream(), 8192)) {
                     io.jettra.store.cluster.JettraClusterProtocol.writeFrame(bos, frame);
                     var ack = io.jettra.store.cluster.JettraClusterProtocol.readFrame(bis);
                     if (ack != null && ack.frameType() != io.jettra.store.cluster.JettraRaftFrame.TYPE_NACK) {
                         confirmed++;
+                        // Tras aplicar en PRIMARY, leer la versión canónica generada por PRIMARY para mantener paridad exacta
+                        if ("PRIMARY".equalsIgnoreCase(n.role())) {
+                            RemoteClusterConfigResult primaryLatest = readPrimaryClusterConfigFrom(n.ip(), n.grpcPort(), 800, 1200);
+                            if (primaryLatest != null && primaryLatest.rawBytes() != null && primaryLatest.rawBytes().length > 0) {
+                                authoritativeBytes = primaryLatest.rawBytes();
+                            }
+                        }
                     }
                 }
             } catch (Exception ignored) {}
@@ -4179,5 +4342,194 @@ public final class JettraClient implements AutoCloseable {
             }
             worker.interrupt();
         };
+    }
+
+    // =========================================================================
+    // RF-84: Sincronización de Usuarios y Roles Asignados contra Nodo PRIMARY
+    // =========================================================================
+
+    private ClusterProbeTarget resolveActivePrimaryRestEndpointForUsers() {
+        io.jettra.store.JettraStoreServer activeSrv = resolveActiveServer();
+        if (activeSrv != null && activeSrv.isRunning()
+                && activeSrv.getConfig() != null
+                && activeSrv.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+            String ip = activeSrv.getConfig().getNodeIp();
+            if (ip == null || ip.isBlank() || "0.0.0.0".equals(ip) || "*".equals(ip)) ip = "127.0.0.1";
+            int rp = activeSrv.getBoundRestPort() > 0 ? activeSrv.getBoundRestPort() : activeSrv.getConfig().getRestPort();
+            return new ClusterProbeTarget(ip, activeSrv.getConfig().getGrpcPort(), rp);
+        }
+        List<ClusterProbeTarget> candidates = new ArrayList<>();
+        if (activeConnectionStateFile != null && Files.exists(activeConnectionStateFile)) {
+            for (var cn : io.jettra.driver.config.JettraConnectionConfigManager
+                    .parseOrderedNodesFromConnectionStateFile(activeConnectionStateFile)) {
+                int rp = cn.restPort() > 0 ? cn.restPort() : deriveRestPortForNode(cn.grpcPort());
+                ClusterProbeTarget t = new ClusterProbeTarget(cn.ip(), cn.grpcPort(), rp);
+                if ("PRIMARY".equalsIgnoreCase(cn.role())) {
+                    candidates.add(0, t);
+                } else {
+                    candidates.add(t);
+                }
+            }
+        }
+        if (config != null) {
+            for (String ep : config.getClusterEndpoints()) {
+                int colon = ep.lastIndexOf(':');
+                String h = colon > 0 ? ep.substring(0, colon).trim() : ep.trim();
+                int gp = 50001;
+                if (colon > 0) {
+                    try { gp = Integer.parseInt(ep.substring(colon + 1).trim()); } catch (Exception ignored) {}
+                }
+                candidates.add(new ClusterProbeTarget(h, gp, deriveRestPortForNode(gp)));
+            }
+        }
+        if (ringEngine != null) {
+            JettraStoreConfig storeCfg = null;
+            try { storeCfg = JettraStoreConfig.load(); } catch (Exception ignored) {}
+            for (ClusterNode p : ringEngine.getPeers()) {
+                int rp = -1;
+                if (storeCfg != null && storeCfg.getAllClusterNodes() != null) {
+                    for (var cn : storeCfg.getAllClusterNodes()) {
+                        if (cn.grpcPort() == p.getPort() && cn.restPort() > 0) {
+                            rp = cn.restPort();
+                            break;
+                        }
+                    }
+                }
+                if (rp <= 0) rp = deriveRestPortForNode(p.getPort());
+                ClusterProbeTarget t = new ClusterProbeTarget(p.getIp(), p.getPort(), rp);
+                if (p.getRole() == ClusterNode.Role.PRIMARY) candidates.add(0, t);
+                else candidates.add(t);
+            }
+        }
+        ClusterProbeTarget fallback = null;
+        for (ClusterProbeTarget t : candidates) {
+            NodeProbeResult probe = probeJettraNode(t.host(), t.grpcPort(), t.restPort(), 250);
+            if (probe.alive()) {
+                int rp = t.restPort() > 0 ? t.restPort() : deriveRestPortForNode(t.grpcPort());
+                ClusterProbeTarget resolved = new ClusterProbeTarget(t.host(), t.grpcPort(), rp);
+                if ("PRIMARY".equalsIgnoreCase(probe.reportedRole())) {
+                    return resolved;
+                }
+                if (fallback == null) fallback = resolved;
+            }
+        }
+        return fallback;
+    }
+
+    private String resolveAuthTokenForRest(java.net.http.HttpClient hc, String host, int restPort) {
+        if (this.sessionToken != null && !this.sessionToken.isBlank()) {
+            return this.sessionToken;
+        }
+        return acquireNodeJwtToken(hc, host, restPort);
+    }
+
+    /**
+     * Consulta en vivo {@code /api/v1/cluster/users} al nodo {@code PRIMARY} activo.
+     * Retorna {@code null} si ningún endpoint HTTP REST respondió HTTP 200.
+     */
+    private synchronized String fetchRemoteClusterUsersBodyStrict() {
+        ClusterProbeTarget target = resolveActivePrimaryRestEndpointForUsers();
+        if (target == null || target.restPort() <= 0) {
+            return null;
+        }
+        try {
+            java.net.http.HttpClient hc = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofMillis(700)).build();
+            String token = resolveAuthTokenForRest(hc, target.host(), target.restPort());
+            java.net.http.HttpRequest.Builder rb = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://" + target.host() + ":" + target.restPort() + "/api/v1/cluster/users"))
+                    .timeout(java.time.Duration.ofMillis(1500))
+                    .GET();
+            if (token != null && !token.isBlank()) {
+                rb.header("Authorization", "Bearer " + token);
+            }
+            var resp = hc.send(rb.build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200 && resp.body() != null && !resp.body().isBlank()) {
+                securityManager.importUsersSnapshotBytes(resp.body().getBytes(java.nio.charset.StandardCharsets.UTF_8), true);
+                return resp.body();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /**
+     * Sincroniza la lista de usuarios y roles asignados por base de datos desde el nodo {@code PRIMARY} activo.
+     */
+    public synchronized String fetchClusterUsersJson() {
+        String body = fetchRemoteClusterUsersBodyStrict();
+        return body != null ? body : securityManager.exportPublicUsersJson();
+    }
+
+    public List<JettraSecurityManager.UserAccount> syncAndListClusterUsers() {
+        fetchClusterUsersJson();
+        return new ArrayList<>(securityManager.listUsers());
+    }
+
+    /**
+     * Variante estricta para consumidores con almacenamiento propio (como JettraStoreExplorer):
+     * retorna {@code null} si ningún nodo PRIMARY respondió HTTP 200, evitando sobrescribir usuarios locales.
+     */
+    public synchronized List<JettraSecurityManager.UserAccount> fetchRemoteClusterUsersStrict() {
+        String body = fetchRemoteClusterUsersBodyStrict();
+        if (body == null) {
+            return null;
+        }
+        return new ArrayList<>(securityManager.listUsers());
+    }
+
+    public synchronized boolean syncClusterUserAction(
+            String action,
+            String username,
+            String password,
+            String role,
+            String database,
+            String databaseRole,
+            Map<String, String> databaseRoles) {
+        ClusterProbeTarget target = resolveActivePrimaryRestEndpointForUsers();
+        if (target == null || target.restPort() <= 0) {
+            return false;
+        }
+        try {
+            StringBuilder json = new StringBuilder("{");
+            json.append("\"action\":\"").append(escapeUserJson(action)).append("\"");
+            if (username != null) json.append(",\"username\":\"").append(escapeUserJson(username)).append("\"");
+            if (password != null) json.append(",\"password\":\"").append(escapeUserJson(password)).append("\"");
+            if (role != null) json.append(",\"role\":\"").append(escapeUserJson(role)).append("\"");
+            if (database != null) json.append(",\"database\":\"").append(escapeUserJson(database)).append("\"");
+            if (databaseRole != null) json.append(",\"databaseRole\":\"").append(escapeUserJson(databaseRole)).append("\"");
+            if (databaseRoles != null) {
+                json.append(",\"databaseRoles\":{");
+                int i = 0;
+                for (var e : databaseRoles.entrySet()) {
+                    if (i++ > 0) json.append(",");
+                    json.append("\"").append(escapeUserJson(e.getKey())).append("\":\"").append(escapeUserJson(e.getValue())).append("\"");
+                }
+                json.append("}");
+            }
+            json.append("}");
+
+            java.net.http.HttpClient hc = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofMillis(700)).build();
+            String token = resolveAuthTokenForRest(hc, target.host(), target.restPort());
+            java.net.http.HttpRequest.Builder rb = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://" + target.host() + ":" + target.restPort() + "/api/v1/cluster/users"))
+                    .timeout(java.time.Duration.ofMillis(2000))
+                    .header("Content-Type", "application/json")
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(json.toString()));
+            if (token != null && !token.isBlank()) {
+                rb.header("Authorization", "Bearer " + token);
+            }
+            var resp = hc.send(rb.build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200 && resp.body() != null) {
+                securityManager.importUsersSnapshotBytes(resp.body().getBytes(java.nio.charset.StandardCharsets.UTF_8), true);
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private static String escapeUserJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "");
     }
 }

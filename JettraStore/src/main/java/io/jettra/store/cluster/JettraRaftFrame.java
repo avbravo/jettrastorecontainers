@@ -51,9 +51,17 @@ public record JettraRaftFrame(
     public static final byte TYPE_CATCHUP_REQ             = 0x1E;
     public static final byte TYPE_CATCHUP_RESP            = 0x1F;
     public static final byte TYPE_CHECKPOINT_ACK          = 0x20;
+    public static final byte TYPE_SYNC_USERS              = 0x21;
+    public static final byte TYPE_GET_USERS_REQ           = 0x22;
+    public static final byte TYPE_GET_USERS_RESP          = 0x23;
 
     public static JettraRaftFrame heartbeat(long term, String senderNodeId) {
-        return new JettraRaftFrame(TYPE_HEARTBEAT, term, 0, senderNodeId, "", "", "", new byte[0], System.currentTimeMillis());
+        return heartbeat(term, senderNodeId, "");
+    }
+
+    public static JettraRaftFrame heartbeat(long term, String senderNodeId, String clusterStateSignature) {
+        String sig = clusterStateSignature != null ? clusterStateSignature : "";
+        return new JettraRaftFrame(TYPE_HEARTBEAT, term, 0, senderNodeId, "", "", sig, new byte[0], System.currentTimeMillis());
     }
 
     public static JettraRaftFrame heartbeatAck(long term, String senderNodeId) {
@@ -210,6 +218,21 @@ public record JettraRaftFrame(
     public static JettraRaftFrame checkpointAck(long term, long lastAppliedSeq, String secondaryNodeId, String durabilityMode) {
         byte[] bytes = durabilityMode != null ? durabilityMode.getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
         return new JettraRaftFrame(TYPE_CHECKPOINT_ACK, term, lastAppliedSeq, secondaryNodeId, "", "", "", bytes, System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame syncUsers(long term, long logIndex, String senderNodeId, byte[] usersSnapshotJson) {
+        return new JettraRaftFrame(TYPE_SYNC_USERS, term, logIndex, senderNodeId, "", "", "",
+            usersSnapshotJson != null ? usersSnapshotJson : new byte[0], System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame getUsersReq(long term, String senderNodeId) {
+        return new JettraRaftFrame(TYPE_GET_USERS_REQ, term, 0, senderNodeId, "", "", "",
+            new byte[0], System.currentTimeMillis());
+    }
+
+    public static JettraRaftFrame getUsersResp(long term, String primaryNodeId, byte[] usersSnapshotJson) {
+        return new JettraRaftFrame(TYPE_GET_USERS_RESP, term, 0, primaryNodeId, "", "", "",
+            usersSnapshotJson != null ? usersSnapshotJson : new byte[0], System.currentTimeMillis());
     }
 
     public String getPayloadAsString() {

@@ -4188,3 +4188,50 @@ Para eliminar de raíz la condición anómala en la que todos los nodos activos 
    * **Desempate determinista en `resolveDualPrimaryConflict(...)`:** ante empate de término/versión (`term` o `cluster.state.version`), conserva el rol `PRIMARY` el nodo con menor identificador lexicográfico y únicamente el par de mayor ID pasa a `SECONDARY`.
    * **Supervisor continuo idempotente (`startFailoverWatchdog` + `ensureClusterHasActivePrimary`):** todo nodo no `STANDBY` mantiene activo el supervisor; cuando detecta ausencia real de `PRIMARY` activo (incluyendo el caso en que ningún par reporte rol `PRIMARY` mediante `TYPE_SYNC_CATALOG_REQ` / `queryNodeCatalogInfo`), dispara elección determinista (`TYPE_LEADER_ELECTION`) y, ante diferimientos inconclusos consecutivos, ejecuta toma de liderazgo directa para garantizar exactamente **1 `PRIMARY` activo** siempre que haya al menos un nodo sano.
    * **Sincronización coherente de topología y `cluster-state.config`:** `applySyncedPeersToRuntime` actualiza los roles vigentes en `DynamicRingEngine`, valida si existe `PRIMARY` real antes de refrescar el temporizador de latidos y garantiza coherencia continua en `jettra.cluster_state_config_dir`.
+
+
+---
+
+### 7.22 Sincronización Integral de Estado, Datos, Índices y Usuarios Asignados (RF-84)
+
+A partir de **RF-84**, **JettraStore** sincroniza de forma íntegra y consistente **bases de datos**, **buckets**, **registros**, **índices** y **usuarios asignados con sus roles** tanto en operación continua como durante eventos de ciclo de vida del clúster:
+
+1. **Ámbito completo de replicación y persistencia:**
+   * **Usuarios y roles (`JettraSecurityManager` + `/api/v1/cluster/users` + `TYPE_SYNC_USERS` / `TYPE_GET_USERS_REQ`):** las cuentas, *password hashes*, roles globales y permisos asignados por base de datos (`databaseRoles`) se persisten atómicamente en `<jettra.storage.path>/_cluster_users.json` y se replican secuencialmente mediante `ReplicationLog` hacia todos los nodos `SECONDARY`.
+   * **Bases de datos, buckets, registros e índices (`JettraDatabase` + `JettraClusterTransportServer`):** la sincronización inicial (`synchronizeFromPrimary`), la distribución hacia pares recuperados (`distributeAllDatabasesToPeer`) y el *catch-up* incremental (`catchUpFromPrimary`) incluyen eliminación de bases obsoletas en `SECONDARY`, reconstrucción/vinculación de índices secundarios (`synchronizeLoadedIndexesWithEngines()`), replicación de `TYPE_DROP_INDEX` y aplicación de snapshot completa (`loadFromSnapshotBytes`).
+2. **Ciclo de vida ante parada, reinicio y *failover*:**
+   * Al detener y reiniciar un nodo `SECONDARY`, `catchUpFromPrimary()` aplica las secuencias faltantes (incluidos usuarios e índices) y reconcilia el catálogo y cuentas con el `PRIMARY` vigente; si el desfase supera la ventana de log, realiza respaldo automático a instantánea completa idempotente.
+   * Ante *failover* de `PRIMARY`, el nuevo líder conserva intactos bases de datos, buckets, registros, índices y usuarios, y continúa replicando hacia los `SECONDARY` sobrevivientes o reincorporados.
+3. **Telemetría en tiempo real (`/api/v1/cluster/metrics`):**
+   * Expone por cada nodo `syncState`, `databaseCount`, `totalBuckets`, `totalRecords`, `totalIndexes`, `userCount`, `usersVersion`, procesos activos y eventos recientes para **JettraStoreExplorer** y **JettraStoreShell**.
+
+
+---
+
+### 7.23 Creación Automática de Directorios desde `microprofile-config.properties` al Iniciar (RF-86)
+
+Al iniciar un nodo de **JettraStore**, [`JettraConfigValidator`](../src/main/java/io/jettra/store/core/JettraConfigValidator.java) y [`JettraStoreConfig`](../src/main/java/io/jettra/store/core/JettraStoreConfig.java) leen la configuración activa desde `/config/microprofile-config.properties` (o la ruta configurada en `microprofile.config.file` / `config/microprofile-config.properties`) para inicializar los directorios críticos de persistencia:
+
+1. **Claves procesadas y resolución de rutas:**
+   * `jettra.storage.path`: directorio de datos, bases de datos, índices y usuarios sincronizados del nodo.
+   * `jettra.cluster_state_config_dir`: directorio permanente de estado del clúster donde se almacena y respalda `cluster-state.config`.
+   * Ambas claves soportan expansión de `~` y placeholders de entorno (`${HOME}`, `${VAR}`), ignorando valores vacíos o en blanco sin provocar `NullPointerException`.
+2. **Creación idempotente con `Files.createDirectories(...)`:**
+   * Antes de inicializar el motor de almacenamiento, la lectura o generación de `cluster-state.config` y el arranque de `JettraStoreServer`, `JettraConfigValidator.ensureDirectoryReady(...)` invoca `Files.createDirectories(...)` creando automáticamente el directorio destino y todos sus directorios padres intermedios si aún no existen.
+   * Si los directorios ya existen, la verificación opera de manera idempotente conservando los datos y configuraciones previas intactas.
+3. **Validación estricta de permisos y rutas inválidas:**
+   * Si la ruta apunta a un archivo regular existente, contiene caracteres inválidos o carece de permisos de lectura/escritura, **JettraStore** registra un error diagnóstico claro y lanza [`JettraConfigurationException`](../src/main/java/io/jettra/store/core/JettraConfigurationException.java), impidiendo arrancar en un estado inconsistente.
+
+
+---
+
+### 7.24 Resolución Prioritaria de `/conf/microprofile-config.properties` por Instancia (RF-88)
+
+Para garantizar que cada instancia de **JettraStore** que se ejecute resuelva de inmediato configuraciones montadas o alojadas en `/conf/microprofile-config.properties` o `conf/microprofile-config.properties`:
+
+1. **Prioridad de búsqueda en `JettraConfigValidator`:**
+   * [`JettraConfigValidator.locateMicroProfileConfigFile()`](../src/main/java/io/jettra/store/core/JettraConfigValidator.java) y `locateExternalConfMicroProfileConfig()` verifican explícitamente `/conf/microprofile-config.properties`, `conf/microprofile-config.properties` y `../conf/microprofile-config.properties` antes de `/config/` y `config/` (y el `ENTRYPOINT` de [Dockerfile](../Dockerfile) también prioriza `/conf/microprofile-config.properties` si está montado).
+2. **Creación automática en cada instancia (`JettraStoreServer.start()`):**
+   * Al iniciar cada instancia (`JettraConfigValidator.validateAndBootstrapOrHalt(...)`, `JettraStoreConfig.load()` y `JettraStoreServer.start()`), `ensureConfiguredDirectoriesFromConfFile(...)` lee `jettra.storage.path` y `jettra.cluster_state_config_dir` (por ejemplo `~/jettra-storage-01/data` y `~/jettra-cluster-state-01/`), expande `~` y crea automáticamente ambos directorios con `Files.createDirectories(...)` si aún no existen.
+
+

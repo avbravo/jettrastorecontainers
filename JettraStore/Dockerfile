@@ -69,8 +69,27 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
         echo '[CRaC] Restaurando JettraStore desde checkpoint CRIU en '$JETTRA_CRAC_CHECKPOINT_PATH'...'; \
         exec java -XX:CRaCRestoreFrom=$JETTRA_CRAC_CHECKPOINT_PATH; \
     else \
+        MP_CFG_FILE=\"/app/config/microprofile-config.properties\"; \
+        if [ -f \"/config/microprofile-config.properties\" ]; then \
+            MP_CFG_FILE=\"/config/microprofile-config.properties\"; \
+        elif [ -f \"/conf/microprofile-config.properties\" ]; then \
+            MP_CFG_FILE=\"/conf/microprofile-config.properties\"; \
+        fi; \
         STATE_DIR=\"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}\"; \
-        mkdir -p \"$STATE_DIR\" \"${JETTRA_STORAGE_PATH:-/jettra/data}\"; \
+        STORAGE_DIR=\"${JETTRA_STORAGE_PATH:-/jettra/data}\"; \
+        if [ \"$MP_CFG_FILE\" != \"/app/config/microprofile-config.properties\" ]; then \
+            MP_STATE=$(grep -E '^[[:space:]]*jettra\\.cluster_state_config_dir[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
+            if [ -n \"$MP_STATE\" ]; then \
+                case \"$MP_STATE\" in '~/'*) MP_STATE=\"${HOME}/${MP_STATE#~/}\" ;; '~') MP_STATE=\"${HOME}\" ;; esac; \
+                STATE_DIR=\"$MP_STATE\"; \
+            fi; \
+            MP_STORAGE=$(grep -E '^[[:space:]]*jettra\\.storage\\.path[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
+            if [ -n \"$MP_STORAGE\" ]; then \
+                case \"$MP_STORAGE\" in '~/'*) MP_STORAGE=\"${HOME}/${MP_STORAGE#~/}\" ;; '~') MP_STORAGE=\"${HOME}\" ;; esac; \
+                STORAGE_DIR=\"$MP_STORAGE\"; \
+            fi; \
+        fi; \
+        mkdir -p \"$STATE_DIR\" \"$STORAGE_DIR\"; \
         NODE_ID_VAL=\"${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}\"; \
         ROLE_UPPER=$(printf '%s' \"${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}\" | tr '[:lower:]' '[:upper:]'); \
         NODE_IP_VAL=\"${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-0.0.0.0}}\"; \
@@ -101,12 +120,12 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
             -Dcluster.node.ip=${NODE_IP_VAL} \
             -Dcluster.node.grpc.port=${GRPC_PORT_VAL} \
             -Dcluster.node.rest.port=${REST_PORT_VAL} \
-            -Djettra.storage.path=${JETTRA_STORAGE_PATH:-/jettra/data} \
+            -Djettra.storage.path=${STORAGE_DIR} \
             -Djettra.cluster_state_config_dir=${STATE_DIR} \
             -Djettra.storage.mode=${JETTRA_STORAGE_MODE:-OFF_HEAP} \
             -Dcluster.multinode.active=${JETTRA_MULTINODE_ACTIVE:-on} \
             -Djettra.samples.autoload=${JETTRA_SAMPLES_AUTOLOAD:-false} \
-            -Dmicroprofile.config.file=/app/config/microprofile-config.properties \
+            -Dmicroprofile.config.file=${MP_CFG_FILE} \
             ${CLUSTER_ARG} \
             -jar /app/JettraStore.jar; \
     fi"]

@@ -284,7 +284,9 @@ public class ClusterFluxView extends FluxView {
                 nodeStatRow("Panama Direct:", (isActive ? node.getPanamaDirectMb() : 0L) + " MB", "node-panama-", node.getId(), "#00d4ff"),
                 nodeStatRow("Almacén SSTable:", String.format(java.util.Locale.US, "%,d MB", node.getDiskUsedMb()), "node-disk-", node.getId(), "var(--text-main)"),
                 nodeStatRow("Loom Virtual Threads:", (isActive ? node.getVirtualThreads() : 0) + " vthreads", "node-vthreads-", node.getId(), "var(--text-main)"),
-                nodeStatRow("Rendimiento QPS:", String.format(java.util.Locale.US, "%,d ops/s (%s)", displayQps, latencyText), "node-qps-", node.getId(), "#38bdf8")
+                nodeStatRow("Rendimiento QPS:", String.format(java.util.Locale.US, "%,d ops/s (%s)", displayQps, latencyText), "node-qps-", node.getId(), "#38bdf8"),
+                nodeStatRow("Sincronización:", isActive ? "SYNCED" : "OFFLINE", "node-sync-", node.getId(), isActive ? "#10b981" : "#ef4444"),
+                nodeStatRow("Inventario Nodo:", "0 BDs • 0 Bkt • 0 Reg • 0 Idx • 0 Usr", "node-inv-", node.getId(), "#a5b4fc")
         ).modifier(new Modifier().style("width: 100%; font-size: 0.82rem; margin-bottom: 1rem;"));
 
         // Acciones sobre el nodo: Apagar / Encender en tiempo real vía LifecycleManager + Expulsar (solo si INACTIVE)
@@ -455,6 +457,8 @@ public class ClusterFluxView extends FluxView {
                     + '<div style="background: var(--bg-subtle); padding: 0.5rem 0.65rem; border-radius: 6px; border: 1px solid var(--border-color);"><span style="display: block; font-size: 0.72rem; color: var(--text-muted);">Disco LSM Utilizado</span><strong id="node-disk-' + node.id + '" data-node-disk="' + node.id + '" style="color: var(--text-main); font-size: 0.95rem;">' + (node.diskUsedMb || 0) + ' MB</strong></div>'
                     + '<div style="background: var(--bg-subtle); padding: 0.5rem 0.65rem; border-radius: 6px; border: 1px solid var(--border-color);"><span style="display: block; font-size: 0.72rem; color: var(--text-muted);">Hilos Virtuales Loom</span><strong id="node-vthreads-' + node.id + '" data-node-vthreads="' + node.id + '" style="color: var(--text-main); font-size: 0.95rem;">' + (node.virtualThreads || 0) + ' vthreads</strong></div>'
                     + '<div style="background: var(--bg-subtle); padding: 0.5rem 0.65rem; border-radius: 6px; border: 1px solid var(--border-color);"><span style="display: block; font-size: 0.72rem; color: var(--text-muted);">Operaciones (QPS / Ping)</span><strong id="node-qps-' + node.id + '" data-node-qps="' + node.id + '" style="color: var(--text-main); font-size: 0.95rem;">' + Number(node.qps || 0).toLocaleString() + ' ops/s</strong></div>'
+                    + '<div style="background: var(--bg-subtle); padding: 0.5rem 0.65rem; border-radius: 6px; border: 1px solid var(--border-color);"><span style="display: block; font-size: 0.72rem; color: var(--text-muted);">Sincronización</span><strong id="node-sync-' + node.id + '" data-node-sync="' + node.id + '" style="color: #10b981; font-size: 0.95rem;">' + (node.syncState || (isActive ? 'ONLINE' : 'OFFLINE')) + '</strong></div>'
+                    + '<div style="background: var(--bg-subtle); padding: 0.5rem 0.65rem; border-radius: 6px; border: 1px solid var(--border-color);"><span style="display: block; font-size: 0.72rem; color: var(--text-muted);">Inventario Clúster</span><strong id="node-inv-' + node.id + '" data-node-inv="' + node.id + '" style="color: #a5b4fc; font-size: 0.82rem;">0 BDs • 0 Bkt • 0 Reg</strong></div>'
                     + '</div></div>'
                     + '<div style="display: flex; gap: 0.5rem; align-items: center; border-top: 1px solid var(--border-color); padding-top: 0.85rem; justify-content: flex-end;">'
                     + '<button type="button" id="node-lifecycle-btn-' + node.id + '" data-node-lifecycle-btn="' + node.id + '" data-node-name="' + (node.name || node.id) + '" class="' + (isActive ? 'app-btn-warning' : 'app-btn-primary') + '">' + (isActive ? 'Apagar Nodo' : 'Actualizar Nodo') + '</button>'
@@ -561,6 +565,18 @@ public class ClusterFluxView extends FluxView {
                     if (qpsEl) {
                         const latStr = isActive ? ((latencyMs > 0 ? latencyMs.toFixed(2) : '0.10') + ' ms') : 'N/A (INACTIVE)';
                         qpsEl.textContent = (isActive ? Number(nodeStats.qps || 0).toLocaleString() : 0) + ' ops/s (' + latStr + ')';
+                    }
+                    const syncEl = getNodeElement('node-sync', nodeId);
+                    if (syncEl) {
+                        const st = isActive ? String(nodeStats.syncState || 'SYNCED').toUpperCase() : 'OFFLINE';
+                        syncEl.textContent = st;
+                        syncEl.style.color = !isActive ? '#ef4444' : (st === 'SYNCING' || st === 'LAGGING' ? '#f59e0b' : '#10b981');
+                    }
+                    const invEl = getNodeElement('node-inv', nodeId);
+                    if (invEl) {
+                        const invText = (nodeStats.databaseCount || 0) + ' BDs • ' + (nodeStats.totalBuckets || 0) + ' Bkt • '
+                            + (nodeStats.totalRecords || 0) + ' Reg • ' + (nodeStats.totalIndexes || 0) + ' Idx • ' + (nodeStats.userCount || 0) + ' Usr';
+                        invEl.textContent = invText;
                     }
                 }
 

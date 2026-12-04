@@ -400,7 +400,8 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                  JettraRaftFrame.TYPE_PUT_DOCUMENT,
                  JettraRaftFrame.TYPE_DELETE_DOCUMENT,
                  JettraRaftFrame.TYPE_CREATE_INDEX,
-                 JettraRaftFrame.TYPE_DROP_INDEX -> true;
+                 JettraRaftFrame.TYPE_DROP_INDEX,
+                 JettraRaftFrame.TYPE_SYNC_USERS -> true;
             default -> false;
         };
     }
@@ -409,7 +410,8 @@ public final class JettraClusterTransportServer implements AutoCloseable {
         String localId = server != null ? server.getConfig().getNodeId() : "local";
         if (isSequencedSingleMutation(frame.frameType())) {
             boolean allowSnapshotJump = frame.frameType() == JettraRaftFrame.TYPE_DISTRIBUTE_DATABASE
-                || frame.frameType() == JettraRaftFrame.TYPE_CREATE_DATABASE;
+                || frame.frameType() == JettraRaftFrame.TYPE_CREATE_DATABASE
+                || frame.frameType() == JettraRaftFrame.TYPE_SYNC_USERS;
             SequenceCheck check = checkTermAndSequence(frame, allowSnapshotJump);
             if (check.decision() == SequenceDecision.REJECT_STALE_TERM) {
                 System.err.printf("[JettraClusterTransport] ⛔ Escritura obsoleta rechazada (STALE_TERM) desde '%s': term=%d < activeTerm=%d, seq=%d%n",
@@ -455,6 +457,14 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             if (peer != null) {
                                 peer.setRole(ClusterNode.Role.PRIMARY);
                                 peer.start();
+                            }
+                        }
+                        String primaryStateSig = frame.key();
+                        if (!server.getConfig().isStandbyMode()
+                                && primaryStateSig != null && !primaryStateSig.isBlank()) {
+                            String localSig = server.getLiveClusterStateSignature();
+                            if (!primaryStateSig.equals(localSig)) {
+                                server.triggerAsyncPullClusterStateFromPrimary(frame.senderNodeId());
                             }
                         }
                     }
@@ -1001,6 +1011,11 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         if (db != null) {
                             db.getIndexManager().applyReplicatedDropIndex(indexName);
                             db.saveToDisk();
+                            if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                                    || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
+                                    && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                                server.replicateDropIndex(dbName, indexName);
+                            }
                         }
                     }
                     JettraClusterEventBus.getInstance().publish(
@@ -1016,6 +1031,33 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                     return JettraRaftFrame.nack(frame.term(), frame.logIndex(), 
                         server != null ? server.getConfig().getNodeId() : "local", ex.getMessage());
                 }
+            }
+
+            case JettraRaftFrame.TYPE_SYNC_USERS -> {
+                String localId = server != null ? server.getConfig().getNodeId() : "local";
+                try {
+                    if (server != null && frame.payload() != null && frame.payload().length > 0) {
+                        server.getSecurityManager().importUsersSnapshotBytes(frame.payload(), false);
+                        server.recordSyncProcess("Replicating Users", localId,
+                            "Usuarios y roles asignados sincronizados desde " + frame.senderNodeId(), 100);
+                    }
+                    JettraClusterEventBus.getInstance().publish(
+                        ClusterLiveEvent.TYPE_DATA_TRANSFER,
+                        frame.senderNodeId(),
+                        localId,
+                        "Usuarios y asignaciones de roles replicados en el clúster",
+                        "users=synced"
+                    );
+                    return JettraRaftFrame.ack(frame.term(), frame.logIndex(), localId, "Users synced");
+                } catch (Exception ex) {
+                    return JettraRaftFrame.nack(frame.term(), frame.logIndex(), localId, ex.getMessage());
+                }
+            }
+
+            case JettraRaftFrame.TYPE_GET_USERS_REQ -> {
+                String localId = server != null ? server.getConfig().getNodeId() : "local";
+                byte[] usersBytes = server != null ? server.getSecurityManager().exportUsersSnapshotBytes() : new byte[0];
+                return JettraRaftFrame.getUsersResp(currentTerm.get(), localId, usersBytes);
             }
 
             case JettraRaftFrame.TYPE_SYNC_DATA_REQ -> {
@@ -1135,9 +1177,79 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> parsedNodes =
                             io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(syncedProps);
                         if (!parsedNodes.isEmpty()) {
+                            String localIdPre = server != null ? server.getConfig().getNodeId() : "local";
+                            String senderId = frame.senderNodeId() != null ? frame.senderNodeId().trim() : "";
+                            boolean senderIsClusterPeer = parsedNodes.stream().anyMatch(n -> n.id().equalsIgnoreCase(senderId));
+                            boolean senderIsExternalClient = !senderIsClusterPeer
+                                && !"cluster-master".equalsIgnoreCase(senderId)
+                                && !localIdPre.equalsIgnoreCase(senderId);
+
+                            // Ruta autoritativa PRIMARY-first para mutaciones provenientes de clientes externos
+                            // (Driver / Explorer / Shell / reenviadas por un SECONDARY):
+                            if (server != null && senderIsExternalClient) {
+                                if (!server.getConfig().isStandbyMode()
+                                        && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                                    server.applyAuthoritativeClusterStateUpdate(cfgBytes, senderId);
+                                    return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
+                                        localIdPre, "CLUSTER_CONFIG_SYNCED");
+                                }
+                                if (!server.getConfig().isStandbyMode()
+                                        && server.getConfig().getNodeRole() == ClusterNode.Role.SECONDARY) {
+                                    if (server.forwardClusterStateUpdateToActivePrimary(cfgBytes, senderId)) {
+                                        return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
+                                            localIdPre, "CLUSTER_CONFIG_FORWARDED_TO_PRIMARY");
+                                    }
+                                }
+                                if (server.getConfig().isStandbyMode()) {
+                                    // Si el PRIMARY declarado en la topología ya posee una copia canónica que incluye a este nodo,
+                                    // preferir siempre la copia exacta del PRIMARY.
+                                    var declaredPrimary = parsedNodes.stream()
+                                        .filter(n -> "PRIMARY".equalsIgnoreCase(n.role()) && !n.id().equalsIgnoreCase(localIdPre))
+                                        .findFirst().orElse(null);
+                                    if (declaredPrimary != null && declaredPrimary.ip() != null
+                                            && !declaredPrimary.ip().isBlank() && declaredPrimary.grpcPort() > 0) {
+                                        try {
+                                            byte[] authSecret = ReplicationChannelSecurity.resolveAuthSecretBytes(server.getConfig());
+                                            try (Socket ps = ReplicationChannelSecurity.createClientSocket(
+                                                        declaredPrimary.ip().trim(), declaredPrimary.grpcPort(), 600, 1200, server.getConfig());
+                                                 BufferedOutputStream pbos = new BufferedOutputStream(ps.getOutputStream(), 8192);
+                                                 BufferedInputStream pbis = new BufferedInputStream(ps.getInputStream(), 8192)) {
+                                                JettraClusterProtocol.writeFrameV2(
+                                                    pbos,
+                                                    JettraRaftFrame.getClusterConfigReq(frame.term(), localIdPre),
+                                                    server.getConfig().isReplicationCompressionEnabled(),
+                                                    server.getConfig().getReplicationCompressionThresholdBytes(),
+                                                    authSecret, true);
+                                                JettraRaftFrame presp = JettraClusterProtocol.readFrame(pbis, authSecret);
+                                                if (presp != null && presp.frameType() == JettraRaftFrame.TYPE_GET_CLUSTER_CONFIG_RESP
+                                                        && presp.payload() != null && presp.payload().length > 0
+                                                        && io.jettra.store.core.JettraConfigValidator.validateClusterConfigIntegrity(presp.payload()).isValid()) {
+                                                    java.util.Properties pProps = new java.util.Properties();
+                                                    try (var pbais = new java.io.ByteArrayInputStream(presp.payload())) {
+                                                        pProps.load(pbais);
+                                                    }
+                                                    var pNodes = io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(pProps);
+                                                    if (pNodes.stream().anyMatch(n -> n.id().equalsIgnoreCase(localIdPre))) {
+                                                        cfgBytes = presp.payload();
+                                                        syncedProps = pProps;
+                                                        parsedNodes = pNodes;
+                                                        server.setLastAuthoritativePrimaryId(presp.senderNodeId());
+                                                    }
+                                                }
+                                            }
+                                        } catch (Exception ignored) {}
+                                    }
+                                }
+                            }
+
                             long incomingVersion = io.jettra.store.core.JettraConfigValidator.parseClusterStateVersion(syncedProps);
                             long localVersion = server != null ? server.getConfig().getClusterStateVersion() : 0L;
-                            if (server != null && localVersion > 0L && incomingVersion > 0L && incomingVersion < localVersion) {
+                            boolean senderIsDeclaredPrimary = parsedNodes.stream()
+                                .anyMatch(n -> n.id().equalsIgnoreCase(senderId) && "PRIMARY".equalsIgnoreCase(n.role()));
+                            boolean sameAuthoritativePrimary = server != null
+                                && senderId.equalsIgnoreCase(server.getLastAuthoritativePrimaryId());
+                            if (server != null && localVersion > 0L && incomingVersion > 0L && incomingVersion < localVersion
+                                    && (!senderIsDeclaredPrimary || sameAuthoritativePrimary)) {
                                 System.out.printf("[JettraClusterTransport] ⏭️ Ignorado cluster-state.config obsoleto (v%d < local v%d) desde '%s'.%n",
                                     incomingVersion, localVersion, frame.senderNodeId());
                                 return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
@@ -1146,7 +1258,6 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
                             java.util.Map<String, String> syncedStatuses =
                                 io.jettra.store.core.JettraConfigValidator.parseClusterNodeStatuses(syncedProps);
-                            String localIdPre = server != null ? server.getConfig().getNodeId() : "local";
                             String remotePrimaryId = parsedNodes.stream()
                                 .filter(n -> "PRIMARY".equalsIgnoreCase(n.role())
                                     && !n.id().equalsIgnoreCase(localIdPre)
@@ -1171,6 +1282,12 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
                             boolean written = io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(target, cfgBytes);
                             if (written) {
+                                if (server != null) {
+                                    server.invalidateClusterStateSignatureCache();
+                                    if (senderIsDeclaredPrimary) {
+                                        server.setLastAuthoritativePrimaryId(senderId);
+                                    }
+                                }
                                 System.out.printf("[JettraClusterTransport] ✅ Archivo cluster-state.config sincronizado atómicamente (%d bytes, %d nodos) en '%s' desde '%s'.%n",
                                     cfgBytes.length, parsedNodes.size(), target.toAbsolutePath().normalize(), frame.senderNodeId());
                             }
@@ -1206,30 +1323,7 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                     "cluster-state.config"
                                 );
 
-                                // 3. Evitar bucles ping-pong entre nodos del clúster:
-                                // el PRIMARY solo re-difunde cuando la actualización proviene de un cliente externo
-                                // (Driver/Explorer/Shell), nunca cuando proviene de otro nodo miembro del clúster.
-                                String senderId = frame.senderNodeId() != null ? frame.senderNodeId().trim() : "";
-                                boolean senderIsClusterPeer = parsedNodes.stream().anyMatch(n -> n.id().equalsIgnoreCase(senderId));
-
                                 if (!server.getConfig().isStandbyMode()
-                                        && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY
-                                        && !senderIsClusterPeer
-                                        && !"cluster-master".equalsIgnoreCase(senderId)
-                                        && !localId.equalsIgnoreCase(senderId)) {
-                                    JettraClusterReplicationClient replClient = server.getOrCreateReplicationClient();
-                                    if (replClient != null) {
-                                        replClient.broadcastClusterConfigSync(cfgBytes);
-                                    }
-                                    if (!newlyAddedPeers.isEmpty()) {
-                                        final List<ClusterNode> toSync = new java.util.ArrayList<>(newlyAddedPeers);
-                                        Thread.ofVirtual().name("jettra-new-node-full-sync").start(() -> {
-                                            for (ClusterNode newPeer : toSync) {
-                                                server.distributeAllDatabasesToPeer(newPeer);
-                                            }
-                                        });
-                                    }
-                                } else if (!server.getConfig().isStandbyMode()
                                         && server.getConfig().getNodeRole() == ClusterNode.Role.SECONDARY) {
                                     // Sincronizar de forma coalescida (sin apilar hilos) solo si cambió el estado
                                     server.triggerAsyncSynchronizeFromPrimary();
@@ -1431,7 +1525,9 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                 }
                 JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
                 if (db != null) {
-                    if (Files.exists(targetMeta) && payload != null && payload.length > 0) {
+                    if (payload != null && payload.length > 0) {
+                        db.loadFromSnapshotBytes(payload);
+                    } else if (Files.exists(targetMeta)) {
                         db.loadFromDisk(targetMeta);
                     }
                     if (db.isPersistentDiskMode()) {
@@ -1441,9 +1537,6 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         Files.deleteIfExists(targetMeta);
                     }
                 }
-            }
-            case JettraRaftFrame.TYPE_DROP_DATABASE -> {
-                server.dropDatabaseInternal(entry.databaseName(), false);
             }
             case JettraRaftFrame.TYPE_CREATE_ENGINE -> {
                 JettraDatabase db = server.getOrCreateDatabaseInternal(entry.databaseName(), false);
@@ -1492,6 +1585,14 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                         db.getIndexManager().applyReplicatedIndex(entry.bucketName(), entry.key(), field, type, unique, db.getDocumentEngine(entry.bucketName()));
                     }
                     touchedDbs.add(db);
+                }
+            }
+            case JettraRaftFrame.TYPE_DROP_DATABASE -> {
+                server.dropDatabaseInternal(entry.databaseName(), false);
+            }
+            case JettraRaftFrame.TYPE_SYNC_USERS -> {
+                if (entry.payload() != null && entry.payload().length > 0) {
+                    server.getSecurityManager().importUsersSnapshotBytes(entry.payload(), false);
                 }
             }
             case JettraRaftFrame.TYPE_DROP_INDEX -> {

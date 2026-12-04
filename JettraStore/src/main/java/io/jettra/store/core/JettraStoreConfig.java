@@ -12,7 +12,6 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 public final class JettraStoreConfig {
-    private static final java.util.Set<String> WARNED_STORAGE_PATHS = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static volatile String lastLoggedStorageMode = null;
 
     private final String nodeId;
@@ -119,12 +118,7 @@ public final class JettraStoreConfig {
         Properties effectiveClusterProps = clusterProps != null ? clusterProps : new Properties();
         Properties effectiveServerProps = serverProps != null ? serverProps : new Properties();
         this.clusterStateDirExplicit = JettraConfigValidator.hasExplicitClusterStateConfigDir(props);
-        Path resolvedStateDir;
-        try {
-            resolvedStateDir = JettraConfigValidator.ensureClusterStateConfigDirExists(props);
-        } catch (Exception ex) {
-            resolvedStateDir = JettraConfigValidator.resolveClusterStateConfigDirPath(props);
-        }
+        Path resolvedStateDir = JettraConfigValidator.ensureClusterStateConfigDirExists(props);
         this.clusterStateConfigDir = resolvedStateDir.toString();
         this.clusterStateFile = resolvedStateDir.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
 
@@ -210,7 +204,8 @@ public final class JettraStoreConfig {
             defaultMultinode).trim();
         this.clusterMultinodeActive = "on".equalsIgnoreCase(multinodeStr) || "true".equalsIgnoreCase(multinodeStr);
 
-        String defaultStorage = effectiveServerProps.getProperty("data.dir", "/jettra/data");
+        String defaultStorage = effectiveServerProps.getProperty("data.dir",
+            JettraConfigValidator.isDockerEnvironment() ? "/jettra/data" : "~/jettra/data");
 
         // 1. Prioridad: System property explícito (-Djettra.storage.path, -Dstorage.path, -Ddata.dir)
         String configuredPath = null;
@@ -253,45 +248,40 @@ public final class JettraStoreConfig {
                 configuredPath = ddVal.trim();
             }
         }
+        if (configuredPath == null) {
+            Path externalConf = JettraConfigValidator.locateExternalConfMicroProfileConfig();
+            if (externalConf != null && Files.exists(externalConf)) {
+                Properties externalProps = JettraConfigValidator.loadProperties(externalConf);
+                String extStorage = externalProps.getProperty("jettra.storage.path");
+                if (extStorage == null || extStorage.isBlank()) extStorage = externalProps.getProperty("storage.path");
+                if (extStorage == null || extStorage.isBlank()) extStorage = externalProps.getProperty("data.dir");
+                if (extStorage != null && !extStorage.isBlank()) {
+                    configuredPath = extStorage.trim();
+                }
+            }
+        }
         boolean storagePathExplicitlyConfigured = (configuredPath != null);
         if (configuredPath == null) {
             configuredPath = defaultStorage;
         }
         this.rawConfiguredPath = configuredPath;
         
-        String resolvedPath = configuredPath;
-        if (resolvedPath.startsWith("~" + java.io.File.separator) || resolvedPath.startsWith("~/")) {
-            resolvedPath = System.getProperty("user.home") + resolvedPath.substring(1);
-        } else if (resolvedPath.equals("~")) {
-            resolvedPath = System.getProperty("user.home");
+        String resolvedPath = JettraConfigValidator.expandPathPlaceholders(configuredPath);
+        if (resolvedPath.isBlank()) {
+            resolvedPath = JettraConfigValidator.expandPathPlaceholders(defaultStorage);
         }
 
-        // Solo crear el directorio de almacenamiento cuando fue especificado explícitamente en jettra.storage.path
-        Path path = Path.of(resolvedPath);
-        String effectivePath = resolvedPath;
-        if (storagePathExplicitlyConfigured) {
-            try {
-                if (!Files.exists(path)) {
-                    Files.createDirectories(path);
-                }
-            } catch (Exception ex) {
-                if (WARNED_STORAGE_PATHS.add("create:" + resolvedPath)) {
-                    System.err.printf("[JettraStoreConfig] Advertencia: No se pudo crear directorio '%s': %s%n",
-                        resolvedPath, ex.getMessage());
-                }
-            }
+        Path path;
+        try {
+            path = Path.of(resolvedPath);
+        } catch (java.nio.file.InvalidPathException ex) {
+            String msg = "Ruta inválida configurada en 'jettra.storage.path' ('" + configuredPath + "'): " + ex.getMessage();
+            System.err.println("[JettraStoreConfig] " + msg);
+            throw new JettraConfigurationException(msg, ex);
         }
-        if (!(Files.exists(path) && Files.isWritable(path)) && resolvedPath.startsWith("/jettra")) {
-            Path userHomeFallback = Path.of(System.getProperty("user.home"), resolvedPath.substring(1));
-            try {
-                if (storagePathExplicitlyConfigured || Files.exists(userHomeFallback.getParent())) {
-                    Files.createDirectories(userHomeFallback);
-                }
-                if (Files.exists(userHomeFallback) && Files.isWritable(userHomeFallback)) {
-                    effectivePath = userHomeFallback.toAbsolutePath().toString();
-                }
-            } catch (Exception ignored) {}
-        }
+        Path effectiveDir = JettraConfigValidator.resolveEffectiveStorageDirectory(path, resolvedPath);
+        JettraConfigValidator.ensureDirectoryReady(effectiveDir, "jettra.storage.path");
+        String effectivePath = effectiveDir.equals(path) ? resolvedPath : effectiveDir.toString();
 
         this.storagePath = effectivePath;
         this.memTableSizeMb = Integer.parseInt(getPropOrEnv(
@@ -497,24 +487,29 @@ public final class JettraStoreConfig {
     public String getStoragePath() { return storagePath; }
 
     /**
-     * Verifica si existe el directorio de almacenamiento del nodo (storage.path)
-     * obtenido desde cluster.config y lo crea si no existe para almacenar bases de datos y objetos.
+     * Verifica de forma idempotente que existan y sean accesibles tanto {@code jettra.storage.path}
+     * como {@code jettra.cluster_state_config_dir}, creándolos automáticamente con {@code Files.createDirectories}.
      */
     public final void ensureStorageDirectoriesExist() {
-        try {
-            if (this.storagePath != null && !this.storagePath.isBlank()) {
-                Path dir = Path.of(this.storagePath);
-                if (!Files.exists(dir)) {
-                    Files.createDirectories(dir);
-                    System.out.printf("[JettraStoreConfig] Directorio de almacenamiento creado: %s%n",
-                        dir.toAbsolutePath().normalize());
-                }
+        if (this.storagePath != null && !this.storagePath.isBlank()) {
+            Path dir;
+            try {
+                dir = Path.of(this.storagePath);
+            } catch (java.nio.file.InvalidPathException ex) {
+                throw new JettraConfigurationException(
+                    "Ruta inválida en 'jettra.storage.path' ('" + this.storagePath + "'): " + ex.getMessage(), ex);
             }
-        } catch (Exception ex) {
-            if (WARNED_STORAGE_PATHS.add("ensure:" + this.storagePath)) {
-                System.err.printf("[JettraStoreConfig] Advertencia al verificar/crear directorio de almacenamiento ('%s'): %s%n",
-                    this.storagePath, ex.getMessage());
+            JettraConfigValidator.ensureDirectoryReady(dir, "jettra.storage.path");
+        }
+        if (this.clusterStateConfigDir != null && !this.clusterStateConfigDir.isBlank()) {
+            Path stateDir;
+            try {
+                stateDir = Path.of(this.clusterStateConfigDir);
+            } catch (java.nio.file.InvalidPathException ex) {
+                throw new JettraConfigurationException(
+                    "Ruta inválida en 'jettra.cluster_state_config_dir' ('" + this.clusterStateConfigDir + "'): " + ex.getMessage(), ex);
             }
+            JettraConfigValidator.ensureDirectoryReady(stateDir, "jettra.cluster_state_config_dir");
         }
     }
     public int getMemTableSizeMb() { return memTableSizeMb; }

@@ -526,10 +526,16 @@ public final class JettraStoreShellApp implements AutoCloseable {
                         || io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_STOPPED.equals(t)
                         || io.jettra.store.cluster.ClusterLiveEvent.TYPE_LEADER_ELECTION.equals(t)
                         || io.jettra.store.cluster.ClusterLiveEvent.TYPE_LEADER_PROMOTED.equals(t)
-                        || "NODE_REMOVED".equals(t)
-                        || (io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATA_TRANSFER.equals(t)
-                                && ("cluster.config".equalsIgnoreCase(event.details())
-                                        || "cluster-state.config".equalsIgnoreCase(event.details())))) {
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATABASE_CREATED.equals(t)
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATABASE_DISTRIBUTED.equals(t)
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATABASE_DROPPED.equals(t)
+                        || "BUCKET_CREATED".equals(t)
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_ENGINE_CREATED.equals(t)
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_INDEX_CREATED.equals(t)
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_INDEX_DROPPED.equals(t)
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_RECORD_REPLICATED.equals(t)
+                        || io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATA_TRANSFER.equals(t)
+                        || "NODE_REMOVED".equals(t)) {
                     Thread.ofVirtual().name("jettra-shell-cluster-cfg-sync")
                             .start(() -> handleClusterLiveEvent(event));
                 }
@@ -557,8 +563,16 @@ public final class JettraStoreShellApp implements AutoCloseable {
         String type = event.type().trim().toUpperCase(Locale.ROOT);
         String srcNodeId = event.sourceNodeId() != null ? event.sourceNodeId().trim() : "";
 
-        boolean syncedRemote = syncLocalClusterConfigFromPrimary();
-        if (!syncedRemote && !srcNodeId.isEmpty()
+        boolean isTopologyEvent = io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_ONLINE.equals(type)
+                || io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_OFFLINE.equals(type)
+                || io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_STOPPED.equals(type)
+                || io.jettra.store.cluster.ClusterLiveEvent.TYPE_LEADER_ELECTION.equals(type)
+                || io.jettra.store.cluster.ClusterLiveEvent.TYPE_LEADER_PROMOTED.equals(type)
+                || "NODE_REMOVED".equals(type)
+                || "cluster.config".equalsIgnoreCase(event.details())
+                || "cluster-state.config".equalsIgnoreCase(event.details());
+        boolean syncedRemote = isTopologyEvent && syncLocalClusterConfigFromPrimary();
+        if (isTopologyEvent && !syncedRemote && !srcNodeId.isEmpty()
                 && !"local".equalsIgnoreCase(srcNodeId)
                 && !"cluster".equalsIgnoreCase(srcNodeId)) {
             if (io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_ONLINE.equals(type)) {
@@ -2365,6 +2379,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
             return handleStatus();
         } else if (upper.equals("SHOW NODES") || upper.equals("NODES") || upper.equals("LIST NODES")) {
             return handleShowNodes();
+        } else if (upper.equals("SHOW SYNC") || upper.equals("SYNC STATUS")) {
+            return handleShowSyncStatus();
         } else if (upper.equals("MULTINODE") || upper.equals("SHOW MULTINODE") || upper.equals("MULTINODE STATUS")
                 || upper.equals("CLUSTER MULTINODE") || upper.equals("SHOW CLUSTER MULTINODE")) {
             return handleMultinodeStatus();
@@ -3582,9 +3598,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
         sb.append("==============================================================================================\n");
         sb.append("                          JETTRASTORE RAFT CLUSTER TOPOLOGY                                   \n");
         sb.append("==============================================================================================\n");
-        sb.append("+----------+----------------------+-------+-----------+--------------+----------+--------------+\n");
-        sb.append("| Nodo ID  | Dirección IP         | Puerto| Rol       | Estado Raft  | Estado   | Offload Bytes|\n");
-        sb.append("+----------+----------------------+-------+-----------+--------------+----------+--------------+\n");
+        sb.append("+----------+----------------------+-------+-----------+--------------+----------+--------------+----------+--------------------------+\n");
+        sb.append("| Nodo ID  | Dirección IP         | Puerto| Rol       | Estado Raft  | Estado   | Offload Bytes| Sync     | Datos (BD/Bkt/Reg/Idx/Us)|\n");
+        sb.append("+----------+----------------------+-------+-----------+--------------+----------+--------------+----------+--------------------------+\n");
 
         record TargetNode(String id, String ip, int grpcPort, int restPort, String configuredRole) {
         }
@@ -3652,7 +3668,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
         }
 
-        record LiveStatus(boolean isUp, String role, String raftState, long offloadBytes) {
+        record LiveStatus(boolean isUp, String role, String raftState, long offloadBytes,
+                          String syncState, long dbs, long buckets, long records, long indexes, long users) {
         }
         Map<String, LiveStatus> liveStates = new ConcurrentHashMap<>();
 
@@ -3666,14 +3683,27 @@ public final class JettraStoreShellApp implements AutoCloseable {
                         || "node-local".equalsIgnoreCase(probe.reportedNodeId())
                         || probe.reportedNodeId().equalsIgnoreCase(node.id());
                 if (!probe.alive() || !identityMatches) {
-                    liveStates.put(node.id(), new LiveStatus(false, "UNKNOWN", "DISCONNECTED", 0));
+                    liveStates.put(node.id(), new LiveStatus(false, "UNKNOWN", "DISCONNECTED", 0, "OFFLINE", 0, 0, 0, 0, 0));
                     return;
                 }
                 String role = !probe.reportedRole().isBlank()
                         ? probe.reportedRole()
                         : ("PRIMARY".equalsIgnoreCase(node.configuredRole()) ? "PRIMARY" : "SECONDARY");
                 String raft = "PRIMARY".equals(role) ? "LEADER" : "FOLLOWER";
-                liveStates.put(node.id(), new LiveStatus(true, role, raft, 0));
+                String syncState = "SYNCED";
+                long dbs = 0, buckets = 0, records = 0, indexes = 0, users = 0;
+                try {
+                    String metricsJson = client.fetchNodeSyncMetricsJson(node.ip(), node.restPort(), 250);
+                    if (metricsJson != null && !metricsJson.isBlank()) {
+                        syncState = extractJsonStringValue(metricsJson, "syncState", "SYNCED");
+                        dbs = extractJsonLongValue(metricsJson, "databaseCount", 0L);
+                        buckets = extractJsonLongValue(metricsJson, "totalBuckets", 0L);
+                        records = extractJsonLongValue(metricsJson, "totalRecords", 0L);
+                        indexes = extractJsonLongValue(metricsJson, "totalIndexes", 0L);
+                        users = extractJsonLongValue(metricsJson, "userCount", 0L);
+                    }
+                } catch (Exception ignored) {}
+                liveStates.put(node.id(), new LiveStatus(true, role, raft, 0, syncState, dbs, buckets, records, indexes, users));
             }));
         }
 
@@ -3725,9 +3755,11 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 LiveStatus ls = liveStates.get(node.id());
                 if (ls != null && ls.isUp()) {
                     if (node.id().equalsIgnoreCase(authoritativePrimaryId)) {
-                        liveStates.put(node.id(), new LiveStatus(true, "PRIMARY", "LEADER", ls.offloadBytes()));
+                        liveStates.put(node.id(), new LiveStatus(true, "PRIMARY", "LEADER", ls.offloadBytes(),
+                                ls.syncState(), ls.dbs(), ls.buckets(), ls.records(), ls.indexes(), ls.users()));
                     } else {
-                        liveStates.put(node.id(), new LiveStatus(true, "SECONDARY", "FOLLOWER", ls.offloadBytes()));
+                        liveStates.put(node.id(), new LiveStatus(true, "SECONDARY", "FOLLOWER", ls.offloadBytes(),
+                                ls.syncState(), ls.dbs(), ls.buckets(), ls.records(), ls.indexes(), ls.users()));
                     }
                 }
             }
@@ -3736,11 +3768,15 @@ public final class JettraStoreShellApp implements AutoCloseable {
         // Renderizar la tabla de topología en tiempo real
         int activeNodes = 0;
         for (TargetNode node : topology.values()) {
-            LiveStatus ls = liveStates.getOrDefault(node.id(), new LiveStatus(false, "UNKNOWN", "DISCONNECTED", 0));
+            LiveStatus ls = liveStates.getOrDefault(node.id(), new LiveStatus(false, "UNKNOWN", "DISCONNECTED", 0, "OFFLINE", 0, 0, 0, 0, 0));
             String status = ls.isUp() ? "RUNNING" : "STOPPED";
             String role = ls.role();
             String raft = ls.raftState();
             String offloadCol = ls.isUp() ? String.valueOf(ls.offloadBytes()) : "N/A";
+            String syncCol = ls.isUp() ? ls.syncState() : "OFFLINE";
+            String invCol = ls.isUp()
+                    ? String.format("%d/%d/%d/%d/%d", ls.dbs(), ls.buckets(), ls.records(), ls.indexes(), ls.users())
+                    : "N/A";
             if (ls.isUp()) {
                 activeNodes++;
             }
@@ -3756,11 +3792,11 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     peer.stop();
             }
 
-            sb.append(String.format("| %-8s | %-20s | %-5d | %-9s | %-12s | %-8s | %-12s |\n",
-                    node.id(), node.ip(), node.grpcPort(), role, raft, status, offloadCol));
+            sb.append(String.format("| %-8s | %-20s | %-5d | %-9s | %-12s | %-8s | %-12s | %-8s | %-24s |\n",
+                    node.id(), node.ip(), node.grpcPort(), role, raft, status, offloadCol, syncCol, invCol));
         }
 
-        sb.append("+----------+----------------------+-------+-----------+--------------+----------+--------------+\n");
+        sb.append("+----------+----------------------+-------+-----------+--------------+----------+--------------+----------+--------------------------+\n");
         boolean multiActive = ring.isMultinodeActive();
         sb.append(String.format("Modo Multinodo (cluster.multinode.active): %s\n",
                 multiActive ? "ON (Algoritmo de consenso y distribución de datos ACTIVO)"
@@ -3786,6 +3822,25 @@ public final class JettraStoreShellApp implements AutoCloseable {
             sb.append("[WARNING] Ningún nodo activo responde (STOPPED / UNREACHABLE). Los comandos de base de datos permanecerán bloqueados.\n");
         }
         return sb.toString();
+    }
+
+    private static String extractJsonStringValue(String json, String field, String fallback) {
+        if (json == null) return fallback;
+        var m = java.util.regex.Pattern.compile("\"" + java.util.regex.Pattern.quote(field) + "\"\\s*:\\s*\"([^\"]*)\"").matcher(json);
+        return m.find() ? m.group(1) : fallback;
+    }
+
+    private static long extractJsonLongValue(String json, String field, long fallback) {
+        if (json == null) return fallback;
+        var m = java.util.regex.Pattern.compile("\"" + java.util.regex.Pattern.quote(field) + "\"\\s*:\\s*(-?\\d+)").matcher(json);
+        if (m.find()) {
+            try { return Long.parseLong(m.group(1)); } catch (Exception ignored) {}
+        }
+        return fallback;
+    }
+
+    private String handleShowSyncStatus() {
+        return handleShowNodes() + "\n" + handleClusterLive("cluster live 15");
     }
 
     public record ShellClusterNode(String id, String role, String host, int grpcPort, int restPort) {
@@ -5196,7 +5251,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
     // --- 7. Administración de Usuarios y Roles de Base de Datos ---
     private String handleShowUsers() {
-        var users = client.getSecurityManager().listUsers();
+        var users = (client != null) ? client.syncAndListClusterUsers() : Collections.<io.jettra.store.security.JettraSecurityManager.UserAccount>emptyList();
         StringBuilder sb = new StringBuilder();
         sb.append("==============================================================================================\n");
         sb.append("                           USUARIOS Y ROLES DE BASE DE DATOS (RBAC)                           \n");
@@ -5240,6 +5295,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
 
             client.getSecurityManager().createUser(client.getSessionToken(), username, password, role);
+            client.syncClusterUserAction("CREATE", username, password, role, null, null, null);
             return String.format("[SUCCESS] Usuario '%s' creado con Rol Global '%s'.", username, role);
         } catch (Exception e) {
             return "[ERROR] " + e.getMessage();
@@ -5250,6 +5306,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
         String username = cleanQuotes(command.substring("DROP USER ".length()).trim());
         try {
             client.getSecurityManager().dropUser(client.getSessionToken(), username);
+            client.syncClusterUserAction("DROP", username, null, null, null, null, null);
             return String.format("[SUCCESS] Usuario '%s' eliminado correctamente.", username);
         } catch (Exception e) {
             return "[ERROR] " + e.getMessage();
@@ -5270,9 +5327,11 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
             if ("PASSWORD".equals(action)) {
                 client.getSecurityManager().alterUserPassword(client.getSessionToken(), username, val);
+                client.syncClusterUserAction("ALTER_PASSWORD", username, val, null, null, null, null);
                 return "[SUCCESS] Contraseña actualizada para el usuario '" + username + "'.";
             } else if ("ROLE".equals(action)) {
                 client.getSecurityManager().alterUserRole(client.getSessionToken(), username, val.toUpperCase());
+                client.syncClusterUserAction("ALTER_ROLE", username, null, val.toUpperCase(), null, null, null);
                 return "[SUCCESS] Rol global del usuario '" + username + "' actualizado a '" + val.toUpperCase() + "'.";
             }
             return "[ERROR] Acción desconocida en ALTER USER. Use PASSWORD o ROLE.";
@@ -5296,6 +5355,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             String user = cleanQuotes(command.substring(toIdx + 4).trim());
 
             client.getSecurityManager().grantDatabaseRole(client.getSessionToken(), user, db, role);
+            client.syncClusterUserAction("GRANT", user, null, null, db, role, null);
             return String.format("[SUCCESS] Concedido rol '%s' sobre la base de datos '%s' al usuario '%s'.", role, db,
                     user);
         } catch (Exception e) {
@@ -5315,6 +5375,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             String user = cleanQuotes(command.substring(fromIdx + 6).trim());
 
             client.getSecurityManager().revokeDatabaseRole(client.getSessionToken(), user, targetDb);
+            client.syncClusterUserAction("REVOKE", user, null, null, targetDb, null, null);
             return String.format("[SUCCESS] Permisos sobre base de datos '%s' revocados para el usuario '%s'.",
                     targetDb, user);
         } catch (Exception e) {
@@ -5324,6 +5385,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
     private String handleShowGrants(String command) {
         String username = cleanQuotes(command.substring("SHOW GRANTS FOR ".length()).trim());
+        client.fetchClusterUsersJson();
         var user = client.getSecurityManager().getUser(username);
         if (user == null)
             return "[ERROR] Usuario '" + username + "' no encontrado.";
