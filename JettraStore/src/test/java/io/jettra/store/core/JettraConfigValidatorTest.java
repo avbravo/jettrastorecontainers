@@ -390,8 +390,8 @@ public class JettraConfigValidatorTest extends JettraStoreBaseTest {
             JettraStoreConfig config4 = new JettraStoreConfig(props4);
             assertEquals(tempDir2.toAbsolutePath().toString(), config4.getStoragePath());
         } finally {
-            Files.deleteIfExists(tempDir1);
-            Files.deleteIfExists(tempDir2);
+            io.jettra.store.JettraTestCleanup.deleteRecursively(tempDir1);
+            io.jettra.store.JettraTestCleanup.deleteRecursively(tempDir2);
         }
     }
 

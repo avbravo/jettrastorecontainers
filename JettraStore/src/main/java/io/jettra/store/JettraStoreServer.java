@@ -241,6 +241,16 @@ public final class JettraStoreServer implements AutoCloseable {
             config.ensureStorageDirectoriesExist();
             JettraConfigValidator.ensureConfiguredDirectoriesFromConfFile(
                 JettraConfigValidator.locateExternalConfMicroProfileConfig());
+            java.util.Properties startupStateProps = new java.util.Properties();
+            if (config.getStoragePath() != null && !config.getStoragePath().isBlank()) {
+                startupStateProps.setProperty("jettra.storage.path", config.getStoragePath());
+            }
+            if (config.isClusterStateDirExplicit()
+                    && config.getClusterStateConfigDir() != null
+                    && !config.getClusterStateConfigDir().isBlank()) {
+                startupStateProps.setProperty("jettra.cluster_state_config_dir", config.getClusterStateConfigDir());
+            }
+            JettraConfigValidator.initializeClusterStateConfigDirOnStartup(startupStateProps);
         Path storageDir = Path.of(config.getStoragePath());
         if (!Files.exists(storageDir)) {
             Files.createDirectories(storageDir);
@@ -259,7 +269,10 @@ public final class JettraStoreServer implements AutoCloseable {
             config.isClusterMultinodeActive()
                 ? "Data distribution with consensus algorithm ENABLED"
                 : "Distribution DISABLED (Standalone local server mode)");
-        System.out.printf("Cluster State Dir (jettra.cluster_state_config_dir): %s | Standby: %s%n",
+        System.out.printf("Cluster State Dir (%s): %s | Standby: %s%n",
+            config.isClusterStateDirExplicit()
+                ? "jettra.cluster_state_config_dir"
+                : "jettra.storage.path/" + JettraConfigValidator.CLUSTER_STATE_RELATIVE_SUBDIR,
             resolveClusterStateFile().getParent(), config.isStandbyMode() ? "YES (UNASSIGNED)" : "NO (ACTIVE)");
         System.out.printf("Cluster Peers Registered: %d%n", ringEngine.getPeers().size());
         for (ClusterNode peer : ringEngine.getPeers()) {
@@ -1216,7 +1229,7 @@ public final class JettraStoreServer implements AutoCloseable {
                     java.util.function.Consumer<ClusterLiveEvent> listener = queue::offer;
                     JettraClusterEventBus.getInstance().subscribe(listener);
                     try {
-                        while (httpServer != null) {
+                        while (httpServer != null && !stopping) {
                             ClusterLiveEvent next = queue.poll(1, TimeUnit.SECONDS);
                             if (next != null) {
                                 String chunk = "data: " + next.toJson() + "\n\n";
@@ -1599,6 +1612,12 @@ public final class JettraStoreServer implements AutoCloseable {
                         if (refreshed != null && refreshed.length > 0) {
                             syncPrimaryInMemoryStateFromBytes(refreshed);
                             client.broadcastClusterConfigSync(refreshed);
+                            JettraClusterEventBus.getInstance().publish(
+                                ClusterLiveEvent.TYPE_NODE_ONLINE,
+                                recoveredPeer.getId(), config.getNodeId(),
+                                String.format("Nodo '%s' recuperado (RUNNING) en cluster-state.config del PRIMARY.", recoveredPeer.getId()),
+                                "cluster-state.config"
+                            );
                         }
                     } else {
                         byte[] liveBytes = readLiveClusterStateBytes();
@@ -3135,6 +3154,12 @@ public final class JettraStoreServer implements AutoCloseable {
             if (replClient != null) {
                 replClient.broadcastClusterConfigSyncAndAwait(canonicalBytes, 1500L);
             }
+            JettraClusterEventBus.getInstance().publish(
+                "NODE_ADDED",
+                cleanId, config.getNodeId(),
+                String.format("Nodo '%s' (%s:%d, REST %d) añadido al clúster en PRIMARY.", cleanId, effIp, effGrpc, effRest),
+                "cluster-state.config"
+            );
             if (!cleanId.equalsIgnoreCase(config.getNodeId())) {
                 ClusterNode newPeer = new ClusterNode(cleanId, effIp, effGrpc,
                     "PRIMARY".equalsIgnoreCase(effRole) ? ClusterNode.Role.PRIMARY : ClusterNode.Role.SECONDARY);
@@ -3188,6 +3213,12 @@ public final class JettraStoreServer implements AutoCloseable {
             if (replClient != null) {
                 replClient.broadcastClusterConfigSyncAndAwait(canonicalBytes, 1500L);
             }
+            JettraClusterEventBus.getInstance().publish(
+                "NODE_EDITED",
+                cleanId, config.getNodeId(),
+                String.format("Nodo '%s' editado en cluster-state.config del PRIMARY.", cleanId),
+                "cluster-state.config"
+            );
             return canonicalBytes;
         }
     }
@@ -3242,6 +3273,12 @@ public final class JettraStoreServer implements AutoCloseable {
             if (replClient != null) {
                 replClient.broadcastClusterConfigSyncAndAwait(canonicalBytes, 1500L);
             }
+            JettraClusterEventBus.getInstance().publish(
+                ClusterLiveEvent.TYPE_NODE_STOPPED,
+                cleanId, config.getNodeId(),
+                String.format("Nodo '%s' detenido (STOPPED) en cluster-state.config del PRIMARY.", cleanId),
+                "cluster-state.config"
+            );
             return canonicalBytes;
         }
     }
@@ -3290,6 +3327,12 @@ public final class JettraStoreServer implements AutoCloseable {
             if (replClient != null) {
                 replClient.broadcastClusterConfigSyncAndAwait(canonicalBytes, 1500L);
             }
+            JettraClusterEventBus.getInstance().publish(
+                "NODE_REMOVED",
+                cleanId, config.getNodeId(),
+                String.format("Nodo '%s' removido de cluster-state.config del PRIMARY.", cleanId),
+                "cluster-state.config"
+            );
             return canonicalBytes;
         }
     }

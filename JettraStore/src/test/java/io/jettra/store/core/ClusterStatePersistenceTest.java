@@ -157,13 +157,14 @@ public class ClusterStatePersistenceTest {
     }
 
     @Test
-    @DisplayName("RF-32 / RF-40: Dockerfile y Docker Compose exponen CLUSTER_NODE_*, jettra.cluster_state_config_dir y cluster.conf solo en PRIMARY")
+    @DisplayName("RF-32 / RF-40 / RF-90: Dockerfile y Docker Compose exponen CLUSTER_NODE_*, jettra-cluster/state bajo JETTRA_STORAGE_PATH y cluster.conf solo en PRIMARY")
     public void testDockerFilesPersistClusterStateDir() throws Exception {
         String dockerfile = Files.readString(Path.of("Dockerfile"), StandardCharsets.UTF_8);
         assertTrue(dockerfile.contains("CLUSTER_NODE_IP="), "Dockerfile debe definir ENV CLUSTER_NODE_IP");
         assertTrue(dockerfile.contains("CLUSTER_NODE_GRPC_PORT="), "Dockerfile debe definir ENV CLUSTER_NODE_GRPC_PORT");
         assertTrue(dockerfile.contains("CLUSTER_NODE_REST_PORT="), "Dockerfile debe definir ENV CLUSTER_NODE_REST_PORT");
-        assertTrue(dockerfile.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state"));
+        assertTrue(dockerfile.contains("JETTRA_STORAGE_PATH=/jettra/data"), "Dockerfile debe definir ENV JETTRA_STORAGE_PATH=/jettra/data");
+        assertTrue(dockerfile.contains("jettra-cluster/state"), "Dockerfile debe crear y usar <JETTRA_STORAGE_PATH>/jettra-cluster/state (RF-90)");
         assertTrue(dockerfile.contains("-Dcluster.node.ip="));
         assertTrue(dockerfile.contains("-Dcluster.node.grpc.port="));
         assertTrue(dockerfile.contains("-Dcluster.node.rest.port="));
@@ -178,7 +179,7 @@ public class ClusterStatePersistenceTest {
                 .stream().filter(Files::exists).findFirst()
                 .orElse(Path.of("docker-compose-test-cluster-nodes.yml"));
         String composeMulti = Files.readString(composeMultiPath, StandardCharsets.UTF_8);
-        assertTrue(composeMulti.contains(":/jettra/cluster-state"));
+        assertTrue(composeMulti.contains(":/jettra/data"));
         assertTrue(composeMulti.contains("CLUSTER_NODE_IP="));
         assertTrue(composeMulti.contains("CLUSTER_NODE_GRPC_PORT="));
         assertTrue(composeMulti.contains("CLUSTER_NODE_REST_PORT="));
@@ -201,10 +202,10 @@ public class ClusterStatePersistenceTest {
             assertTrue(yaml.contains("CLUSTER_NODE_IP="), composePath + " debe pasar CLUSTER_NODE_IP");
             assertTrue(yaml.contains("CLUSTER_NODE_GRPC_PORT="), composePath + " debe pasar CLUSTER_NODE_GRPC_PORT");
             assertTrue(yaml.contains("CLUSTER_NODE_REST_PORT="), composePath + " debe pasar CLUSTER_NODE_REST_PORT");
-            assertTrue(yaml.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state"),
-                    composePath + " debe pasar JETTRA_CLUSTER_STATE_CONFIG_DIR");
-            assertTrue(yaml.contains(":/jettra/cluster-state"),
-                    composePath + " debe montar volumen persistente en /jettra/cluster-state");
+            assertTrue(yaml.contains("JETTRA_STORAGE_PATH=/jettra/data"),
+                    composePath + " debe pasar JETTRA_STORAGE_PATH=/jettra/data (RF-90)");
+            assertTrue(yaml.contains(":/jettra/data"),
+                    composePath + " debe montar volumen persistente en /jettra/data (incluye /jettra/data/jettra-cluster/state)");
         }
 
         // Verificar script/generate-docker-image-to-dockerhub.sh
@@ -402,16 +403,17 @@ public class ClusterStatePersistenceTest {
     }
 
     @Test
-    @DisplayName("RF-36: Dockerfiles, docker-compose y script/start-node.sh desacoplan PRIMARY/SECONDARY y persisten jettra.cluster_state_config_dir")
+    @DisplayName("RF-36 / RF-90: Dockerfiles, docker-compose y script/start-node.sh desacoplan PRIMARY/SECONDARY y persisten <jettra.storage.path>/jettra-cluster/state")
     public void testRf36DockerComposeAndStartScriptRoleSeparation() throws Exception {
         String storeDockerfile = Files.readString(Path.of("Dockerfile"), StandardCharsets.UTF_8);
-        assertTrue(storeDockerfile.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state"));
+        assertTrue(storeDockerfile.contains("JETTRA_STORAGE_PATH=/jettra/data"));
+        assertTrue(storeDockerfile.contains("jettra-cluster/state"));
         assertTrue(storeDockerfile.contains("ROLE_UPPER"));
-        assertTrue(storeDockerfile.contains("CLUSTER_STATE_CONFIG_DIR") && storeDockerfile.contains("cluster-state.config"));
+        assertTrue(storeDockerfile.contains("cluster-state.config"));
 
         String startScript = Files.readString(Path.of("script/start-node.sh"), StandardCharsets.UTF_8);
         assertTrue(startScript.contains("NODE_ROLE=\"SECONDARY\"") || startScript.contains("NODE_ROLE" ));
-        assertTrue(startScript.contains("jettra.cluster_state_config_dir"));
+        assertTrue(startScript.contains("jettra-cluster/state"));
         assertTrue(startScript.contains("no requerida en SECONDARY"));
 
         // Validar sintaxis bash de script/start-node.sh y script/create-nodes.sh
@@ -427,9 +429,9 @@ public class ClusterStatePersistenceTest {
                 .orElse(Path.of("docker-compose-test-cluster-nodes.yml"));
         String storeCompose = Files.readString(storeComposePath, StandardCharsets.UTF_8);
         assertTrue(storeCompose.contains("JETTRA_CLUSTER_CONFIG_PATH="));
-        assertTrue(storeCompose.contains("jettra_hub_state_node01:/jettra/cluster-state"));
-        assertTrue(storeCompose.contains("jettra_hub_state_node02:/jettra/cluster-state"));
-        assertTrue(storeCompose.contains("jettra_hub_state_node03:/jettra/cluster-state"));
+        assertTrue(storeCompose.contains("jettra_hub_data_node01:/jettra/data"));
+        assertTrue(storeCompose.contains("jettra_hub_data_node02:/jettra/data"));
+        assertTrue(storeCompose.contains("jettra_hub_data_node03:/jettra/data"));
 
         Path hubComposePath = java.util.List.of(
                         Path.of("docker-compose.yml"),
@@ -439,7 +441,8 @@ public class ClusterStatePersistenceTest {
                 .orElse(Path.of("docker-compose.yml"));
         String hubCompose = Files.readString(hubComposePath, StandardCharsets.UTF_8);
         assertTrue(hubCompose.contains("JETTRA_CLUSTER_CONFIG_PATH=${JETTRA_CLUSTER_CONFIG_PATH:-}"));
-        assertTrue(hubCompose.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state"));
+        assertTrue(hubCompose.contains("JETTRA_STORAGE_PATH=/jettra/data"));
+        assertTrue(hubCompose.contains("jettra-cluster/state"));
 
         Path rootComposePath = Path.of("../docker-compose.yml");
         if (Files.exists(rootComposePath)) {

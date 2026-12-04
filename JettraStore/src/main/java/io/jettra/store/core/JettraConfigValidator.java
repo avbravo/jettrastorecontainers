@@ -31,6 +31,7 @@ public final class JettraConfigValidator {
     public static final String DEFAULT_MICROPROFILE_CONFIG_PATH = "config/microprofile-config.properties";
     public static final String DEFAULT_CLUSTER_CONFIG_PATH = "config/cluster.config";
     public static final String DEFAULT_CLUSTER_STATE_CONFIG_DIR = "~/jettra-cluster-state";
+    public static final String CLUSTER_STATE_RELATIVE_SUBDIR = "jettra-cluster/state";
     public static final String CLUSTER_STATE_FILENAME = "cluster-state.config";
     public static final String DEFAULT_DATABASE_PROPERTIES_PATH = DEFAULT_MICROPROFILE_CONFIG_PATH;
     public static final String DEFAULT_JETTRA_CONFIG_PATH = DEFAULT_CLUSTER_CONFIG_PATH;
@@ -592,12 +593,48 @@ public final class JettraConfigValidator {
             }
         }
         String mpVal = firstNonBlankProperty(mpProps, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
-        return mpVal != null;
+        if (mpVal != null) {
+            return true;
+        }
+        Path externalMp = locateExternalConfMicroProfileConfig();
+        if (externalMp != null && Files.exists(externalMp)) {
+            Properties loadedMp = loadProperties(externalMp);
+            String extVal = firstNonBlankProperty(loadedMp, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
+            if (extVal != null) {
+                boolean isLegacyDefault = extVal.equals(DEFAULT_CLUSTER_STATE_CONFIG_DIR)
+                    || extVal.equals(DEFAULT_CLUSTER_STATE_CONFIG_DIR + "/");
+                if (!isLegacyDefault || isIsolatedTestPath(System.getProperty("user.home", ""))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
-     * Resuelve el directorio configurado en {@code jettra.cluster_state_config_dir}
-     * (propiedad del sistema, variable de entorno, {@code microprofile-config.properties} o {@code ~/jettra-cluster-state}).
+     * RF-90: Deriva la subcarpeta automática de estado del clúster
+     * ({@code <jettra.storage.path>/jettra-cluster/state}) a partir del directorio de almacenamiento.
+     */
+    public static Path resolveClusterStateDirFromStoragePath(Path storageDir) {
+        if (storageDir == null) {
+            return null;
+        }
+        return storageDir.toAbsolutePath().normalize()
+                .resolve("jettra-cluster")
+                .resolve("state")
+                .toAbsolutePath()
+                .normalize();
+    }
+
+    /**
+     * Resuelve el directorio de estado del clúster ({@code cluster-state.config}):
+     * <ul>
+     *   <li>RF-90 (por defecto): deriva automáticamente {@code <jettra.storage.path>/jettra-cluster/state}
+     *       sin requerir {@code jettra.cluster_state_config_dir} en {@code microprofile-config.properties}.</li>
+     *   <li>Compatibilidad retroactiva: si el usuario o una prueba define explícitamente
+     *       {@code jettra.cluster_state_config_dir} (propiedad del sistema, variable de entorno o archivo),
+     *       respeta dicha ruta explícita.</li>
+     * </ul>
      */
     public static Path resolveClusterStateConfigDirPath(Properties mpProps) {
         String configured = null;
@@ -628,52 +665,40 @@ public final class JettraConfigValidator {
                 mpStateDir = firstNonBlankProperty(loadedMp, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
             }
         }
-        boolean mpIsDefault = (mpStateDir == null
-            || mpStateDir.equals(DEFAULT_CLUSTER_STATE_CONFIG_DIR)
-            || mpStateDir.equals(DEFAULT_CLUSTER_STATE_CONFIG_DIR + "/"));
+        boolean mpIsLegacyDefault = (mpStateDir != null
+            && (mpStateDir.equals(DEFAULT_CLUSTER_STATE_CONFIG_DIR)
+                || mpStateDir.equals(DEFAULT_CLUSTER_STATE_CONFIG_DIR + "/")));
         boolean homeIsIsolated = isIsolatedTestPath(System.getProperty("user.home", ""));
 
-        if (configured == null && (!mpIsDefault || (homeIsIsolated && mpStateDir != null))) {
+        if (configured == null && mpStateDir != null && (!mpIsLegacyDefault || homeIsIsolated)) {
             configured = mpStateDir;
         }
 
-        // En pruebas aisladas que redirigen cluster.config.path o jettra.storage.path sin definir state dir personalizado,
-        // mantener el estado dentro del entorno temporal para no contaminar el home del usuario.
+        // RF-90: Si jettra.cluster_state_config_dir no fue definido explícitamente, derivar
+        // <jettra.storage.path>/jettra-cluster/state automáticamente.
         if (configured == null) {
             String explicitTestStorage = System.getProperty("jettra.storage.path", System.getProperty("storage.path"));
             String explicitTestCluster = System.getProperty("cluster.config.path");
             String mpStorage = firstNonBlankProperty(mpProps, "jettra.storage.path", "storage.path", "data.dir");
-            boolean mpStorageCustom = mpStorage != null
-                && !mpStorage.equals("~/jettra/data")
-                && !mpStorage.equals("/jettra/data");
+            boolean hasExplicitStorage = (explicitTestStorage != null && !explicitTestStorage.isBlank())
+                || (System.getenv("JETTRA_STORAGE_PATH") != null && !System.getenv("JETTRA_STORAGE_PATH").isBlank())
+                || (mpStorage != null && !mpStorage.isBlank());
 
-            String sysTmp = System.getProperty("java.io.tmpdir", "/tmp");
-            if (explicitTestCluster != null && !explicitTestCluster.isBlank()
-                    && (mpStateDir == null || isIsolatedTestPath(explicitTestCluster))) {
+            // En pruebas aisladas heredadas que solo redirigen cluster.config.path a /tmp sin definir jettra.storage.path,
+            // mantener el estado aislado en el directorio temporal para no tocar el home del usuario.
+            if (!hasExplicitStorage && explicitTestCluster != null && !explicitTestCluster.isBlank()
+                    && isIsolatedTestPath(explicitTestCluster)) {
                 try {
+                    String sysTmp = System.getProperty("java.io.tmpdir", "/tmp");
                     String hash = Integer.toUnsignedString(
                         Path.of(expandPathPlaceholders(explicitTestCluster)).toAbsolutePath().normalize().toString().hashCode(), 16);
                     return Path.of(sysTmp, "jettra-isolated-state-" + hash).toAbsolutePath().normalize();
                 } catch (Exception ignored) {}
             }
-            if (explicitTestStorage != null && !explicitTestStorage.isBlank()
-                    && (mpStateDir == null || isIsolatedTestPath(explicitTestStorage))) {
-                try {
-                    String hash = Integer.toUnsignedString(
-                        Path.of(expandPathPlaceholders(explicitTestStorage)).toAbsolutePath().normalize().toString().hashCode(), 16);
-                    return Path.of(sysTmp, "jettra-isolated-state-" + hash).toAbsolutePath().normalize();
-                } catch (Exception ignored) {}
-            }
-            if (mpStorageCustom && (mpStateDir == null || isIsolatedTestPath(mpStorage))) {
-                try {
-                    String hash = Integer.toUnsignedString(
-                        Path.of(expandPathPlaceholders(mpStorage)).toAbsolutePath().normalize().toString().hashCode(), 16);
-                    return Path.of(sysTmp, "jettra-isolated-state-" + hash).toAbsolutePath().normalize();
-                } catch (Exception ignored) {}
-            }
-            configured = mpStateDir != null
-                ? mpStateDir
-                : (isDockerEnvironment() ? "/jettra/cluster-state" : DEFAULT_CLUSTER_STATE_CONFIG_DIR);
+
+            Path rawStorage = resolveStoragePathDirPath(mpProps);
+            Path effectiveStorage = resolveEffectiveStorageDirectory(rawStorage, rawStorage.toString());
+            return resolveClusterStateDirFromStoragePath(effectiveStorage);
         }
         String expanded = expandPathPlaceholders(configured);
         try {
@@ -843,12 +868,13 @@ public final class JettraConfigValidator {
             return;
         }
         String rawStorage = firstNonBlankProperty(confProps, "jettra.storage.path", "storage.path", "data.dir");
+        Path effectiveStorageDir = null;
         if (rawStorage != null) {
             String expandedStorage = expandPathPlaceholders(rawStorage);
             try {
                 Path candidate = Path.of(expandedStorage).toAbsolutePath().normalize();
-                Path effective = resolveEffectiveStorageDirectory(candidate, expandedStorage);
-                ensureDirectoryReady(effective, "jettra.storage.path");
+                effectiveStorageDir = resolveEffectiveStorageDirectory(candidate, expandedStorage);
+                ensureDirectoryReady(effectiveStorageDir, "jettra.storage.path");
             } catch (java.nio.file.InvalidPathException ex) {
                 throw new JettraConfigurationException(
                     "Ruta inválida en 'jettra.storage.path' ('" + rawStorage + "'): " + ex.getMessage(), ex);
@@ -864,6 +890,10 @@ public final class JettraConfigValidator {
                 throw new JettraConfigurationException(
                     "Ruta inválida en 'jettra.cluster_state_config_dir' ('" + rawStateDir + "'): " + ex.getMessage(), ex);
             }
+        } else if (effectiveStorageDir != null) {
+            // RF-90: Crear automáticamente <jettra.storage.path>/jettra-cluster/state
+            Path derivedStateDir = resolveClusterStateDirFromStoragePath(effectiveStorageDir);
+            ensureDirectoryReady(derivedStateDir, "jettra.storage.path/" + CLUSTER_STATE_RELATIVE_SUBDIR);
         }
     }
 
@@ -883,6 +913,34 @@ public final class JettraConfigValidator {
      */
     public static Path ensureClusterStateConfigDirExists(Properties mpProps) {
         return ensureDirectoryReady(resolveClusterStateConfigDirPath(mpProps), "jettra.cluster_state_config_dir");
+    }
+
+    /**
+     * RF-90: Tarea de inicio de cada nodo JettraStore que resuelve {@code jettra.storage.path}
+     * (o un override explícito de {@code jettra.cluster_state_config_dir} si existe) y garantiza
+     * la creación automática de {@code <jettra.storage.path>/jettra-cluster/state} listo para
+     * almacenar {@code cluster-state.config}.
+     */
+    public static Path initializeClusterStateConfigDirOnStartup(Properties fallbackProps) {
+        Path externalMp = locateExternalConfMicroProfileConfig();
+        Properties effective = new Properties();
+        if (fallbackProps != null) {
+            effective.putAll(fallbackProps);
+        }
+        if (externalMp != null && Files.exists(externalMp)) {
+            Properties diskProps = loadProperties(externalMp);
+            String diskStorage = firstNonBlankProperty(diskProps, "jettra.storage.path", "storage.path", "data.dir");
+            if (diskStorage != null && !diskStorage.isBlank()
+                    && firstNonBlankProperty(effective, "jettra.storage.path", "storage.path", "data.dir") == null) {
+                effective.setProperty("jettra.storage.path", diskStorage.trim());
+            }
+            String diskStateDir = firstNonBlankProperty(diskProps, "jettra.cluster_state_config_dir", "cluster.state.config.dir");
+            if (diskStateDir != null && !diskStateDir.isBlank()
+                    && firstNonBlankProperty(effective, "jettra.cluster_state_config_dir", "cluster.state.config.dir") == null) {
+                effective.setProperty("jettra.cluster_state_config_dir", diskStateDir.trim());
+            }
+        }
+        return ensureClusterStateConfigDirExists(effective);
     }
 
     /**
@@ -968,7 +1026,7 @@ public final class JettraConfigValidator {
 # Perfil activo de configuración MicroProfile
 mp.config.profile=production
 jettra.storage.path=~/jettra-storage-01/data
-jettra.cluster_state_config_dir=~/jettra-cluster-state/
+# RF-90: El estado del clúster (cluster-state.config) se almacena automáticamente en <jettra.storage.path>/jettra-cluster/state
 
 # Identificador, Rol y Endpoints del Nodo Local en el Clúster (RF-37)
 cluster.node.id=node-01

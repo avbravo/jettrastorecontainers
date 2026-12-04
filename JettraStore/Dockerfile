@@ -27,7 +27,7 @@ RUN if command -v apk > /dev/null; then \
 
 WORKDIR /app
 
-RUN mkdir -p /jettra/data /jettra/config /jettra/checkpoint /jettra/cluster-state /app/config && \
+RUN mkdir -p /jettra/data /jettra/data/jettra-cluster/state /jettra/config /jettra/checkpoint /app/config && \
     chown -R 1000:1000 /jettra /app
 
 COPY --from=packager --chown=1000:1000 /staging/JettraStore.jar /app/JettraStore.jar
@@ -43,7 +43,6 @@ ENV CLUSTER_NODE_ID=node-01 \
     JETTRA_NODE_ROLE=PRIMARY \
     JETTRA_NODE_IP=0.0.0.0 \
     JETTRA_STORAGE_PATH=/jettra/data \
-    JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state \
     JETTRA_STORAGE_MODE=OFF_HEAP \
     JETTRA_MULTINODE_ACTIVE=on \
     JETTRA_CRAC_CHECKPOINT_PATH=/jettra/checkpoint \
@@ -58,7 +57,7 @@ ENV CLUSTER_NODE_ID=node-01 \
 
 EXPOSE 60001 50001
 
-VOLUME ["/jettra/data", "/jettra/checkpoint", "/jettra/cluster-state"]
+VOLUME ["/jettra/data", "/jettra/checkpoint"]
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=8s --retries=3 \
     CMD curl -fsS http://localhost:${CLUSTER_NODE_REST_PORT:-${JETTRA_REST_PORT:-60001}}/api/v1/health || exit 1
@@ -75,21 +74,26 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
         elif [ -f \"/conf/microprofile-config.properties\" ]; then \
             MP_CFG_FILE=\"/conf/microprofile-config.properties\"; \
         fi; \
-        STATE_DIR=\"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}\"; \
         STORAGE_DIR=\"${JETTRA_STORAGE_PATH:-/jettra/data}\"; \
+        STATE_DIR_OVERRIDE=\"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-}\"; \
         if [ \"$MP_CFG_FILE\" != \"/app/config/microprofile-config.properties\" ]; then \
-            MP_STATE=$(grep -E '^[[:space:]]*jettra\\.cluster_state_config_dir[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
-            if [ -n \"$MP_STATE\" ]; then \
-                case \"$MP_STATE\" in '~/'*) MP_STATE=\"${HOME}/${MP_STATE#~/}\" ;; '~') MP_STATE=\"${HOME}\" ;; esac; \
-                STATE_DIR=\"$MP_STATE\"; \
-            fi; \
             MP_STORAGE=$(grep -E '^[[:space:]]*jettra\\.storage\\.path[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
             if [ -n \"$MP_STORAGE\" ]; then \
                 case \"$MP_STORAGE\" in '~/'*) MP_STORAGE=\"${HOME}/${MP_STORAGE#~/}\" ;; '~') MP_STORAGE=\"${HOME}\" ;; esac; \
                 STORAGE_DIR=\"$MP_STORAGE\"; \
             fi; \
+            MP_STATE=$(grep -E '^[[:space:]]*jettra\\.cluster_state_config_dir[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
+            if [ -n \"$MP_STATE\" ]; then \
+                case \"$MP_STATE\" in '~/'*) MP_STATE=\"${HOME}/${MP_STATE#~/}\" ;; '~') MP_STATE=\"${HOME}\" ;; esac; \
+                STATE_DIR_OVERRIDE=\"$MP_STATE\"; \
+            fi; \
         fi; \
-        mkdir -p \"$STATE_DIR\" \"$STORAGE_DIR\"; \
+        STATE_DIR=\"${STATE_DIR_OVERRIDE:-${STORAGE_DIR}/jettra-cluster/state}\"; \
+        STATE_DIR_ARG=\"\"; \
+        if [ -n \"$STATE_DIR_OVERRIDE\" ]; then \
+            STATE_DIR_ARG=\"-Djettra.cluster_state_config_dir=${STATE_DIR_OVERRIDE}\"; \
+        fi; \
+        mkdir -p \"$STORAGE_DIR\" \"$STATE_DIR\"; \
         NODE_ID_VAL=\"${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}\"; \
         ROLE_UPPER=$(printf '%s' \"${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}\" | tr '[:lower:]' '[:upper:]'); \
         NODE_IP_VAL=\"${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-0.0.0.0}}\"; \
@@ -121,7 +125,7 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
             -Dcluster.node.grpc.port=${GRPC_PORT_VAL} \
             -Dcluster.node.rest.port=${REST_PORT_VAL} \
             -Djettra.storage.path=${STORAGE_DIR} \
-            -Djettra.cluster_state_config_dir=${STATE_DIR} \
+            ${STATE_DIR_ARG} \
             -Djettra.storage.mode=${JETTRA_STORAGE_MODE:-OFF_HEAP} \
             -Dcluster.multinode.active=${JETTRA_MULTINODE_ACTIVE:-on} \
             -Djettra.samples.autoload=${JETTRA_SAMPLES_AUTOLOAD:-false} \

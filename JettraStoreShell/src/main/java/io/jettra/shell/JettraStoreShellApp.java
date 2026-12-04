@@ -441,7 +441,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             for (var n : nodes) {
                 String st = statuses != null ? statuses.getOrDefault(n.id().toLowerCase(Locale.ROOT), "RUNNING") : "RUNNING";
                 sb.append(n.id()).append("|").append(n.role()).append("|").append(n.ip())
-                        .append(":").append(n.grpcPort()).append("|").append(st).append(";");
+                        .append(":").append(n.grpcPort()).append(":").append(n.restPort()).append("|").append(st).append(";");
             }
         }
         return sb.toString();
@@ -476,6 +476,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
     }
 
     private void startClusterStatusSyncWorker() {
+        ensureRemoteClusterLiveEventSubscription();
         if (closed || !statusSyncWorkerStarted.compareAndSet(false, true)) {
             return;
         }
@@ -486,6 +487,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                         try {
                             Thread.sleep(statusSyncIntervalMs);
                             if (!closed && (authenticated || client != null)) {
+                                ensureRemoteClusterLiveEventSubscription();
                                 syncLocalClusterConfigFromPrimary();
                             }
                         } catch (InterruptedException ie) {
@@ -509,6 +511,57 @@ public final class JettraStoreShellApp implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicBoolean statusSyncWorkerStarted = new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile Thread statusSyncWorkerThread;
     private final long statusSyncIntervalMs = Math.max(400L, Long.getLong("jettra.shell.status.sync.ms", 1500L));
+    private volatile AutoCloseable remoteSseSubscription;
+    private volatile String remoteSseEndpoint = "";
+
+    private synchronized void ensureRemoteClusterLiveEventSubscription() {
+        if (closed || client == null) {
+            return;
+        }
+        String host = this.currentHost;
+        int restPort = 0;
+        var snap = this.latestPrimaryClusterStatus;
+        if (snap != null && snap.primaryHost() != null && !snap.primaryHost().isBlank() && snap.primaryRestPort() > 0) {
+            host = snap.primaryHost().trim();
+            restPort = snap.primaryRestPort();
+        } else if (host != null && !host.isBlank() && this.currentPort > 0) {
+            restPort = deriveSafeRestPort(this.currentPort, 1);
+        }
+        if (host == null || host.isBlank() || restPort <= 0) {
+            return;
+        }
+        String endpoint = host + ":" + restPort;
+        if (endpoint.equals(this.remoteSseEndpoint) && this.remoteSseSubscription != null) {
+            return;
+        }
+        stopRemoteClusterLiveEventSubscription();
+        this.remoteSseEndpoint = endpoint;
+        this.remoteSseSubscription = client.subscribeReplicationEvents(host, restPort, json -> {
+            if (closed || json == null || json.isBlank()) {
+                return;
+            }
+            if (json.contains("NODE_ONLINE") || json.contains("NODE_OFFLINE")
+                    || json.contains("NODE_STOPPED") || json.contains("NODE_ADDED")
+                    || json.contains("NODE_EDITED") || json.contains("NODE_REMOVED")
+                    || json.contains("LEADER_PROMOTED") || json.contains("LEADER_ELECTION")
+                    || json.contains("cluster-state.config")) {
+                Thread.ofVirtual().name("jettra-shell-sse-state-sync")
+                        .start(this::syncLocalClusterConfigFromPrimary);
+            }
+        });
+    }
+
+    private synchronized void stopRemoteClusterLiveEventSubscription() {
+        AutoCloseable sub = this.remoteSseSubscription;
+        this.remoteSseSubscription = null;
+        this.remoteSseEndpoint = "";
+        if (sub != null) {
+            try {
+                sub.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
 
     private void registerClusterConfigSyncListener() {
         if (clusterEventListenerRegistered || closed)
@@ -535,7 +588,10 @@ public final class JettraStoreShellApp implements AutoCloseable {
                         || io.jettra.store.cluster.ClusterLiveEvent.TYPE_INDEX_DROPPED.equals(t)
                         || io.jettra.store.cluster.ClusterLiveEvent.TYPE_RECORD_REPLICATED.equals(t)
                         || io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATA_TRANSFER.equals(t)
-                        || "NODE_REMOVED".equals(t)) {
+                        || "NODE_ADDED".equals(t)
+                        || "NODE_EDITED".equals(t)
+                        || "NODE_REMOVED".equals(t)
+                        || "CLUSTER_STATE_UPDATED".equals(t)) {
                     Thread.ofVirtual().name("jettra-shell-cluster-cfg-sync")
                             .start(() -> handleClusterLiveEvent(event));
                 }
@@ -568,7 +624,10 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 || io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_STOPPED.equals(type)
                 || io.jettra.store.cluster.ClusterLiveEvent.TYPE_LEADER_ELECTION.equals(type)
                 || io.jettra.store.cluster.ClusterLiveEvent.TYPE_LEADER_PROMOTED.equals(type)
+                || "NODE_ADDED".equals(type)
+                || "NODE_EDITED".equals(type)
                 || "NODE_REMOVED".equals(type)
+                || "CLUSTER_STATE_UPDATED".equals(type)
                 || "cluster.config".equalsIgnoreCase(event.details())
                 || "cluster-state.config".equalsIgnoreCase(event.details());
         boolean syncedRemote = isTopologyEvent && syncLocalClusterConfigFromPrimary();
@@ -665,12 +724,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 byte[] bytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
                         updated, statuses, props, nextVer, "jettra-shell-event");
                 persistBytesToActiveConnectionStateFile(bytes);
-                try {
-                    Path globalState = JettraConfigValidator.resolveClusterStateFile();
-                    if (globalState != null && !globalState.equals(connStateFile)) {
-                        JettraConfigValidator.writeClusterConfigAtomically(globalState, bytes);
+                if (!this.usingDedicatedConnectionFolder) {
+                    try {
+                        Path globalState = JettraConfigValidator.resolveClusterStateFile();
+                        if (globalState != null && !globalState.equals(connStateFile)) {
+                            JettraConfigValidator.writeClusterConfigAtomically(globalState, bytes);
+                        }
+                    } catch (Exception ignored) {
                     }
-                } catch (Exception ignored) {
                 }
             }
         } catch (Exception ignored) {
@@ -689,7 +750,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
         if (!isSameConfigContext()) {
             return false;
         }
-        boolean canWriteGlobalState = true;
+        boolean canWriteGlobalState = !this.usingDedicatedConnectionFolder;
         if (!clusterConfigSyncInProgress.compareAndSet(false, true)) {
             return false;
         }
@@ -853,6 +914,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 if (peer == null) {
                     peer = new ClusterNode(cn.id(), cn.ip(), cn.grpcPort(), r);
                     client.getRingEngine().registerPeer(peer);
+                } else if (!Objects.equals(peer.getIp(), cn.ip()) || peer.getPort() != cn.grpcPort()) {
+                    peer = new ClusterNode(cn.id(), cn.ip(), cn.grpcPort(), r);
+                    client.getRingEngine().registerPeer(peer);
                 } else {
                     peer.setRole(r);
                 }
@@ -874,6 +938,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             this.currentHost = ep.host();
             this.currentPort = ep.port();
         }
+        ensureRemoteClusterLiveEventSubscription();
     }
 
     private static final Path CONFIG_DIR = Path.of(System.getProperty("user.home"), ".jettra");
@@ -2395,6 +2460,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
         } else if (upper.startsWith("ADD NODE ") || upper.startsWith("CLUSTER ADD-NODE ")
                 || upper.startsWith("CLUSTER ADD NODE ") || upper.startsWith("CLUSTER-ADD-NODE ")) {
             return handleAddNode(trimmed);
+        } else if (upper.startsWith("EDIT NODE ") || upper.startsWith("CLUSTER EDIT-NODE ")
+                || upper.startsWith("CLUSTER EDIT NODE ") || upper.startsWith("CLUSTER-EDIT-NODE ")) {
+            return handleEditNode(trimmed);
         } else if (upper.startsWith("REMOVE NODE ") || upper.startsWith("CLUSTER REMOVE-NODE ")
                 || upper.startsWith("CLUSTER REMOVE NODE ") || upper.startsWith("CLUSTER-REMOVE-NODE ")) {
             return handleRemoveNode(trimmed);
@@ -3029,12 +3097,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
         boolean syncedFromPrimary = false;
         if (downloadedPrimaryBytes != null) {
             persistBytesToActiveConnectionStateFile(downloadedPrimaryBytes);
-            try {
-                Path globalStateFile = JettraConfigValidator.resolveClusterStateFile();
-                if (globalStateFile != null) {
-                    JettraConfigValidator.writeClusterConfigAtomically(globalStateFile, downloadedPrimaryBytes);
+            if (!this.usingDedicatedConnectionFolder) {
+                try {
+                    Path globalStateFile = JettraConfigValidator.resolveClusterStateFile();
+                    if (globalStateFile != null) {
+                        JettraConfigValidator.writeClusterConfigAtomically(globalStateFile, downloadedPrimaryBytes);
+                    }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
             }
             syncedFromPrimary = true;
         }
@@ -3819,6 +3889,10 @@ public final class JettraStoreShellApp implements AutoCloseable {
         sb.append(String.format("Total: %d nodo(s) registrados en el anillo dinámico. Quórum: %s.\n",
                 totalNodes, quorumStr));
         if (activeNodes == 0) {
+            if (this.usingDedicatedConnectionFolder) {
+                this.clusterConnectionUnavailable = true;
+                return buildUnavailableClusterNotification();
+            }
             sb.append("[WARNING] Ningún nodo activo responde (STOPPED / UNREACHABLE). Los comandos de base de datos permanecerán bloqueados.\n");
         }
         return sb.toString();
@@ -3907,10 +3981,14 @@ public final class JettraStoreShellApp implements AutoCloseable {
         savedConnections.put(id, new SavedConnection(id, host, port, authenticated ? currentUser : "admin"));
         persistSavedConnections();
 
-        // Registrar dinámicamente en cluster-state.config local (sin alterar cluster.config estático)
+        // Registrar dinámicamente en cluster-state.config de la conexión activa (o global si no usa carpeta dedicada)
         try {
-            Path stateFile = JettraConfigValidator.resolveClusterStateFile();
-            JettraConfigValidator.seedOrLoadClusterState(stateFile, JettraConfigValidator.locateOptionalClusterSeedFile());
+            Path stateFile = this.usingDedicatedConnectionFolder && getActiveConnectionClusterStateFile() != null
+                    ? getActiveConnectionClusterStateFile()
+                    : JettraConfigValidator.resolveClusterStateFile();
+            if (!this.usingDedicatedConnectionFolder) {
+                JettraConfigValidator.seedOrLoadClusterState(stateFile, JettraConfigValidator.locateOptionalClusterSeedFile());
+            }
             JettraConfigValidator.upsertNodeInStateFile(
                     stateFile, id, role.name(), host, port, restPort, "RUNNING", "jettra-shell");
         } catch (IllegalArgumentException dupEx) {
@@ -4056,6 +4134,46 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 "[SUCCESS] Nodo detenido '%s' removido del anillo y eliminado de cluster.config (zero-downtime: los demás nodos activos continúan operando y convergen automáticamente).%n%s",
                 id, replicationReport)
                 : String.format("[WARN] El nodo '%s' no existe en el registro del clúster.%n%s", id, replicationReport);
+    }
+
+    private String handleEditNode(String cmd) {
+        if (!hasAdminRole()) {
+            return "[DENIED] Acceso denegado: la edición de nodos en el clúster requiere rol 'admin'.";
+        }
+        String rest = cmd.replaceFirst("(?i)^(CLUSTER\\s+EDIT-NODE|CLUSTER\\s+EDIT\\s+NODE|CLUSTER-EDIT-NODE|EDIT\\s+NODE)\\s+", "").trim();
+        String[] parts = rest.split("\\s+");
+        if (parts.length < 3) {
+            return "[ERROR] Uso: EDIT NODE <nodeId> <host> <grpcPort> [PRIMARY|SECONDARY] [restPort] [RUNNING|STOPPED]";
+        }
+        String id = parts[0].trim();
+        String host = parts[1].trim();
+        int grpcPort;
+        try {
+            grpcPort = Integer.parseInt(parts[2].trim());
+        } catch (NumberFormatException e) {
+            return "[ERROR] Puerto gRPC inválido: " + parts[2];
+        }
+        String role = (parts.length >= 4 && !parts[3].isBlank()) ? parts[3].trim().toUpperCase(Locale.ROOT) : null;
+        int restPort = 0;
+        if (parts.length >= 5) {
+            try {
+                restPort = Integer.parseInt(parts[4].trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        String status = (parts.length >= 6 && !parts[5].isBlank()) ? parts[5].trim().toUpperCase(Locale.ROOT) : null;
+        try {
+            boolean ok = client.editClusterNode(id, host, grpcPort, restPort, role, status);
+            if (!ok) {
+                return "[WARN] Nodo '" + id + "' no encontrado en cluster-state.config.";
+            }
+            syncLocalClusterConfigFromPrimary();
+            notifyShellInterfaceRefresh("Nodo '" + id + "' editado en PRIMARY y replicado", true);
+            return String.format("[SUCCESS] Nodo '%s' actualizado en PRIMARY (%s:%d%s) y replicado a todos los nodos del clúster.",
+                    id, host, grpcPort, restPort > 0 ? ", REST " + restPort : "");
+        } catch (Exception ex) {
+            return "[ERROR] No se pudo editar el nodo '" + id + "': " + ex.getMessage();
+        }
     }
 
     private Path locateEffectiveClusterStateOrSeedFile() {
@@ -4362,9 +4480,13 @@ public final class JettraStoreShellApp implements AutoCloseable {
         Map<String, ShellClusterNode> clusterTopology = new LinkedHashMap<>();
 
         // 1. Cargar nodos existentes: priorizar estado vivo del PRIMARY, fallback a
-        // cluster-state.config o cluster.config opcional local
-        Path stateFile = JettraConfigValidator.resolveClusterStateFile();
-        JettraConfigValidator.seedOrLoadClusterState(stateFile, JettraConfigValidator.locateOptionalClusterSeedFile());
+        // cluster-state.config de la conexión activa o global si no usa carpeta dedicada
+        Path stateFile = this.usingDedicatedConnectionFolder && getActiveConnectionClusterStateFile() != null
+                ? getActiveConnectionClusterStateFile()
+                : JettraConfigValidator.resolveClusterStateFile();
+        if (!this.usingDedicatedConnectionFolder) {
+            JettraConfigValidator.seedOrLoadClusterState(stateFile, JettraConfigValidator.locateOptionalClusterSeedFile());
+        }
         Path stateOrSeed = locateEffectiveClusterStateOrSeedFile();
         if (stateOrSeed == null || !Files.exists(stateOrSeed)) {
             stateOrSeed = Files.exists(stateFile) ? stateFile : JettraConfigValidator.locateOptionalClusterSeedFile();
@@ -8365,6 +8487,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
     @Override
     public void close() {
         this.closed = true;
+        stopRemoteClusterLiveEventSubscription();
         if (this.statusSyncWorkerThread != null) {
             this.statusSyncWorkerThread.interrupt();
             this.statusSyncWorkerThread = null;

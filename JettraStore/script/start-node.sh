@@ -40,12 +40,22 @@ GRPC_PORT="${GRPC_PORT:-50001}"
 REST_PORT="${CLUSTER_NODE_REST_PORT:-${JETTRA_REST_PORT:-$(read_mp_prop 'cluster\.node\.rest\.port')}}"
 REST_PORT="${REST_PORT:-60001}"
 
-STATE_DIR="${JETTRA_CLUSTER_STATE_CONFIG_DIR:-$(read_mp_prop 'jettra\.cluster_state_config_dir')}"
-STATE_DIR="${STATE_DIR:-~/jettra-cluster-state}"
-case "${STATE_DIR}" in
-    "~") STATE_DIR="${HOME}" ;;
-    "~/"*) STATE_DIR="${HOME}/${STATE_DIR#~/}" ;;
+STORAGE_DIR="${JETTRA_STORAGE_PATH:-$(read_mp_prop 'jettra\.storage\.path')}"
+STORAGE_DIR="${STORAGE_DIR:-~/jettra-storage/data}"
+case "${STORAGE_DIR}" in
+    "~") STORAGE_DIR="${HOME}" ;;
+    "~/"*) STORAGE_DIR="${HOME}/${STORAGE_DIR#~/}" ;;
 esac
+mkdir -p "${STORAGE_DIR}"
+
+STATE_DIR_OVERRIDE="${JETTRA_CLUSTER_STATE_CONFIG_DIR:-$(read_mp_prop 'jettra\.cluster_state_config_dir')}"
+if [ -n "${STATE_DIR_OVERRIDE}" ]; then
+    case "${STATE_DIR_OVERRIDE}" in
+        "~") STATE_DIR_OVERRIDE="${HOME}" ;;
+        "~/"*) STATE_DIR_OVERRIDE="${HOME}/${STATE_DIR_OVERRIDE#~/}" ;;
+    esac
+fi
+STATE_DIR="${STATE_DIR_OVERRIDE:-${STORAGE_DIR}/jettra-cluster/state}"
 mkdir -p "${STATE_DIR}"
 STATE_FILE="${STATE_DIR}/cluster-state.config"
 
@@ -62,12 +72,8 @@ if [ "${NODE_ROLE}" = "PRIMARY" ]; then
         CLUSTER_CONFIG="${STATE_DIR}/cluster.config"
     fi
 
-    MULTINODE_CFG="$(read_mp_prop 'cluster\.multinode\.active')"
-    MULTINODE_CFG="${MULTINODE_CFG:-on}"
-    if [ ! -f "${STATE_FILE}" ] && [ -z "${CLUSTER_CONFIG}" ] && [ "${MULTINODE_CFG}" != "off" ] && [ "${MULTINODE_CFG}" != "false" ]; then
-        echo "[ERROR] El nodo PRIMARY requiere cluster.config (o cluster-state.config existente en '${STATE_DIR}') cuando multinodo está activo."
-        exit 1
-    fi
+    # RF-90: Si el nodo PRIMARY no tiene cluster-state.config ni cluster.config, JettraStore genera
+    # automáticamente <jettra.storage.path>/jettra-cluster/state/cluster-state.config al iniciar.
 fi
 
 JAR_FILE="JettraStore-1.0-SNAPSHOT-uber.jar"
@@ -82,6 +88,8 @@ done
  JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"
 CLUSTER_FLAG=""
 [ -n "${CLUSTER_CONFIG}" ] && [ -f "${CLUSTER_CONFIG}" ] && CLUSTER_FLAG="-Dcluster.config.path=${CLUSTER_CONFIG}"
+STATE_DIR_FLAG=""
+[ -n "${STATE_DIR_OVERRIDE}" ] && STATE_DIR_FLAG="-Djettra.cluster_state_config_dir=${STATE_DIR_OVERRIDE}"
 
 echo "=============================================================================="
 echo "JettraStore Node : ${NODE_ID} (${NODE_ROLE}) @ ${NODE_IP} [gRPC:${GRPC_PORT}, REST:${REST_PORT}]"
@@ -108,7 +116,8 @@ exec java --enable-preview \
      -Dcluster.node.ip="${NODE_IP}" \
      -Dcluster.node.grpc.port="${GRPC_PORT}" \
      -Dcluster.node.rest.port="${REST_PORT}" \
-     -Djettra.cluster_state_config_dir="${STATE_DIR}" \
+     -Djettra.storage.path="${STORAGE_DIR}" \
+     ${STATE_DIR_FLAG} \
      -Dmicroprofile.config.file="${MP_CONFIG}" \
      ${CLUSTER_FLAG} \
      -jar "${JAR_FILE}"

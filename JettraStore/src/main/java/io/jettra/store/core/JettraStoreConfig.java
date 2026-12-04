@@ -117,8 +117,102 @@ public final class JettraStoreConfig {
     public JettraStoreConfig(Properties props, Properties clusterProps, Properties serverProps) {
         Properties effectiveClusterProps = clusterProps != null ? clusterProps : new Properties();
         Properties effectiveServerProps = serverProps != null ? serverProps : new Properties();
+
+        String defaultStorage = effectiveServerProps.getProperty("data.dir",
+            JettraConfigValidator.isDockerEnvironment() ? "/jettra/data" : "~/jettra/data");
+
+        // 1. Prioridad: System property explícito (-Djettra.storage.path, -Dstorage.path, -Ddata.dir)
+        String configuredPath = null;
+        for (String sp : new String[]{"jettra.storage.path", "storage.path", "data.dir"}) {
+            String val = System.getProperty(sp);
+            if (val != null && !val.isBlank()) {
+                configuredPath = val.trim();
+                break;
+            }
+        }
+        // 2. Variables de entorno (ej. Docker / Docker Compose JETTRA_STORAGE_PATH)
+        if (configuredPath == null) {
+            for (String ev : new String[]{"JETTRA_STORAGE_PATH", "STORAGE_PATH", "JETTRA_DATA_DIR", "DATA_DIR"}) {
+                String val = System.getenv(ev);
+                if (val != null && !val.isBlank()) {
+                    configuredPath = val.trim();
+                    break;
+                }
+            }
+        }
+        // 3. Archivo microprofile-config.properties (jettra.storage.path / storage.path / data.dir)
+        // Nota: cluster.node.<N>.storage.path en cluster.config ya no se utiliza para evitar conflictos entre nodos.
+        if (configuredPath == null && props != null) {
+            String jspVal = props.getProperty("jettra.storage.path");
+            String spVal = props.getProperty("storage.path");
+            String ddVal = props.getProperty("data.dir");
+
+            boolean jspCustom = jspVal != null && !jspVal.isBlank() && !jspVal.equals("~/jettra/data") && !jspVal.equals("/jettra/data");
+            boolean spCustom = spVal != null && !spVal.isBlank() && !spVal.equals("~/jettra/data") && !spVal.equals("/jettra/data");
+
+            if (jspCustom && !spCustom) {
+                configuredPath = jspVal.trim();
+            } else if (spCustom && !jspCustom) {
+                configuredPath = spVal.trim();
+            } else if (jspVal != null && !jspVal.isBlank()) {
+                configuredPath = jspVal.trim();
+            } else if (spVal != null && !spVal.isBlank()) {
+                configuredPath = spVal.trim();
+            } else if (ddVal != null && !ddVal.isBlank()) {
+                configuredPath = ddVal.trim();
+            }
+        }
+        if (configuredPath == null) {
+            Path externalConf = JettraConfigValidator.locateExternalConfMicroProfileConfig();
+            if (externalConf != null && Files.exists(externalConf)) {
+                Properties externalProps = JettraConfigValidator.loadProperties(externalConf);
+                String extStorage = externalProps.getProperty("jettra.storage.path");
+                if (extStorage == null || extStorage.isBlank()) extStorage = externalProps.getProperty("storage.path");
+                if (extStorage == null || extStorage.isBlank()) extStorage = externalProps.getProperty("data.dir");
+                if (extStorage != null && !extStorage.isBlank()) {
+                    configuredPath = extStorage.trim();
+                }
+            }
+        }
+        boolean storagePathExplicitlyConfigured = (configuredPath != null);
+        if (configuredPath == null) {
+            configuredPath = defaultStorage;
+        }
+        this.rawConfiguredPath = configuredPath;
+
+        String resolvedPath = JettraConfigValidator.expandPathPlaceholders(configuredPath);
+        if (resolvedPath.isBlank()) {
+            resolvedPath = JettraConfigValidator.expandPathPlaceholders(defaultStorage);
+        }
+
+        Path path;
+        try {
+            path = Path.of(resolvedPath);
+        } catch (java.nio.file.InvalidPathException ex) {
+            String msg = "Ruta inválida configurada en 'jettra.storage.path' ('" + configuredPath + "'): " + ex.getMessage();
+            System.err.println("[JettraStoreConfig] " + msg);
+            throw new JettraConfigurationException(msg, ex);
+        }
+        Path effectiveDir = JettraConfigValidator.resolveEffectiveStorageDirectory(path, resolvedPath);
+        JettraConfigValidator.ensureDirectoryReady(effectiveDir, "jettra.storage.path");
+        String effectivePath = effectiveDir.equals(path) ? resolvedPath : effectiveDir.toString();
+        this.storagePath = effectivePath;
+
+        // RF-90: Derivar automáticamente <jettra.storage.path>/jettra-cluster/state si jettra.cluster_state_config_dir
+        // no fue definido explícitamente (manteniendo compatibilidad retroactiva cuando sí se configura).
         this.clusterStateDirExplicit = JettraConfigValidator.hasExplicitClusterStateConfigDir(props);
-        Path resolvedStateDir = JettraConfigValidator.ensureClusterStateConfigDirExists(props);
+        Path resolvedStateDir;
+        if (this.clusterStateDirExplicit) {
+            resolvedStateDir = JettraConfigValidator.ensureClusterStateConfigDirExists(props);
+        } else if (!storagePathExplicitlyConfigured
+                && System.getProperty("cluster.config.path") != null
+                && !System.getProperty("cluster.config.path").isBlank()) {
+            resolvedStateDir = JettraConfigValidator.ensureClusterStateConfigDirExists(props);
+        } else {
+            Path derivedFromStorage = JettraConfigValidator.resolveClusterStateDirFromStoragePath(effectiveDir);
+            resolvedStateDir = JettraConfigValidator.ensureDirectoryReady(
+                derivedFromStorage, "jettra.storage.path/" + JettraConfigValidator.CLUSTER_STATE_RELATIVE_SUBDIR);
+        }
         this.clusterStateConfigDir = resolvedStateDir.toString();
         this.clusterStateFile = resolvedStateDir.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
 
@@ -204,86 +298,6 @@ public final class JettraStoreConfig {
             defaultMultinode).trim();
         this.clusterMultinodeActive = "on".equalsIgnoreCase(multinodeStr) || "true".equalsIgnoreCase(multinodeStr);
 
-        String defaultStorage = effectiveServerProps.getProperty("data.dir",
-            JettraConfigValidator.isDockerEnvironment() ? "/jettra/data" : "~/jettra/data");
-
-        // 1. Prioridad: System property explícito (-Djettra.storage.path, -Dstorage.path, -Ddata.dir)
-        String configuredPath = null;
-        for (String sp : new String[]{"jettra.storage.path", "storage.path", "data.dir"}) {
-            String val = System.getProperty(sp);
-            if (val != null && !val.isBlank()) {
-                configuredPath = val.trim();
-                break;
-            }
-        }
-        // 2. Variables de entorno (ej. Docker / Docker Compose JETTRA_STORAGE_PATH)
-        if (configuredPath == null) {
-            for (String ev : new String[]{"JETTRA_STORAGE_PATH", "STORAGE_PATH", "JETTRA_DATA_DIR", "DATA_DIR"}) {
-                String val = System.getenv(ev);
-                if (val != null && !val.isBlank()) {
-                    configuredPath = val.trim();
-                    break;
-                }
-            }
-        }
-        // 3. Archivo microprofile-config.properties (jettra.storage.path / storage.path / data.dir)
-        // Nota: cluster.node.<N>.storage.path en cluster.config ya no se utiliza para evitar conflictos entre nodos.
-        if (configuredPath == null && props != null) {
-            String jspVal = props.getProperty("jettra.storage.path");
-            String spVal = props.getProperty("storage.path");
-            String ddVal = props.getProperty("data.dir");
-
-            boolean jspCustom = jspVal != null && !jspVal.isBlank() && !jspVal.equals("~/jettra/data") && !jspVal.equals("/jettra/data");
-            boolean spCustom = spVal != null && !spVal.isBlank() && !spVal.equals("~/jettra/data") && !spVal.equals("/jettra/data");
-
-            if (jspCustom && !spCustom) {
-                configuredPath = jspVal.trim();
-            } else if (spCustom && !jspCustom) {
-                configuredPath = spVal.trim();
-            } else if (jspVal != null && !jspVal.isBlank()) {
-                configuredPath = jspVal.trim();
-            } else if (spVal != null && !spVal.isBlank()) {
-                configuredPath = spVal.trim();
-            } else if (ddVal != null && !ddVal.isBlank()) {
-                configuredPath = ddVal.trim();
-            }
-        }
-        if (configuredPath == null) {
-            Path externalConf = JettraConfigValidator.locateExternalConfMicroProfileConfig();
-            if (externalConf != null && Files.exists(externalConf)) {
-                Properties externalProps = JettraConfigValidator.loadProperties(externalConf);
-                String extStorage = externalProps.getProperty("jettra.storage.path");
-                if (extStorage == null || extStorage.isBlank()) extStorage = externalProps.getProperty("storage.path");
-                if (extStorage == null || extStorage.isBlank()) extStorage = externalProps.getProperty("data.dir");
-                if (extStorage != null && !extStorage.isBlank()) {
-                    configuredPath = extStorage.trim();
-                }
-            }
-        }
-        boolean storagePathExplicitlyConfigured = (configuredPath != null);
-        if (configuredPath == null) {
-            configuredPath = defaultStorage;
-        }
-        this.rawConfiguredPath = configuredPath;
-        
-        String resolvedPath = JettraConfigValidator.expandPathPlaceholders(configuredPath);
-        if (resolvedPath.isBlank()) {
-            resolvedPath = JettraConfigValidator.expandPathPlaceholders(defaultStorage);
-        }
-
-        Path path;
-        try {
-            path = Path.of(resolvedPath);
-        } catch (java.nio.file.InvalidPathException ex) {
-            String msg = "Ruta inválida configurada en 'jettra.storage.path' ('" + configuredPath + "'): " + ex.getMessage();
-            System.err.println("[JettraStoreConfig] " + msg);
-            throw new JettraConfigurationException(msg, ex);
-        }
-        Path effectiveDir = JettraConfigValidator.resolveEffectiveStorageDirectory(path, resolvedPath);
-        JettraConfigValidator.ensureDirectoryReady(effectiveDir, "jettra.storage.path");
-        String effectivePath = effectiveDir.equals(path) ? resolvedPath : effectiveDir.toString();
-
-        this.storagePath = effectivePath;
         this.memTableSizeMb = Integer.parseInt(getPropOrEnv(
             props, "jettra.storage.memtable.size.mb", "JETTRA_MEMTABLE_SIZE_MB", "128"));
         this.ramGlobalLimitMb = Integer.parseInt(getPropOrEnv(
@@ -488,7 +502,8 @@ public final class JettraStoreConfig {
 
     /**
      * Verifica de forma idempotente que existan y sean accesibles tanto {@code jettra.storage.path}
-     * como {@code jettra.cluster_state_config_dir}, creándolos automáticamente con {@code Files.createDirectories}.
+     * como el directorio de estado del clúster ({@code <jettra.storage.path>/jettra-cluster/state} por RF-90
+     * o el override explícito), creándolos automáticamente con {@code Files.createDirectories}.
      */
     public final void ensureStorageDirectoriesExist() {
         if (this.storagePath != null && !this.storagePath.isBlank()) {
@@ -500,6 +515,11 @@ public final class JettraStoreConfig {
                     "Ruta inválida en 'jettra.storage.path' ('" + this.storagePath + "'): " + ex.getMessage(), ex);
             }
             JettraConfigValidator.ensureDirectoryReady(dir, "jettra.storage.path");
+            if (!this.clusterStateDirExplicit) {
+                Path derivedStateDir = JettraConfigValidator.resolveClusterStateDirFromStoragePath(dir);
+                JettraConfigValidator.ensureDirectoryReady(
+                    derivedStateDir, "jettra.storage.path/" + JettraConfigValidator.CLUSTER_STATE_RELATIVE_SUBDIR);
+            }
         }
         if (this.clusterStateConfigDir != null && !this.clusterStateConfigDir.isBlank()) {
             Path stateDir;
@@ -509,7 +529,11 @@ public final class JettraStoreConfig {
                 throw new JettraConfigurationException(
                     "Ruta inválida en 'jettra.cluster_state_config_dir' ('" + this.clusterStateConfigDir + "'): " + ex.getMessage(), ex);
             }
-            JettraConfigValidator.ensureDirectoryReady(stateDir, "jettra.cluster_state_config_dir");
+            JettraConfigValidator.ensureDirectoryReady(
+                stateDir,
+                this.clusterStateDirExplicit
+                    ? "jettra.cluster_state_config_dir"
+                    : "jettra.storage.path/" + JettraConfigValidator.CLUSTER_STATE_RELATIVE_SUBDIR);
         }
     }
     public int getMemTableSizeMb() { return memTableSizeMb; }

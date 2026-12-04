@@ -1661,6 +1661,7 @@ public class JettraStorePlugin {
                     }
                     reconcilePrimaryLeadership();
                     persistCurrentNodesSnapshotToFiles();
+                    localStateMutationSeq.incrementAndGet();
                     notifyClusterChanged();
                     triggerPrimaryReplicaSyncToNode(node);
                 }
@@ -1789,12 +1790,97 @@ public class JettraStorePlugin {
         return "PRIMARY".equalsIgnoreCase(role) || "LEADER".equalsIgnoreCase(role);
     }
 
+    private volatile AutoCloseable remoteSseSubscription;
+    private volatile String remoteSseEndpoint = "";
+    private final java.util.concurrent.atomic.AtomicBoolean remoteTopologyPullInProgress = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean remoteTopologyPullPending = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    public synchronized void ensureRemoteClusterLiveEventSubscription() {
+        String host = null;
+        int restPort = 0;
+        var snap = this.latestPrimaryClusterStatus;
+        if (snap != null && snap.primaryHost() != null && !snap.primaryHost().isBlank() && snap.primaryRestPort() > 0) {
+            host = snap.primaryHost().trim();
+            restPort = snap.primaryRestPort();
+        } else {
+            ServerNodeInfo primary = getPrimaryNode();
+            if (primary != null && primary.getHost() != null && !primary.getHost().isBlank()) {
+                host = primary.getHost().trim();
+                restPort = primary.getRestPort() > 0 ? primary.getRestPort() : deriveRestPort(primary.getPort(), 1);
+            }
+        }
+        if (host == null || host.isBlank() || restPort <= 0) {
+            return;
+        }
+        String endpoint = host + ":" + restPort;
+        if (endpoint.equals(this.remoteSseEndpoint) && this.remoteSseSubscription != null) {
+            return;
+        }
+        stopRemoteClusterLiveEventSubscription();
+        try {
+            io.jettra.driver.JettraClient client = getDriverClient();
+            if (client == null) {
+                return;
+            }
+            this.remoteSseEndpoint = endpoint;
+            this.remoteSseSubscription = client.subscribeReplicationEvents(host, restPort, json -> {
+                if (json == null || json.isBlank()) {
+                    return;
+                }
+                if (json.contains("NODE_ONLINE") || json.contains("NODE_OFFLINE")
+                        || json.contains("NODE_STOPPED") || json.contains("NODE_ADDED")
+                        || json.contains("NODE_EDITED") || json.contains("NODE_REMOVED")
+                        || json.contains("LEADER_PROMOTED") || json.contains("LEADER_ELECTION")
+                        || json.contains("cluster-state.config")) {
+                    triggerAsyncTopologySyncFromPrimary();
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public synchronized void stopRemoteClusterLiveEventSubscription() {
+        AutoCloseable sub = this.remoteSseSubscription;
+        this.remoteSseSubscription = null;
+        this.remoteSseEndpoint = "";
+        if (sub != null) {
+            try {
+                sub.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public void triggerAsyncTopologySyncFromPrimary() {
+        if (!this.connected) {
+            return;
+        }
+        remoteTopologyPullPending.set(true);
+        if (!remoteTopologyPullInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofVirtual().name("jettra-explorer-realtime-state-sync").start(() -> {
+            try {
+                while (this.connected && remoteTopologyPullPending.getAndSet(false)) {
+                    syncTopologyFromPrimaryIfChanged(true);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                remoteTopologyPullInProgress.set(false);
+                if (this.connected && remoteTopologyPullPending.get()) {
+                    triggerAsyncTopologySyncFromPrimary();
+                }
+            }
+        });
+    }
+
     public void startClusterHeartbeatMonitor() {
         if (heartbeatRunning.compareAndSet(false, true)) {
             try {
                 io.jettra.store.cluster.JettraClusterEventBus.getInstance().subscribe(this::handleClusterLiveEvent);
             } catch (Throwable ignored) {
             }
+            ensureRemoteClusterLiveEventSubscription();
 
             this.heartbeatThread = Thread.ofVirtual().name("jettra-cluster-heartbeat-worker")
                     .start(this::runClusterHeartbeatLoop);
@@ -1806,6 +1892,7 @@ public class JettraStorePlugin {
 
     public void stopClusterHeartbeatMonitor() {
         heartbeatRunning.set(false);
+        stopRemoteClusterLiveEventSubscription();
         if (heartbeatThread != null) {
             heartbeatThread.interrupt();
         }
@@ -1946,15 +2033,31 @@ public class JettraStorePlugin {
     }
 
     public void handleClusterLiveEvent(io.jettra.store.cluster.ClusterLiveEvent event) {
-        if (event == null)
+        if (event == null || event.type() == null)
             return;
-        String type = event.type();
-        String srcNodeId = event.sourceNodeId();
-        if (srcNodeId == null || srcNodeId.isBlank() || "local".equalsIgnoreCase(srcNodeId)
+        String type = event.type().trim().toUpperCase(Locale.ROOT);
+        String srcNodeId = event.sourceNodeId() != null ? event.sourceNodeId().trim() : "";
+
+        boolean isClusterStateChange = "NODE_ADDED".equals(type)
+                || "NODE_EDITED".equals(type)
+                || "NODE_REMOVED".equals(type)
+                || "CLUSTER_STATE_UPDATED".equals(type)
+                || (io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATA_TRANSFER.equals(type)
+                        && ("cluster-state.config".equalsIgnoreCase(event.details())
+                                || "cluster.config".equalsIgnoreCase(event.details())));
+        if (isClusterStateChange) {
+            // RF-89: Descargar siempre el cluster-state.config actualizado desde el PRIMARY hacia la carpeta de conexión activa
+            triggerAsyncTopologySyncFromPrimary();
+            notifyClusterChanged();
+            return;
+        }
+
+        if (srcNodeId.isEmpty() || "local".equalsIgnoreCase(srcNodeId)
                 || "cluster".equalsIgnoreCase(srcNodeId)) {
             return;
         }
 
+        boolean fromPrimaryStateFile = "cluster-state.config".equalsIgnoreCase(event.details());
         if (io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_ONLINE.equals(type)) {
             lifecycleManager.clearStopped(srcNodeId);
             ServerNodeInfo node = getNodeById(srcNodeId);
@@ -1966,23 +2069,16 @@ public class JettraStorePlugin {
                     this.lastRefreshEpochMs = System.currentTimeMillis();
                     reconcilePrimaryLeadership();
                     persistCurrentNodesSnapshotToFiles();
+                    localStateMutationSeq.incrementAndGet();
                     notifyClusterChanged();
                 }
-            } else {
-                String details = event.details();
-                String host = "127.0.0.1";
-                int port = 8770;
-                if (details != null && details.contains(":")) {
-                    String[] parts = details.trim().split(":");
-                    host = parts[0].trim();
-                    try {
-                        port = Integer.parseInt(parts[1].trim());
-                    } catch (Exception ignored) {
-                    }
+                if (fromPrimaryStateFile) {
+                    triggerAsyncTopologySyncFromPrimary();
                 }
-                addNode(srcNodeId, srcNodeId, "FOLLOWER", host, port, 2048);
-                persistCurrentNodesSnapshotToFiles();
-                notifyClusterChanged();
+            } else {
+                // RF-89: No fabricar nodos sintéticos ni mutar el clúster ante eventos de otros clústeres;
+                // consultar el cluster-state.config autoritativo del PRIMARY activo.
+                triggerAsyncTopologySyncFromPrimary();
             }
         } else if (io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_OFFLINE.equals(type)
                 || io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_STOPPED.equals(type)) {
@@ -1995,8 +2091,12 @@ public class JettraStorePlugin {
                 this.lastRefreshEpochMs = System.currentTimeMillis();
                 if (reconcilePrimaryLeadership() || changed) {
                     persistCurrentNodesSnapshotToFiles();
+                    localStateMutationSeq.incrementAndGet();
                     notifyClusterChanged();
                 }
+            }
+            if (fromPrimaryStateFile) {
+                triggerAsyncTopologySyncFromPrimary();
             }
         } else if (io.jettra.store.cluster.ClusterLiveEvent.TYPE_LEADER_PROMOTED.equals(type)) {
             ServerNodeInfo elected = getNodeById(srcNodeId);
@@ -2022,10 +2122,7 @@ public class JettraStorePlugin {
                 persistCurrentNodesSnapshotToFiles();
                 notifyClusterChanged();
             }
-        } else if (io.jettra.store.cluster.ClusterLiveEvent.TYPE_DATA_TRANSFER.equals(type)
-                && "cluster-state.config".equalsIgnoreCase(event.details())) {
-            persistCurrentNodesSnapshotToFiles();
-            notifyClusterChanged();
+            triggerAsyncTopologySyncFromPrimary();
         }
     }
 
@@ -2066,6 +2163,9 @@ public class JettraStorePlugin {
     }
 
     private volatile long lastPrimaryTopologySyncEpochMs = 0L;
+    private volatile String lastAppliedPrimaryStateSignature = "";
+    private final java.util.concurrent.atomic.AtomicInteger localPrimarySyncInProgress = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicLong localStateMutationSeq = new java.util.concurrent.atomic.AtomicLong(0L);
     private volatile io.jettra.driver.JettraClient driverClient;
     private volatile String driverClientEndpoint = "";
 
@@ -2106,6 +2206,11 @@ public class JettraStorePlugin {
         if (!force && (now - lastPrimaryTopologySyncEpochMs) < 1200L) {
             return false;
         }
+        if (this.localPrimarySyncInProgress.get() > 0) {
+            return false;
+        }
+        final long epochAtStart = this.connectionSwitchEpoch.get();
+        final long mutationSeqAtStart = this.localStateMutationSeq.get();
         lastPrimaryTopologySyncEpochMs = now;
         try {
             List<String> seeds = new ArrayList<>();
@@ -2145,8 +2250,25 @@ public class JettraStorePlugin {
             int connMs = Math.min(1000, Math.max(150, this.healthCheckTimeoutMs));
             int readMs = Math.min(1500, Math.max(250, this.healthCheckTimeoutMs * 2));
             var snap = io.jettra.driver.JettraClient.fetchPrimaryClusterStatus(seeds, connMs, readMs);
+            if (this.connectionSwitchEpoch.get() != epochAtStart) {
+                return false;
+            }
             if (snap != null && snap.nodes() != null && !snap.nodes().isEmpty()) {
                 this.latestPrimaryClusterStatus = snap;
+                if (this.connectionSwitchEpoch.get() != epochAtStart
+                        || this.localPrimarySyncInProgress.get() > 0
+                        || this.localStateMutationSeq.get() != mutationSeqAtStart) {
+                    return false;
+                }
+                String snapSig = snap.rawContent() != null
+                        ? io.jettra.store.core.JettraConfigValidator.computeClusterStateSignature(
+                                snap.rawContent().getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                        : "";
+                if (!snapSig.isEmpty() && snapSig.equals(this.lastAppliedPrimaryStateSignature)) {
+                    ensureRemoteClusterLiveEventSubscription();
+                    return false;
+                }
+                this.lastAppliedPrimaryStateSignature = snapSig;
                 boolean changed = applyAuthoritativeClusterNodes(snap.nodes(), snap.rawContent());
                 if (snap.statuses() != null) {
                     for (var n : snap.nodes()) {
@@ -2164,9 +2286,13 @@ public class JettraStorePlugin {
                 if (changed) {
                     notifyClusterChanged();
                 }
+                ensureRemoteClusterLiveEventSubscription();
                 return changed;
             }
             ClusterConfigSnapshot legacySnap = fetchPrimaryClusterConfig();
+            if (this.connectionSwitchEpoch.get() != epochAtStart) {
+                return false;
+            }
             if (legacySnap != null && legacySnap.fromRemotePrimary() && legacySnap.valid()
                     && legacySnap.parsedNodes() != null && !legacySnap.parsedNodes().isEmpty()) {
                 return applyAuthoritativeClusterNodes(legacySnap.parsedNodes(), legacySnap.content());
@@ -2289,7 +2415,13 @@ public class JettraStorePlugin {
             return;
         }
         byte[] bytes = rawClusterConfigContent.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        persistClusterStateSnapshotToActiveConnectionOnly(bytes);
+        Path connStateFile = getActiveConnectionClusterStateFile();
+        if (connStateFile != null) {
+            persistClusterStateSnapshotToActiveConnectionOnly(bytes);
+            if (this.connectionExplicitlyApplied) {
+                return;
+            }
+        }
         try {
             Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
             if (stateFile != null) {
@@ -2362,6 +2494,10 @@ public class JettraStorePlugin {
                 : "admin";
         synchronized (this) {
             connectionSwitchEpoch.incrementAndGet();
+            remoteTopologyPullPending.set(false);
+            stopRemoteClusterLiveEventSubscription();
+            this.latestPrimaryClusterStatus = null;
+            this.lastAppliedPrimaryStateSignature = "";
             io.jettra.driver.JettraClient oldClient = this.driverClient;
             this.driverClient = null;
             this.driverClientEndpoint = "";
@@ -2426,6 +2562,7 @@ public class JettraStorePlugin {
             if (remoteConnected || hasAnyOnlineNode()) {
                 this.connected = true;
                 this.lastConnectionSyncError = null;
+                ensureRemoteClusterLiveEventSubscription();
                 syncDatabasesFromPrimary(true);
                 notifyClusterChanged();
                 return true;
@@ -2902,10 +3039,12 @@ public class JettraStorePlugin {
             } catch (Exception ignored) {
             }
         }
-        Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
-        try {
-            io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(stateFile, effectiveCfgBytes);
-        } catch (Exception ignored) {
+        if (connStateFile == null || !this.connectionExplicitlyApplied) {
+            Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
+            try {
+                io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(stateFile, effectiveCfgBytes);
+            } catch (Exception ignored) {
+            }
         }
 
         io.jettra.store.cluster.JettraRaftFrame frame = io.jettra.store.cluster.JettraRaftFrame.syncClusterConfig(1L,
@@ -2948,7 +3087,32 @@ public class JettraStorePlugin {
                 continue;
             String roleTag = isPrimaryRole(target.getRole()) ? "PRIMARY" : "SECONDARY";
             try {
-                boolean ok = client.distributeClusterConfigToNode(target.getHost(), target.getPort(), cfgBytes);
+                boolean ok;
+                if (isPrimaryRole(target.getRole())) {
+                    localPrimarySyncInProgress.incrementAndGet();
+                    try {
+                        ok = client.distributeClusterConfigToNode(target.getHost(), target.getPort(), cfgBytes);
+                        if (ok) {
+                            try {
+                                var primaryLatest = client.readPrimaryClusterConfigFrom(target.getHost(), target.getPort(), 500, 1000);
+                                if (primaryLatest != null && primaryLatest.rawBytes() != null && primaryLatest.rawBytes().length > 0) {
+                                    this.lastAppliedPrimaryStateSignature = io.jettra.store.core.JettraConfigValidator
+                                            .computeClusterStateSignature(primaryLatest.rawBytes());
+                                    if (connStateFile != null) {
+                                        io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(
+                                                connStateFile, primaryLatest.rawBytes());
+                                    }
+                                    localStateMutationSeq.incrementAndGet();
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    } finally {
+                        localPrimarySyncInProgress.decrementAndGet();
+                    }
+                } else {
+                    ok = client.distributeClusterConfigToNode(target.getHost(), target.getPort(), cfgBytes);
+                }
                 if (ok) {
                     syncedCount++;
                     results.add("✅ [" + roleTag + "] " + target.getId() + " (" + target.getHost() + ":"
@@ -3099,7 +3263,10 @@ public class JettraStorePlugin {
         }
 
         byte[] bytes = content.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
+        Path connStateFile = getActiveConnectionClusterStateFile();
+        Path stateFile = (connStateFile != null && this.connectionExplicitlyApplied)
+                ? connStateFile
+                : io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
         try {
             io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(stateFile, bytes);
         } catch (Exception ex) {
@@ -3233,6 +3400,63 @@ public class JettraStorePlugin {
         return true;
     }
 
+    /**
+     * RF-89: Edita los atributos de un nodo existente (rol, host, puerto gRPC, puerto REST y/o estado),
+     * aplicando el cambio en el nodo {@code PRIMARY} activo y sincronizando el {@code cluster-state.config}
+     * resultante en la carpeta de la conexión activa.
+     */
+    public synchronized boolean editNode(
+            String id, String role, String host, int grpcPort, int restPort, String status) {
+        this.lastNodeOperationError = null;
+        if (id == null || id.isBlank()) {
+            this.lastNodeOperationError = "El ID del nodo es obligatorio.";
+            return false;
+        }
+        String cleanId = id.trim();
+        ServerNodeInfo existing = getNodeById(cleanId);
+        if (existing == null) {
+            this.lastNodeOperationError = "Nodo no encontrado: " + cleanId;
+            return false;
+        }
+        String effRole = (role != null && !role.isBlank()) ? role.trim().toUpperCase(Locale.ROOT) : existing.getRole();
+        String effHost = (host != null && !host.isBlank()) ? host.trim() : existing.getHost();
+        int effGrpc = grpcPort > 0 ? grpcPort : existing.getPort();
+        int effRest = restPort > 0 ? restPort : (existing.getRestPort() > 0 ? existing.getRestPort() : deriveRestPort(effGrpc, 1));
+
+        List<io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo> existingConfigNodes = new ArrayList<>();
+        int idx = 1;
+        for (ServerNodeInfo n : serverNodes) {
+            int nRest = n.getRestPort() > 0 ? n.getRestPort() : deriveRestPort(n.getPort(), idx);
+            existingConfigNodes.add(new io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo(
+                    n.getId(), n.getRole(), n.getHost(), n.getPort(), nRest, "~/jettra/data", String.valueOf(idx)));
+            idx++;
+        }
+        var candidateCheck = io.jettra.store.core.JettraConfigValidator.validateCandidateNode(
+                existingConfigNodes, cleanId, effHost, effGrpc, effRest, true);
+        if (!candidateCheck.isValid()) {
+            this.lastNodeOperationError = candidateCheck.getSummary();
+            return false;
+        }
+
+        existing.setRole(effRole);
+        existing.setHost(effHost);
+        existing.setPort(effGrpc);
+        existing.setRestPort(effRest);
+        if (status != null && !status.isBlank()) {
+            boolean running = !"STOPPED".equalsIgnoreCase(status.trim());
+            existing.setOnline(running);
+            existing.setRaftState(running ? (isPrimaryRole(effRole) ? "LEADER" : "FOLLOWER") : "DISCONNECTED");
+        }
+        saveClusterNodes();
+        replicateClusterConfigToNodes();
+        syncTopologyFromPrimaryIfChanged(true);
+        notifyClusterChanged();
+        logPoliceIncident("Raft Quorum K9",
+                "Nodo editado en clúster: " + cleanId + " (" + effHost + ":" + effGrpc + ", REST " + effRest + ")",
+                "OK", "cluster-state.config actualizado en PRIMARY y replicado");
+        return true;
+    }
+
     public NodeLifecycleManager getLifecycleManager() {
         return lifecycleManager;
     }
@@ -3258,8 +3482,10 @@ public class JettraStorePlugin {
             }
         }
         boolean removed = serverNodes.removeIf(n -> n.getId().equalsIgnoreCase(cleanId));
-        boolean removedFromDiskConfig = io.jettra.store.core.JettraConfigValidator
-                .removeDynamicNodeFromClusterConfig(cleanId);
+        Path connStateForRemove = getActiveConnectionClusterStateFile();
+        boolean removedFromDiskConfig = connStateForRemove != null
+                ? io.jettra.store.core.JettraConfigValidator.removeDynamicNodeFromClusterConfig(connStateForRemove, cleanId)
+                : io.jettra.store.core.JettraConfigValidator.removeDynamicNodeFromClusterConfig(cleanId);
         if (removed || removedFromDiskConfig) {
             lifecycleManager.clearStopped(cleanId);
             reconcilePrimaryLeadership();
@@ -3294,7 +3520,10 @@ public class JettraStorePlugin {
             }
             reconcilePrimaryLeadership();
             try {
-                Path stateFile = io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
+                Path connState = getActiveConnectionClusterStateFile();
+                Path stateFile = connState != null
+                        ? connState
+                        : io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile();
                 if (stateFile != null && Files.exists(stateFile)) {
                     io.jettra.store.core.JettraConfigValidator.updateNodeStatusInStateFile(
                             stateFile, n.getId(), "STOPPED", "jettra-explorer");
@@ -3425,7 +3654,11 @@ public class JettraStorePlugin {
      * para reflejar exactamente las bases de datos almacenadas en el nodo PRIMARY.
      */
     public boolean syncDatabasesFromPrimary(boolean force) {
+        if (this.localPrimarySyncInProgress.get() > 0) {
+            return false;
+        }
         final long epochAtStart = this.connectionSwitchEpoch.get();
+        final long mutationSeqAtStart = this.localStateMutationSeq.get();
         ServerNodeInfo primary = getPrimaryNode();
         if (primary == null || !primary.isActive()
                 || primary.getHost() == null || primary.getHost().isBlank()

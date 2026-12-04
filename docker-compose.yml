@@ -25,7 +25,6 @@ services:
       - JETTRA_NODE_ROLE=PRIMARY
       - JETTRA_NODE_IP=jettra-node-01
       - JETTRA_STORAGE_PATH=/jettra/data
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=on
       - JETTRA_CLUSTER_CONFIG_PATH=/jettra/config/cluster.config
@@ -42,7 +41,6 @@ services:
     volumes:
       - jettra_data_node01:/jettra/data
       - jettra_checkpoint_node01:/jettra/checkpoint
-      - jettra_state_node01:/jettra/cluster-state
       - ./docker/cluster-3nodes.config:/jettra/config/cluster.config:ro
     networks:
       - jettra-cluster-net
@@ -78,7 +76,6 @@ services:
       - JETTRA_NODE_ROLE=SECONDARY
       - JETTRA_NODE_IP=jettra-node-02
       - JETTRA_STORAGE_PATH=/jettra/data
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=on
       - JETTRA_REST_PORT=60002
@@ -93,7 +90,6 @@ services:
     volumes:
       - jettra_data_node02:/jettra/data
       - jettra_checkpoint_node02:/jettra/checkpoint
-      - jettra_state_node02:/jettra/cluster-state
     networks:
       - jettra-cluster-net
     healthcheck:
@@ -128,7 +124,6 @@ services:
       - JETTRA_NODE_ROLE=SECONDARY
       - JETTRA_NODE_IP=jettra-node-03
       - JETTRA_STORAGE_PATH=/jettra/data
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=on
       - JETTRA_REST_PORT=60003
@@ -143,7 +138,6 @@ services:
     volumes:
       - jettra_data_node03:/jettra/data
       - jettra_checkpoint_node03:/jettra/checkpoint
-      - jettra_state_node03:/jettra/cluster-state
     networks:
       - jettra-cluster-net
     healthcheck:
@@ -267,15 +261,6 @@ volumes:
     driver: local
   jettra_explorer_config:
     name: jettra_explorer_config
-    driver: local
-  jettra_state_node01:
-    name: jettra_state_node01
-    driver: local
-  jettra_state_node02:
-    name: jettra_state_node02
-    driver: local
-  jettra_state_node03:
-    name: jettra_state_node03
     driver: local
   jettra_shell_state:
     name: jettra_shell_state

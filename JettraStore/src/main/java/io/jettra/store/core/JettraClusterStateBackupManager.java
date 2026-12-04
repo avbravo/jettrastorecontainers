@@ -75,14 +75,21 @@ public final class JettraClusterStateBackupManager {
                         dirs.add(Path.of(expanded).toAbsolutePath().normalize());
                     }
                 }
+                Path storageDir = JettraConfigValidator.resolveStoragePathDirPath(mpProps);
+                Path derivedStateDir = JettraConfigValidator.resolveClusterStateDirFromStoragePath(
+                        JettraConfigValidator.resolveEffectiveStorageDirectory(storageDir, storageDir.toString()));
+                if (derivedStateDir != null) {
+                    dirs.add(derivedStateDir);
+                }
             }
         } catch (Exception ignored) {
         }
-        if (dirs.isEmpty()) {
-            String fallback = JettraConfigValidator.expandPathPlaceholders(
-                    JettraConfigValidator.DEFAULT_CLUSTER_STATE_CONFIG_DIR);
-            if (!fallback.isBlank()) {
-                dirs.add(Path.of(fallback).toAbsolutePath().normalize());
+        String legacyFallback = JettraConfigValidator.expandPathPlaceholders(
+                JettraConfigValidator.DEFAULT_CLUSTER_STATE_CONFIG_DIR);
+        if (!legacyFallback.isBlank()) {
+            Path legacyDir = Path.of(legacyFallback).toAbsolutePath().normalize();
+            if (Files.exists(legacyDir.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME))) {
+                dirs.add(legacyDir);
             }
         }
         return new ArrayList<>(dirs);
