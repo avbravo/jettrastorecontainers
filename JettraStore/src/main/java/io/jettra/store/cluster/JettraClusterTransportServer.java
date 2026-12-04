@@ -442,11 +442,20 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                     currentTerm.set(frame.term());
                 }
                 if (server != null) {
-                    server.recordLeaderHeartbeat(frame.senderNodeId());
-                    if (server.getRingEngine() != null) {
-                        ClusterNode peer = server.getRingEngine().getPeer(frame.senderNodeId());
-                        if (peer != null) {
-                            peer.start();
+                    String localId = server.getConfig().getNodeId();
+                    if (!server.getConfig().isStandbyMode()
+                            && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY
+                            && frame.senderNodeId() != null
+                            && !frame.senderNodeId().equalsIgnoreCase(localId)) {
+                        server.resolveDualPrimaryConflict(frame.senderNodeId(), frame.term(), null);
+                    } else {
+                        server.recordLeaderHeartbeat(frame.senderNodeId());
+                        if (server.getRingEngine() != null) {
+                            ClusterNode peer = server.getRingEngine().getPeer(frame.senderNodeId());
+                            if (peer != null) {
+                                peer.setRole(ClusterNode.Role.PRIMARY);
+                                peer.start();
+                            }
                         }
                     }
                 }
@@ -1081,10 +1090,24 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                     server != null ? server.getConfig().getNodeId() : "local", "Live event received");
             }
 
+            case JettraRaftFrame.TYPE_LEADER_ELECTION -> {
+                String requester = frame.senderNodeId();
+                String localId = server != null ? server.getConfig().getNodeId() : "local";
+                if (frame.term() > currentTerm.get()) {
+                    currentTerm.set(frame.term());
+                }
+                if (server != null) {
+                    server.handleLeaderElectionTrigger(requester, frame.term());
+                }
+                return JettraRaftFrame.ack(currentTerm.get(), lastAppliedSeq.get(), localId, "ELECTION_TRIGGER_ACK");
+            }
+
             case JettraRaftFrame.TYPE_SYNC_CATALOG_REQ -> {
                 List<String> dbs = server != null ? server.listDatabaseNames() : List.of();
                 String csv = String.join(",", dbs);
-                String role = server != null ? server.getConfig().getNodeRole().name() : "SECONDARY";
+                String role = server != null
+                    ? (server.getConfig().isStandbyMode() ? "STANDBY" : server.getConfig().getNodeRole().name())
+                    : "SECONDARY";
                 String nodeId = server != null ? server.getConfig().getNodeId() : "local";
                 return JettraRaftFrame.syncCatalogResp(frame.term(), nodeId, role, csv);
             }
@@ -1120,6 +1143,32 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                 return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
                                     server.getConfig().getNodeId(), "Ignored stale cluster state version");
                             }
+
+                            java.util.Map<String, String> syncedStatuses =
+                                io.jettra.store.core.JettraConfigValidator.parseClusterNodeStatuses(syncedProps);
+                            String localIdPre = server != null ? server.getConfig().getNodeId() : "local";
+                            String remotePrimaryId = parsedNodes.stream()
+                                .filter(n -> "PRIMARY".equalsIgnoreCase(n.role())
+                                    && !n.id().equalsIgnoreCase(localIdPre)
+                                    && !"STOPPED".equalsIgnoreCase(syncedStatuses.get(n.id().toLowerCase(java.util.Locale.ROOT))))
+                                .map(io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo::id)
+                                .findFirst()
+                                .orElse(null);
+                            boolean selfMarkedSecondaryPre = parsedNodes.stream()
+                                .anyMatch(n -> n.id().equalsIgnoreCase(localIdPre) && !"PRIMARY".equalsIgnoreCase(n.role()));
+
+                            if (server != null && !server.getConfig().isStandbyMode()
+                                    && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY
+                                    && remotePrimaryId != null && selfMarkedSecondaryPre) {
+                                boolean remoteWins = (incomingVersion > localVersion)
+                                    || (incomingVersion == localVersion && localIdPre.compareToIgnoreCase(remotePrimaryId) > 0);
+                                if (!remoteWins) {
+                                    server.resolveDualPrimaryConflict(remotePrimaryId, frame.term(), cfgBytes);
+                                    return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
+                                        localIdPre, "Retained higher-priority PRIMARY state");
+                                }
+                            }
+
                             boolean written = io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(target, cfgBytes);
                             if (written) {
                                 System.out.printf("[JettraClusterTransport] ✅ Archivo cluster-state.config sincronizado atómicamente (%d bytes, %d nodos) en '%s' desde '%s'.%n",
@@ -1129,20 +1178,14 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                 String localId = server.getConfig().getNodeId();
                                 boolean wasStandby = server.getConfig().isStandbyMode();
 
-                                // 1. Conciliar rol local con el cluster-state.config canónico para evitar split-brain,
-                                // pero NUNCA degradar un PRIMARY activo a SECONDARY si el otro PRIMARY figura STOPPED.
-                                java.util.Map<String, String> syncedStatuses =
-                                    io.jettra.store.core.JettraConfigValidator.parseClusterNodeStatuses(syncedProps);
-                                boolean otherActivePrimaryExists = parsedNodes.stream().anyMatch(n ->
-                                    "PRIMARY".equalsIgnoreCase(n.role())
-                                        && !n.id().equalsIgnoreCase(localId)
-                                        && !"STOPPED".equalsIgnoreCase(syncedStatuses.get(n.id().toLowerCase(java.util.Locale.ROOT))));
-                                boolean selfMarkedSecondary = parsedNodes.stream().anyMatch(n ->
-                                    n.id().equalsIgnoreCase(localId) && !"PRIMARY".equalsIgnoreCase(n.role()));
-                                if (otherActivePrimaryExists && selfMarkedSecondary
+                                // 1. Conciliar rol local con el cluster-state.config canónico ganador para evitar split-brain,
+                                // pero NUNCA degradar un PRIMARY activo si el otro PRIMARY figura STOPPED o tiene menor prioridad.
+                                boolean otherActivePrimaryExists = (remotePrimaryId != null);
+                                if (otherActivePrimaryExists && selfMarkedSecondaryPre
                                         && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
                                     server.getConfig().setNodeRole(ClusterNode.Role.SECONDARY);
-                                    server.recordLeaderHeartbeat(frame.senderNodeId());
+                                    server.recordLeaderHeartbeat(remotePrimaryId);
+                                    server.startFailoverWatchdog();
                                     System.out.printf("[JettraClusterTransport] 🔄 Rol local de '%s' conciliado a SECONDARY según cluster-state.config canónico.%n", localId);
                                 }
 

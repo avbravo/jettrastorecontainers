@@ -1,0 +1,57 @@
+################################################################################
+# JettraStore Persistent Cluster State (cluster-state.config)
+# Authoritative Topology & Node Membership State (Raft / Gossip Sync)
+################################################################################
+
+cluster.name = jettra-production-cluster
+cluster.consensus.protocol = RAFT
+cluster.ring.enabled = true
+cluster.heartbeat.interval.ms = 150
+cluster.election.timeout.ms = 300
+cluster.state.version = 36
+cluster.state.epoch = 1796397036186
+cluster.state.updated.by = node-02
+
+# ==============================================================================
+# NODO 1: node-01 (SECONDARY)
+# ==============================================================================
+cluster.node.1.id = node-01
+cluster.node.1.role = SECONDARY
+cluster.node.1.ip = 127.0.0.1
+cluster.node.1.grpc.port = 50001
+cluster.node.1.rest.port = 60001
+cluster.node.1.status = STOPPED
+
+# ==============================================================================
+# NODO 2: node-02 (PRIMARY)
+# ==============================================================================
+cluster.node.2.id = node-02
+cluster.node.2.role = PRIMARY
+cluster.node.2.ip = 127.0.0.1
+cluster.node.2.grpc.port = 50002
+cluster.node.2.rest.port = 60002
+cluster.node.2.status = RUNNING
+
+# ==============================================================================
+# NODO 3: node-03 (SECONDARY)
+# ==============================================================================
+cluster.node.3.id = node-03
+cluster.node.3.role = SECONDARY
+cluster.node.3.ip = 127.0.0.1
+cluster.node.3.grpc.port = 50003
+cluster.node.3.rest.port = 60003
+cluster.node.3.status = RUNNING
+
+# ==============================================================================
+# NODO 4: node-05 (SECONDARY)
+# ==============================================================================
+cluster.node.4.id = node-05
+cluster.node.4.role = SECONDARY
+cluster.node.4.ip = 127.0.0.1
+cluster.node.4.grpc.port = 50004
+cluster.node.4.rest.port = 60004
+cluster.node.4.status = STOPPED
+
+# Asignación de Capacidad de Índices y Buffers en Clúster
+cluster.index.initial.capacity = 65536
+cluster.index.max.inmemory.keys = 100000

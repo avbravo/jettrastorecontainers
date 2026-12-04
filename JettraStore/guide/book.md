@@ -4147,3 +4147,44 @@ Para mantener coherente la semilla de topología [`config/cluster.config`](../sr
 * **ACCION-2 (Direcciones IP en `cluster.config` del `PRIMARY`):**
   * Si el usuario selecciona **`2. Reemplazarlo por el IP del computador actual`**: actualiza `cluster.node.<N>.ip` para cada nodo (`1..N`) en `~/jettra-node-01/config/cluster.config` con la IP detectada del equipo actual.
   * Si el usuario selecciona **`1. Conservar el establecido en cluster.node.ip`**: no modifica las direcciones `cluster.node.<N>.ip` dentro de `~/jettra-node-01/config/cluster.config`.
+
+
+---
+
+### 7.20 Resolución Automática de Rol `PRIMARY`/`SECONDARY` y Respaldos Secuenciales de `cluster-state.config` (RF-82)
+
+A partir de **RF-82**, el arranque de un nodo **JettraStore** es completamente autónomo y no bloqueante (`JettraConfigValidator` + `JettraStoreServer`):
+
+1. **Reglas de unicidad y estabilidad de rol (`Acción-A`):**
+   * **Nodo `SECONDARY` sin `PRIMARY` activo:** cuando un nodo configurado con topología de clúster inicia como `SECONDARY` y ningún nodo `PRIMARY` responde en el clúster, el nodo asume automáticamente el rol `PRIMARY`, degrada cualquier líder previo inalcanzable a `SECONDARY` (`STOPPED`) y actualiza `cluster-state.config`.
+   * **Nodo `PRIMARY` cuando ya existe otro `PRIMARY` activo:** para evitar *split-brain* y preservar un único líder, si un nodo arranca como `PRIMARY` y detecta otro `PRIMARY` activo mediante la sonda de protocolo Raft/Join, conmuta automáticamente a `SECONDARY` y sincroniza su `cluster-state.config` y datos desde el `PRIMARY` activo.
+   * **Modo `STANDBY` inicial:** si un nodo `SECONDARY` arranca sin `cluster-state.config` y sin `cluster.config`/peers configurados, permanece en espera (`STANDBY`) hasta ser incorporado por el `PRIMARY`.
+
+2. **Flujos de inicialización y recuperación según existencia de `cluster-state.config`:**
+   * Al iniciar, se resuelve `jettra.cluster_state_config_dir` desde `microprofile-config.properties` (incluyendo `/config/microprofile-config.properties` en contenedores) y se garantiza la existencia del directorio y la comprobación de `cluster-state.config`.
+   * **Alternativa-1 (`cluster-state.config` no existe):** genera `cluster-state.config` desde `cluster.config`, verifica la presencia de un `PRIMARY` activo en el clúster; si existe uno activo, descarga el `cluster-state.config` del `PRIMARY` y se convierte en `SECONDARY`; si no existe, consolida su rol `PRIMARY` y actualiza el estado del clúster.
+   * **Alternativa-2 (`cluster-state.config` ya existe):** conecta al clúster indicado en `cluster-state.config`; si existe un `PRIMARY` activo, descarga su `cluster-state.config` e inicia como `SECONDARY`; si no hay ningún `PRIMARY` activo, asume el rol `PRIMARY` y actualiza `cluster-state.config`.
+
+3. **Eliminación del menú interactivo (`Acción-B`):**
+   * Se eliminó el método `resolvePrimaryClusterStateConflictInteractive` y el menú de consola (`Acciones: 1 / 2 / 3`) de [`JettraConfigValidator`](../src/main/java/io/jettra/store/core/JettraConfigValidator.java). Ante discrepancias con `cluster-state.config`, el arranque nunca se bloquea esperando `stdin` y delega la conciliación al protocolo de clúster en [`JettraStoreServer`](../src/main/java/io/jettra/store/JettraStoreServer.java).
+
+4. **Respaldos secuenciales incrementales (`Acción-C`):**
+   * Antes de reemplazar o actualizar un archivo `cluster-state.config` existente (tanto en sincronización de arranque como en failover o unión de nodos), [`JettraConfigValidator.backupClusterStateSequentially`](../src/main/java/io/jettra/store/core/JettraConfigValidator.java) crea copias numeradas incrementales en el mismo directorio (`cluster-state.config.1`, `cluster-state.config.2`, ...) para mantener trazabilidad completa sin sobrescribir históricos previos.
+
+
+---
+
+### 7.21 Garantía de Liderazgo `PRIMARY` Continuo y Consenso Sin Nodos Huérfanos en `SECONDARY` (RF-83)
+
+Para eliminar de raíz la condición anómala en la que todos los nodos activos del clúster podían quedar simultáneamente en rol `SECONDARY` (sin `PRIMARY` activo), **RF-83** introduce las siguientes correcciones en [`JettraStoreServer`](../src/main/java/io/jettra/store/JettraStoreServer.java) y [`JettraClusterTransportServer`](../src/main/java/io/jettra/store/cluster/JettraClusterTransportServer.java):
+
+1. **Causa raíz corregida:**
+   * **Degradación mutua (*dual-PRIMARY demotion*):** ante promociones concurrentes o paquetes `TYPE_NEW_LEADER_PROMOTED` / `TYPE_SYNC_CLUSTER_CONFIG` con igual término o `cluster.state.version`, ambos nodos podían degradarse mutuamente a `SECONDARY` sin desempate.
+   * **Nodos `SECONDARY` sin supervisor:** cuando un nodo arrancaba como `PRIMARY` y posteriormente cedía a `SECONDARY`, no activaba `startFailoverWatchdog()`.
+   * **Caché obsoleta en `applySyncedPeersToRuntime`:** `DynamicRingEngine` no actualizaba el rol/endpoint de pares ya registrados, y `lastLeaderHeartbeatTime` se reiniciaba incluso si el `cluster-state.config` sincronizado carecía de `PRIMARY` activo.
+   * **Diferimientos sin cierre (`initiateFailover`):** si un nodo `SECONDARY` difería la elección hacia un candidato con menor ID pero este último no asumía liderazgo a tiempo, el clúster podía estancarse sin completar la promoción, y `TYPE_LEADER_ELECTION` no tenía manejador en transporte.
+
+2. **Invariante de liderazgo y convergencia implementada:**
+   * **Desempate determinista en `resolveDualPrimaryConflict(...)`:** ante empate de término/versión (`term` o `cluster.state.version`), conserva el rol `PRIMARY` el nodo con menor identificador lexicográfico y únicamente el par de mayor ID pasa a `SECONDARY`.
+   * **Supervisor continuo idempotente (`startFailoverWatchdog` + `ensureClusterHasActivePrimary`):** todo nodo no `STANDBY` mantiene activo el supervisor; cuando detecta ausencia real de `PRIMARY` activo (incluyendo el caso en que ningún par reporte rol `PRIMARY` mediante `TYPE_SYNC_CATALOG_REQ` / `queryNodeCatalogInfo`), dispara elección determinista (`TYPE_LEADER_ELECTION`) y, ante diferimientos inconclusos consecutivos, ejecuta toma de liderazgo directa para garantizar exactamente **1 `PRIMARY` activo** siempre que haya al menos un nodo sano.
+   * **Sincronización coherente de topología y `cluster-state.config`:** `applySyncedPeersToRuntime` actualiza los roles vigentes en `DynamicRingEngine`, valida si existe `PRIMARY` real antes de refrescar el temporizador de latidos y garantiza coherencia continua en `jettra.cluster_state_config_dir`.

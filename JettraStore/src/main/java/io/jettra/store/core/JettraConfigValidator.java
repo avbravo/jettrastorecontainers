@@ -227,6 +227,7 @@ public final class JettraConfigValidator {
 
         Path[] candidates = {
             Path.of(DEFAULT_MICROPROFILE_CONFIG_PATH),
+            Path.of("/config/microprofile-config.properties"),
             Path.of("microprofile-config.properties"),
             Path.of("src/main/resources/META-INF/microprofile-config.properties"),
             Path.of("src/main/resources/microprofile-config.properties"),
@@ -1840,6 +1841,63 @@ cluster.index.max.inmemory.keys = 100000
      * Escribe de forma atómica y durable (tmp + fsync + ATOMIC_MOVE) el archivo de estado/configuración del clúster
      * solo si supera la verificación de integridad y difiere del contenido actual, usando lock por ruta.
      */
+    /**
+     * Genera una copia numerada incremental ({@code cluster-state.config.1}, {@code cluster-state.config.2}, ...)
+     * en el mismo directorio antes de reemplazar o actualizar {@code cluster-state.config} (RF-82 Acción-C).
+     */
+    public static Path backupClusterStateSequentially(Path stateFile) throws IOException {
+        if (stateFile == null || !Files.exists(stateFile) || Files.size(stateFile) == 0L) {
+            return null;
+        }
+        Path absState = stateFile.toAbsolutePath().normalize();
+        Path parent = absState.getParent();
+        if (parent == null) {
+            return null;
+        }
+        ReentrantLock lock = lockForStateFile(absState);
+        lock.lock();
+        try {
+            if (!Files.exists(absState) || Files.size(absState) == 0L) {
+                return null;
+            }
+            String baseName = absState.getFileName().toString();
+            String prefix = baseName + ".";
+            int maxSeq = 0;
+            try (var stream = Files.list(parent)) {
+                for (Path sibling : stream.toList()) {
+                    if (!Files.isRegularFile(sibling)) {
+                        continue;
+                    }
+                    String name = sibling.getFileName().toString();
+                    if (name.startsWith(prefix)) {
+                        String suffix = name.substring(prefix.length());
+                        if (!suffix.isEmpty() && suffix.chars().allMatch(Character::isDigit)) {
+                            try {
+                                int seq = Integer.parseInt(suffix);
+                                if (seq > maxSeq) {
+                                    maxSeq = seq;
+                                }
+                            } catch (NumberFormatException ignored) {}
+                        }
+                    }
+                }
+            }
+            Path backupTarget = parent.resolve(baseName + "." + (maxSeq + 1));
+            byte[] existingBytes = Files.readAllBytes(absState);
+            writeAtomicBytesInternal(backupTarget, existingBytes);
+            System.out.printf("[JettraStore] Respaldo secuencial de estado creado: %s%n",
+                backupTarget.toAbsolutePath().normalize());
+            return backupTarget;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Escribe {@code cluster-state.config} (o {@code cluster.config}) de manera atómica e idempotente:
+     * evita sobrescrituras si el contenido es idéntico, conserva copias secuenciales ({@code .1}, {@code .2}, ...)
+     * de {@code cluster-state.config} previo a su reemplazo, y valida integridad antes de grabar.
+     */
     public static boolean writeClusterConfigAtomically(Path target, byte[] newBytes) throws IOException {
         if (target == null || newBytes == null || newBytes.length == 0) {
             return false;
@@ -1858,6 +1916,10 @@ cluster.index.max.inmemory.keys = 100000
                 byte[] existing = Files.readAllBytes(target);
                 if (java.util.Arrays.equals(existing, newBytes)) {
                     return false; // Ya es idéntico; evitar escritura redundante
+                }
+                if (existing.length > 0 && target.getFileName() != null
+                        && CLUSTER_STATE_FILENAME.equals(target.getFileName().toString())) {
+                    backupClusterStateSequentially(target);
                 }
             }
             writeAtomicBytesInternal(target, newBytes);
@@ -2462,101 +2524,14 @@ cluster.index.max.inmemory.keys = 100000
 
         if (!result.isValid()) {
             System.err.println(result.getNotification());
-            boolean skipExit = Boolean.getBoolean("jettra.test.skip.exit");
-            if (haltOnFailure && !skipExit) {
-                BufferedReader stdinReader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-                ValidationResult resolved = resolvePrimaryClusterStateConflictInteractive(
-                    dbPath, dbProps, stateFile, stateProps, result, stdinReader, System.out);
-                if (resolved.isValid()) {
-                    System.out.println("[JettraStore] Configuración conciliada: Parámetros de base de datos y cluster-state.config consistentes.");
-                    return resolved;
-                }
-                System.exit(1);
-            } else {
-                throw new JettraConfigurationException(result.getNotification());
-            }
+            System.out.println("[JettraStore] [RF-82] Discrepancia detectada con cluster-state.config; menú interactivo eliminado — la resolución automática de rol se ejecutará al iniciar el nodo.");
+            return new ValidationResult(true, List.of(), result.getErrors(),
+                "Discrepancia diferida a resolución automática de rol al iniciar el nodo (RF-82).");
         } else {
             System.out.println("[JettraStore] Configuración verificada: Parámetros de base de datos y cluster-state.config consistentes.");
         }
 
         return result;
-    }
-
-    /**
-     * Presenta el menú interactivo al detectar incompatibilidad en un nodo {@code PRIMARY} entre
-     * {@code microprofile-config.properties} y {@code cluster-state.config}:
-     * <ol>
-     *   <li>Modificar {@code cluster-state.config} con la IP y puertos de {@code microprofile-config.properties}.</li>
-     *   <li>Modificar {@code microprofile-config.properties} con la IP y puertos de {@code cluster-state.config}.</li>
-     *   <li>Salir.</li>
-     * </ol>
-     */
-    public static ValidationResult resolvePrimaryClusterStateConflictInteractive(
-            Path mpPath,
-            Properties dbProps,
-            Path stateFile,
-            Properties stateProps,
-            ValidationResult initialResult,
-            BufferedReader reader,
-            PrintStream out) {
-        PrintStream printer = out != null ? out : System.out;
-        while (true) {
-            printer.println();
-            printer.println("Acciones:");
-            printer.println("1. Modifique cluster-state.config con microprofile-config.properties");
-            printer.println("2. Modifique microprofile-config.properties con cluster-state.config");
-            printer.println("3. Salir");
-            printer.print("Seleccione una opción [1-3]: ");
-            printer.flush();
-
-            String line;
-            try {
-                line = (reader != null) ? reader.readLine() : null;
-            } catch (IOException ex) {
-                line = null;
-            }
-            if (line == null) {
-                printer.println("\n[JettraStore] Entrada no disponible. Saliendo de JettraStore.");
-                return initialResult;
-            }
-
-            String choice = line.trim();
-            if ("1".equals(choice)) {
-                try {
-                    Properties reloadedState = applyMicroProfileToClusterState(dbProps, stateFile, stateProps);
-                    ValidationResult recheck = validate(dbProps, reloadedState, CLUSTER_STATE_FILENAME);
-                    if (recheck.isValid()) {
-                        printer.printf("[JettraStore] ✅ Archivo '%s' actualizado con IP y puertos de microprofile-config.properties.%n",
-                            stateFile.toAbsolutePath().normalize());
-                        return recheck;
-                    }
-                    printer.println("[JettraStore] ⚠️ Persistieron incompatibilidades tras actualizar cluster-state.config:");
-                    printer.println(recheck.getNotification());
-                } catch (Exception ex) {
-                    printer.printf("[JettraStore] ❌ Error actualizando cluster-state.config: %s%n", ex.getMessage());
-                }
-            } else if ("2".equals(choice)) {
-                try {
-                    Path effectiveMpPath = mpPath != null ? mpPath : Path.of(DEFAULT_MICROPROFILE_CONFIG_PATH);
-                    Properties reloadedMp = applyClusterStateToMicroProfile(effectiveMpPath, dbProps, stateProps);
-                    ValidationResult recheck = validate(reloadedMp, stateProps, CLUSTER_STATE_FILENAME);
-                    if (recheck.isValid()) {
-                        printer.printf("[JettraStore] ✅ Archivo '%s' actualizado con IP y puertos de cluster-state.config.%n",
-                            effectiveMpPath.toAbsolutePath().normalize());
-                        return recheck;
-                    }
-                    printer.println("[JettraStore] ⚠️ Persistieron incompatibilidades tras actualizar microprofile-config.properties:");
-                    printer.println(recheck.getNotification());
-                } catch (Exception ex) {
-                    printer.printf("[JettraStore] ❌ Error actualizando microprofile-config.properties: %s%n", ex.getMessage());
-                }
-            } else if ("3".equals(choice)) {
-                printer.println("[JettraStore] Saliendo por solicitud del usuario.");
-                return initialResult;
-            } else {
-                printer.println("[JettraStore] Opción inválida. Por favor seleccione 1, 2 o 3.");
-            }
-        }
     }
 
     /**

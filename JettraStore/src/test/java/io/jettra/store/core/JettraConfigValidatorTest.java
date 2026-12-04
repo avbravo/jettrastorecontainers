@@ -888,9 +888,9 @@ public class JettraConfigValidatorTest extends JettraStoreBaseTest {
     }
 
     @Test
-    @DisplayName("RF-37: Conflicto con cluster-state.config muestra banner correcto y resuelve opciones 1, 2 y 3 en PRIMARY; SECONDARY inicia sin bloqueo")
-    public void testClusterStateConflictBannerAndInteractiveMenuOptions() throws Exception {
-        Path tempRoot = Files.createTempDirectory("jettra_rf37_conflict_menu_");
+    @DisplayName("RF-82 (Acción-B y C): Conflicto con cluster-state.config NO muestra menú interactivo ni bloquea arranque y conserva respaldos secuenciales")
+    public void testClusterStateConflictBannerAndNonInteractiveResolution() throws Exception {
+        Path tempRoot = Files.createTempDirectory("jettra_rf82_no_menu_");
         Path mpFile = tempRoot.resolve("microprofile-config.properties");
         Path stateDir = tempRoot.resolve("state");
         Path stateFile = stateDir.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
@@ -918,6 +918,8 @@ public class JettraConfigValidatorTest extends JettraStoreBaseTest {
                     stateFile, "node-01", "PRIMARY", "127.0.0.1", 50001, 60001, "RUNNING", "init");
             JettraConfigValidator.upsertNodeInStateFile(
                     stateFile, "node-02", "SECONDARY", "127.0.0.1", 50002, 60002, "RUNNING", "init");
+            assertTrue(Files.exists(stateDir.resolve("cluster-state.config.1")),
+                    "RF-82 Acción-C: actualizar cluster-state.config existente debe crear respaldo cluster-state.config.1");
 
             String mpContentWithMismatch = String.format("""
                     # Comentario preservado
@@ -944,70 +946,52 @@ public class JettraConfigValidatorTest extends JettraStoreBaseTest {
             assertTrue(mismatch.getErrors().stream().allMatch(e -> e.contains("cluster-state.config") && !e.contains("cluster.config")),
                     "Todos los mensajes deben señalar cluster-state.config y no cluster.config");
 
-            // Opción 3 (Salir): debe retornar inválido sin alterar archivos
-            java.io.ByteArrayOutputStream baos3 = new java.io.ByteArrayOutputStream();
-            JettraConfigValidator.ValidationResult res3 = JettraConfigValidator.resolvePrimaryClusterStateConflictInteractive(
-                    mpFile, dbProps, stateFile, stateProps, mismatch,
-                    new java.io.BufferedReader(new java.io.StringReader("3\n")),
-                    new java.io.PrintStream(baos3, true, java.nio.charset.StandardCharsets.UTF_8));
-            assertFalse(res3.isValid(), "Opción 3 debe abortar el arranque");
-            String out3 = baos3.toString(java.nio.charset.StandardCharsets.UTF_8);
-            assertTrue(out3.contains("Acciones:"));
-            assertTrue(out3.contains("1. Modifique cluster-state.config con microprofile-config.properties"));
-            assertTrue(out3.contains("2. Modifique microprofile-config.properties con cluster-state.config"));
-            assertTrue(out3.contains("3. Salir"));
+            // RF-82 Acción-B: comprobar que el método interactivo obsoleto fue eliminado
+            boolean hasOldMenuMethod = java.util.Arrays.stream(JettraConfigValidator.class.getDeclaredMethods())
+                    .anyMatch(m -> "resolvePrimaryClusterStateConflictInteractive".equals(m.getName()));
+            assertFalse(hasOldMenuMethod,
+                    "RF-82 Acción-B: resolvePrimaryClusterStateConflictInteractive debe haber sido eliminado");
 
-            // Opción 1: actualiza cluster-state.config con IP y puertos de microprofile-config.properties
-            java.io.ByteArrayOutputStream baos1 = new java.io.ByteArrayOutputStream();
-            JettraConfigValidator.ValidationResult res1 = JettraConfigValidator.resolvePrimaryClusterStateConflictInteractive(
-                    mpFile, dbProps, stateFile, stateProps, mismatch,
-                    new java.io.BufferedReader(new java.io.StringReader("9\n1\n")),
-                    new java.io.PrintStream(baos1, true, java.nio.charset.StandardCharsets.UTF_8));
-            assertTrue(res1.isValid(), "Opción 1 debe reconciliar cluster-state.config con microprofile-config.properties");
-            var nodesAfterOpt1 = JettraConfigValidator.parseExplicitClusterNodes(JettraConfigValidator.loadProperties(stateFile));
-            var n1AfterOpt1 = JettraConfigValidator.findNodeInCluster(nodesAfterOpt1, "node-01");
-            assertNotNull(n1AfterOpt1);
-            assertEquals("192.168.60.243", n1AfterOpt1.ip());
-            assertEquals(51001, n1AfterOpt1.grpcPort());
-            assertEquals(61001, n1AfterOpt1.restPort());
-            assertNotNull(JettraConfigValidator.findNodeInCluster(nodesAfterOpt1, "node-02"),
-                    "Opción 1 debe conservar los demás nodos en cluster-state.config");
+            // RF-82 Acción-B: validateAndBootstrapOrHalt(true) NO debe bloquear en stdin ni imprimir el menú "Acciones:"
+            java.io.InputStream prevIn = System.in;
+            java.io.PrintStream prevOut = System.out;
+            java.io.ByteArrayOutputStream capturedOut = new java.io.ByteArrayOutputStream();
+            try {
+                System.setIn(new java.io.ByteArrayInputStream(new byte[0]));
+                System.setOut(new java.io.PrintStream(capturedOut, true, java.nio.charset.StandardCharsets.UTF_8));
+                JettraConfigValidator.ValidationResult nonBlockingRes = JettraConfigValidator.validateAndBootstrapOrHalt(true);
+                assertTrue(nonBlockingRes.isValid(),
+                        "RF-82 Acción-B: validateAndBootstrapOrHalt debe continuar sin bloqueo ante conflicto");
+            } finally {
+                System.setIn(prevIn);
+                System.setOut(prevOut);
+            }
+            String stdoutText = capturedOut.toString(java.nio.charset.StandardCharsets.UTF_8);
+            assertFalse(stdoutText.contains("Acciones:"), "No debe mostrar el menú interactivo 'Acciones:'");
+            assertFalse(stdoutText.contains("1. Modifique cluster-state.config con microprofile-config.properties"),
+                    "No debe mostrar la opción interactiva 1 eliminada");
+            assertFalse(stdoutText.contains("2. Modifique microprofile-config.properties con cluster-state.config"),
+                    "No debe mostrar la opción interactiva 2 eliminada");
+            assertFalse(stdoutText.contains("3. Salir"), "No debe mostrar la opción interactiva 3 eliminada");
 
-            // Opción 2: restaurar discrepancia en microprofile-config.properties y sincronizar desde cluster-state.config
-            Files.writeString(mpFile, String.format("""
-                    # Comentario preservado
-                    mp.config.profile=production
-                    cluster.node.id=node-01
-                    cluster.node.role=PRIMARY
-                    cluster.node.ip=10.10.10.10
-                    cluster.node.grpc.port=52001
-                    cluster.node.rest.port=62001
-                    cluster.multinode.active=on
-                    jettra.storage.path=%s
-                    jettra.cluster_state_config_dir=%s
-                    """, dataDir.toAbsolutePath(), stateDir.toAbsolutePath()), java.nio.charset.StandardCharsets.UTF_8);
+            // Verificar también utilidades programáticas applyMicroProfileToClusterState y respaldos .2 + applyClusterStateToMicroProfile
+            JettraConfigValidator.applyMicroProfileToClusterState(dbProps, stateFile, stateProps);
+            assertTrue(Files.exists(stateDir.resolve("cluster-state.config.2")),
+                    "RF-82 Acción-C: una nueva actualización de cluster-state.config debe generar cluster-state.config.2");
+            var nodesAfterSync = JettraConfigValidator.parseExplicitClusterNodes(JettraConfigValidator.loadProperties(stateFile));
+            var n1AfterSync = JettraConfigValidator.findNodeInCluster(nodesAfterSync, "node-01");
+            assertNotNull(n1AfterSync);
+            assertEquals("192.168.60.243", n1AfterSync.ip());
+            assertEquals(51001, n1AfterSync.grpcPort());
+            assertEquals(61001, n1AfterSync.restPort());
+            assertNotNull(JettraConfigValidator.findNodeInCluster(nodesAfterSync, "node-02"),
+                    "Debe conservar los demás nodos en cluster-state.config");
 
-            Properties dbProps2 = JettraConfigValidator.loadProperties(mpFile);
-            Properties stateProps2 = JettraConfigValidator.loadProperties(stateFile);
-            JettraConfigValidator.ValidationResult mismatch2 =
-                    JettraConfigValidator.validate(dbProps2, stateProps2, JettraConfigValidator.CLUSTER_STATE_FILENAME);
-            assertFalse(mismatch2.isValid());
-
-            java.io.ByteArrayOutputStream baos2 = new java.io.ByteArrayOutputStream();
-            JettraConfigValidator.ValidationResult res2 = JettraConfigValidator.resolvePrimaryClusterStateConflictInteractive(
-                    mpFile, dbProps2, stateFile, stateProps2, mismatch2,
-                    new java.io.BufferedReader(new java.io.StringReader("2\n")),
-                    new java.io.PrintStream(baos2, true, java.nio.charset.StandardCharsets.UTF_8));
-            assertTrue(res2.isValid(), "Opción 2 debe actualizar microprofile-config.properties con cluster-state.config");
-
+            JettraConfigValidator.applyClusterStateToMicroProfile(mpFile, dbProps, JettraConfigValidator.loadProperties(stateFile));
             String updatedMpText = Files.readString(mpFile, java.nio.charset.StandardCharsets.UTF_8);
-            assertTrue(updatedMpText.contains("# Comentario preservado"), "Opción 2 debe preservar comentarios existentes");
-            Properties reloadedMp = JettraConfigValidator.loadProperties(mpFile);
-            assertEquals("192.168.60.243", reloadedMp.getProperty("cluster.node.ip"));
-            assertEquals("51001", reloadedMp.getProperty("cluster.node.grpc.port"));
-            assertEquals("61001", reloadedMp.getProperty("cluster.node.rest.port"));
+            assertTrue(updatedMpText.contains("# Comentario preservado"), "Debe preservar comentarios existentes");
 
-            // Verificar que validateAndBootstrapOrHalt(false) pasa ahora en PRIMARY y también en SECONDARY sin cluster.config
+            // Verificar que validateAndBootstrapOrHalt(false) pasa en PRIMARY y en SECONDARY sin cluster.config
             assertTrue(JettraConfigValidator.validateAndBootstrapOrHalt(false).isValid());
 
             Files.writeString(mpFile, String.format("""

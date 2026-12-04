@@ -1,0 +1,47 @@
+################################################################################
+# JettraStore Persistent Cluster State (cluster-state.config)
+# Authoritative Topology & Node Membership State (Raft / Gossip Sync)
+################################################################################
+
+cluster.name = chained-failover-cluster
+cluster.consensus.protocol = RAFT
+cluster.ring.enabled = true
+cluster.heartbeat.interval.ms = 150
+cluster.election.timeout.ms = 300
+cluster.state.version = 10
+cluster.state.epoch = 1796395956707
+cluster.state.updated.by = jettra-explorer
+
+# ==============================================================================
+# NODO 1: node-01 (SECONDARY)
+# ==============================================================================
+cluster.node.1.id = node-01
+cluster.node.1.role = SECONDARY
+cluster.node.1.ip = 127.0.0.1
+cluster.node.1.grpc.port = 41661
+cluster.node.1.rest.port = 38135
+cluster.node.1.status = STOPPED
+
+# ==============================================================================
+# NODO 2: node-02 (SECONDARY)
+# ==============================================================================
+cluster.node.2.id = node-02
+cluster.node.2.role = SECONDARY
+cluster.node.2.ip = 127.0.0.1
+cluster.node.2.grpc.port = 34085
+cluster.node.2.rest.port = 44815
+cluster.node.2.status = STOPPED
+
+# ==============================================================================
+# NODO 3: node-03 (PRIMARY)
+# ==============================================================================
+cluster.node.3.id = node-03
+cluster.node.3.role = PRIMARY
+cluster.node.3.ip = 127.0.0.1
+cluster.node.3.grpc.port = 41385
+cluster.node.3.rest.port = 35705
+cluster.node.3.status = RUNNING
+
+# Asignación de Capacidad de Índices y Buffers en Clúster
+cluster.index.initial.capacity = 65536
+cluster.index.max.inmemory.keys = 100000
