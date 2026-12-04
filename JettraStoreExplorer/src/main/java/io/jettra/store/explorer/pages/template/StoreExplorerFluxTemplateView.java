@@ -257,9 +257,11 @@ public class StoreExplorerFluxTemplateView extends FluxView {
     private Widget buildLayoutWrapper(JettraStorePlugin plugin) {
         boolean clusterHasOnlineNodes = plugin != null && plugin.hasAnyOnlineNode();
         boolean primaryOnline = plugin != null && plugin.hasActivePrimaryNode();
+        boolean canManageUsers = plugin != null && plugin.canManageUsers();
         String primaryReason = plugin != null ? plugin.getPrimaryUnavailableReason() : PRIMARY_OFFLINE_TOOLTIP;
-        Widget sidebar = buildSidebar(plugin, clusterHasOnlineNodes, primaryOnline, primaryReason);
-        Widget center = buildCenter(clusterHasOnlineNodes, primaryOnline, primaryReason);
+        String usersReason = plugin != null ? plugin.getUsersUnavailableReason() : USERS_OFFLINE_TOOLTIP;
+        Widget sidebar = buildSidebar(plugin, clusterHasOnlineNodes, primaryOnline, primaryReason, canManageUsers, usersReason);
+        Widget center = buildCenter(clusterHasOnlineNodes, primaryOnline, primaryReason, canManageUsers, usersReason);
 
         Div layoutWrapper = Div.of(sidebar, center);
         layoutWrapper.modifier(new Modifier().cssClass("ui-layout-wrapper flux-layout-wrapper"));
@@ -267,7 +269,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
     }
 
     private Widget buildSidebar(JettraStorePlugin plugin, boolean clusterHasOnlineNodes,
-            boolean primaryOnline, String primaryReason) {
+            boolean primaryOnline, String primaryReason, boolean canManageUsers, String usersReason) {
         // Banner introductorio
         Div banner = Div.of(
                 Div.of(Text.of("⚡ JettraStore Engine")).modifier(new Modifier().style("font-weight: 800; font-size: 0.88rem; color: #00d4ff; display: flex; align-items: center; gap: 0.4rem;")),
@@ -307,9 +309,8 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         adminLinks.add(createProgressNavLink("/connections", "🔌 Conexiones de Base de Datos", isActive("connections"),
                 "⏳ Cargando Conexiones...",
                 "Consultando perfiles de conexión y sincronizando cluster-state.config. Por favor espere..."));
-        adminLinks.add(createProgressNavLink("/users", "👥 Seguridad y Roles de Usuario", isActive("users", "security"),
-                "⏳ Cargando Usuarios...",
-                "Cargando cuentas de usuario, roles y permisos de seguridad. Por favor espere..."));
+        adminLinks.add(createUsersDependentNavLink("/users", "👥 Seguridad y Roles de Usuario", isActive("users", "security"),
+                canManageUsers, usersReason));
         if (isAdmin) {
             adminLinks.add(createNavLink("/cluster-config", "📄 Estado Clúster (cluster-state.config)", isActive("cluster-config")));
         }
@@ -333,7 +334,8 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         return sidebar;
     }
 
-    private Widget buildCenter(boolean clusterHasOnlineNodes, boolean primaryOnline, String primaryReason) {
+    private Widget buildCenter(boolean clusterHasOnlineNodes, boolean primaryOnline, String primaryReason,
+            boolean canManageUsers, String usersReason) {
         // Cabecera de la barra de herramientas central
         Badge pillBadge = Badge.of("⚡ JETTRASTORE EXPLORER");
         pillBadge.modifier(new Modifier().cssClass("flux-pill-badge"));
@@ -369,9 +371,8 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         tabWidgets.add(createProgressTabLink("/connections", "🔌 Conexiones", isActive("connections"),
                 "⏳ Cargando Conexiones...",
                 "Consultando perfiles de conexión y sincronizando cluster-state.config. Por favor espere..."));
-        tabWidgets.add(createProgressTabLink("/users", "👥 Usuarios", isActive("users"),
-                "⏳ Cargando Usuarios...",
-                "Cargando cuentas de usuario, roles y permisos de seguridad. Por favor espere..."));
+        tabWidgets.add(createUsersDependentTabLink("/users", "👥 Usuarios", isActive("users"),
+                canManageUsers, usersReason));
         if (isAdminTab) {
             tabWidgets.add(createTabLink("/cluster-config", "📄 cluster-state.config", isActive("cluster-config")));
         }
@@ -532,6 +533,9 @@ public class StoreExplorerFluxTemplateView extends FluxView {
     private static final String PRIMARY_OFFLINE_TOOLTIP =
             "Consola SQL deshabilitada: no hay ningún nodo PRIMARY activo y saludable en el clúster.";
 
+    private static final String USERS_OFFLINE_TOOLTIP =
+            "Gestión de usuarios deshabilitada: se requiere una conexión activa con el clúster y un nodo PRIMARY activo.";
+
     private Link createNavLink(String href, String label, boolean active) {
         Link link = Link.of(href, label);
         String classes = active ? "nav-link active" : "nav-link";
@@ -588,6 +592,51 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         }
         link.modifier(mod);
         return link;
+    }
+
+    private Link createUsersDependentLink(String id, String href, String baseLabel, String baseClass,
+            String disabledClass, boolean active, boolean canManageUsers, String usersReason) {
+        String effectiveTooltip = (usersReason != null && !usersReason.isBlank())
+                ? usersReason
+                : USERS_OFFLINE_TOOLTIP;
+        Link link = Link.of(canManageUsers ? href : "#", baseLabel);
+        link.id(id);
+        String classes = (active ? baseClass + " active" : baseClass)
+                + (canManageUsers ? " js-nav-progress" : " " + disabledClass);
+        String pTitle = "⏳ Cargando Usuarios...";
+        String pDetail = "Cargando cuentas de usuario, roles y permisos de seguridad. Por favor espere...";
+        Modifier mod = new Modifier()
+                .cssClass(classes)
+                .attribute("data-requires-users-access", "true")
+                .attribute("data-href", href)
+                .attribute("data-base-label", baseLabel)
+                .attribute("data-progress-title", pTitle)
+                .attribute("data-progress-detail", pDetail);
+        if (!canManageUsers) {
+            mod.attribute("disabled", "disabled")
+               .attribute("aria-disabled", "true")
+               .attribute("tabindex", "-1")
+               .attribute("onclick", "return false;")
+               .attribute("title", effectiveTooltip);
+        } else {
+            mod.attribute("onclick", "if(window.showJettraProgressBar){window.showJettraProgressBar('"
+                    + pTitle.replace("'", "\\'") + "','" + pDetail.replace("'", "\\'") + "');}")
+               .attribute("title", "Gestión de usuarios habilitada: conexión activa con clúster y nodo PRIMARY disponible");
+        }
+        link.modifier(mod);
+        return link;
+    }
+
+    private Link createUsersDependentNavLink(String href, String label, boolean active,
+            boolean canManageUsers, String usersReason) {
+        return createUsersDependentLink("sidebar-users-btn", href, label,
+                "nav-link", "flux-nav-disabled", active, canManageUsers, usersReason);
+    }
+
+    private Link createUsersDependentTabLink(String href, String label, boolean active,
+            boolean canManageUsers, String usersReason) {
+        return createUsersDependentLink("topbar-users-btn", href, label,
+                "tab-pill", "flux-tab-disabled", active, canManageUsers, usersReason);
     }
 
     private Link createPrimaryDependentNavLink(String href, String label, boolean active,
@@ -1519,6 +1568,59 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                   }
                 });
                 const anyOnline = Array.isArray(data.nodes) && data.nodes.some(n => Boolean(n.online || n.active));
+                const clusterConnected = (data.clusterConnected !== undefined ? Boolean(data.clusterConnected) : true) && anyOnline;
+                const canManageUsers = (data.canManageUsers !== undefined
+                  ? (Boolean(data.canManageUsers) && clusterConnected && primaryHealthy)
+                  : (clusterConnected && primaryHealthy));
+                const usersReason = data.usersUnavailableReason
+                  || (!clusterConnected
+                      ? 'Gestión de usuarios deshabilitada: se requiere una conexión activa con el clúster y un nodo PRIMARY activo.'
+                      : unavailableReason);
+                document.querySelectorAll('[data-requires-users-access="true"]').forEach(function(el) {
+                  const origHref = el.getAttribute('data-href') || '/users';
+                  const pTitle = el.getAttribute('data-progress-title') || '⏳ Cargando Usuarios...';
+                  const pDetail = el.getAttribute('data-progress-detail') || 'Cargando cuentas de usuario...';
+                  if (canManageUsers) {
+                    el.classList.remove('flux-nav-disabled', 'flux-tab-disabled');
+                    el.classList.add('js-nav-progress');
+                    el.removeAttribute('disabled');
+                    el.removeAttribute('aria-disabled');
+                    el.removeAttribute('tabindex');
+                    el.setAttribute('href', origHref);
+                    el.setAttribute('onclick', "if(window.showJettraProgressBar){window.showJettraProgressBar('"
+                      + pTitle.replace(/'/g, "\\'") + "','" + pDetail.replace(/'/g, "\\'") + "');}");
+                    el.setAttribute('title', 'Gestión de usuarios habilitada: conexión activa con clúster y nodo PRIMARY disponible');
+                  } else {
+                    if (el.classList.contains('nav-link')) el.classList.add('flux-nav-disabled');
+                    if (el.classList.contains('tab-pill')) el.classList.add('flux-tab-disabled');
+                    el.setAttribute('disabled', 'disabled');
+                    el.setAttribute('aria-disabled', 'true');
+                    el.setAttribute('tabindex', '-1');
+                    el.setAttribute('onclick', 'return false;');
+                    el.setAttribute('href', '#');
+                    el.setAttribute('title', usersReason);
+                  }
+                });
+                const usersRoot = document.getElementById('users-management-root');
+                if (usersRoot) {
+                  const liveBanner = document.getElementById('users-live-unavailable-banner');
+                  if (liveBanner) {
+                    liveBanner.style.display = canManageUsers ? 'none' : 'block';
+                    const liveMsgEl = document.getElementById('users-live-unavailable-msg');
+                    if (liveMsgEl) {
+                      liveMsgEl.textContent = usersReason;
+                    }
+                  }
+                  usersRoot.querySelectorAll('[data-users-mutation="true"], form[action="/users"] button[type="submit"], form[action="/users"] input, form[action="/users"] select').forEach(function(ctrl) {
+                    if (canManageUsers) {
+                      ctrl.removeAttribute('disabled');
+                      ctrl.removeAttribute('aria-disabled');
+                    } else {
+                      ctrl.setAttribute('disabled', 'disabled');
+                      ctrl.setAttribute('aria-disabled', 'true');
+                    }
+                  });
+                }
                 document.querySelectorAll('[data-requires-cluster-online="true"]').forEach(function(el) {
                   const origHref = el.getAttribute('data-href') || '#';
                   if (anyOnline) {
@@ -1540,7 +1642,7 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                     el.setAttribute('title', 'Todos los nodos del clúster están detenidos. Inicie al menos un nodo del clúster para habilitar Nodos, Mapa, Grafo 3D, Estatus, Bases de Datos, Ejemplos y Backups.');
                   }
                 });
-                const sig = primaryHealthy + ':' + (data.primaryNodeId || '') + ':' + (data.nodes || []).map(n => n.id + ':' + n.role + ':' + n.raftState + ':' + n.online).join('|');
+                const sig = primaryHealthy + ':' + clusterConnected + ':' + canManageUsers + ':' + (data.primaryNodeId || '') + ':' + (data.nodes || []).map(n => n.id + ':' + n.role + ':' + n.raftState + ':' + n.online).join('|');
                 if (lastClusterSig !== sig) {
                   lastClusterSig = sig;
                   if (typeof window.applyClusterLiveData === 'function') {

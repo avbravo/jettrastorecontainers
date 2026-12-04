@@ -1152,6 +1152,10 @@ public class App {
             return;
         } else if ("add_db_user".equalsIgnoreCase(action)) {
             String db = form.get("db");
+            if (!plugin.canManageUsers()) {
+                redirect(resp, "/databases?db=" + (db != null ? db : "") + "&msg=primary_required");
+                return;
+            }
             if (!isLoggedUserAdmin(req)) {
                 redirect(resp, "/databases?db=" + (db != null ? db : "") + "&msg=forbidden");
                 return;
@@ -1170,6 +1174,10 @@ public class App {
             return;
         } else if ("remove_db_user".equalsIgnoreCase(action)) {
             String db = form.get("db");
+            if (!plugin.canManageUsers()) {
+                redirect(resp, "/databases?db=" + (db != null ? db : "") + "&msg=primary_required");
+                return;
+            }
             if (!isLoggedUserAdmin(req)) {
                 redirect(resp, "/databases?db=" + (db != null ? db : "") + "&msg=forbidden");
                 return;
@@ -1708,6 +1716,9 @@ public class App {
         String editParam = req.getQueryParam("edit");
         String msg = req.getQueryParam("msg");
 
+        boolean canManageUsers = plugin.canManageUsers();
+        String usersUnavailableReason = plugin.getUsersUnavailableReason();
+
         String messageText = null;
         if ("user_saved".equals(msg))
             messageText = "Usuario y permisos actualizados exitosamente.";
@@ -1715,18 +1726,29 @@ public class App {
             messageText = "Usuario revocado del sistema.";
         else if ("forbidden".equals(msg))
             messageText = "Acceso denegado: no tienes permisos para modificar otros usuarios.";
+        else if ("primary_required".equals(msg))
+            messageText = "Operación bloqueada: se requiere una conexión activa al clúster y un nodo PRIMARY activo para gestionar usuarios.";
 
         JettraUser editTarget = null;
         if (editParam != null && !editParam.isBlank()) {
-            boolean allowed = isAdmin || (loggedUsername != null && loggedUsername.equalsIgnoreCase(editParam.trim()));
-            if (allowed) {
-                editTarget = plugin.findUser(editParam.trim()).orElse(null);
-            } else if (messageText == null) {
-                messageText = "Acceso denegado: solo un usuario con rol ADMIN puede editar otros usuarios.";
+            if (!canManageUsers) {
+                if (messageText == null) {
+                    messageText = "Edición bloqueada: " + (usersUnavailableReason.isBlank()
+                            ? "se requiere conexión al clúster y un nodo PRIMARY activo."
+                            : usersUnavailableReason);
+                }
+            } else {
+                boolean allowed = isAdmin || (loggedUsername != null && loggedUsername.equalsIgnoreCase(editParam.trim()));
+                if (allowed) {
+                    editTarget = plugin.findUser(editParam.trim()).orElse(null);
+                } else if (messageText == null) {
+                    messageText = "Acceso denegado: solo un usuario con rol ADMIN puede editar otros usuarios.";
+                }
             }
         }
 
-        Widget content = new UserManagerFluxView(loggedUsername, isAdmin, editTarget, messageText);
+        Widget content = new UserManagerFluxView(loggedUsername, isAdmin, editTarget, messageText,
+                canManageUsers, usersUnavailableReason);
         renderTemplate(resp, server, loggedUsername, "Seguridad y Roles de Usuario", "users", content);
     }
 
@@ -1738,6 +1760,14 @@ public class App {
         JettraStorePlugin plugin = JettraStorePlugin.getInstance();
         String loggedUsername = getLoggedUser(req);
         boolean isAdmin = isLoggedUserAdmin(req);
+
+        if ("save_user".equalsIgnoreCase(action) || "update_user".equalsIgnoreCase(action)
+                || "delete_user".equalsIgnoreCase(action)) {
+            if (!plugin.canManageUsers()) {
+                redirect(resp, "/users?msg=primary_required");
+                return;
+            }
+        }
 
         if ("save_user".equalsIgnoreCase(action) || "update_user".equalsIgnoreCase(action)) {
             String username = form.get("username");
@@ -2078,8 +2108,15 @@ public class App {
         json.append("\"primaryNodeId\":\"").append(escapeJson(primaryNodeId)).append("\",");
         json.append("\"primaryNodeName\":\"").append(escapeJson(primaryNodeName)).append("\",");
         json.append("\"primaryRole\":\"").append(escapeJson(primaryRole)).append("\",");
+        boolean clusterConnected = plugin.isClusterConnected();
+        boolean canManageUsers = plugin.canManageUsers();
+        String usersUnavailableReason = plugin.getUsersUnavailableReason();
+
         json.append("\"primaryActive\":").append(primaryActive).append(",");
         json.append("\"primaryOnline\":").append(primaryOnline).append(",");
+        json.append("\"clusterConnected\":").append(clusterConnected).append(",");
+        json.append("\"canManageUsers\":").append(canManageUsers).append(",");
+        json.append("\"usersUnavailableReason\":\"").append(escapeJson(usersUnavailableReason)).append("\",");
         json.append("\"sqlConsoleEnabled\":").append(primaryOnline).append(",");
         json.append("\"primaryStatusReason\":\"").append(escapeJson(primaryStatusReason)).append("\",");
         json.append("\"activeCount\":").append(activeCount).append(",");

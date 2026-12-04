@@ -1672,155 +1672,159 @@ public class JettraStoreExplorerTest {
         @Test
         @DisplayName("28. Edición de Usuarios en /users (Propio Perfil y Administración por Rol ADMIN)")
         public void testUserEditSelfAndAdminInUsersPage() throws Exception {
-                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
-                String testUser = "dev_edit_test";
-                plugin.deleteUser(testUser);
-
-                try {
-                        // 1. Admin crea usuario dev_edit_test
-                        JettraUser u = new JettraUser(testUser, "pass123", "Desarrollador Inicial",
-                                        JettraUser.GlobalRole.DEVELOPER);
-                        u.setRoleForDatabase("example_factura_db", JettraDatabaseRole.READ_ONLY);
-                        plugin.saveOrUpdateUser(u);
-
-                        // 2. Admin abre formulario de edición de dev_edit_test y actualiza descripción
-                        // y rol
-                        HttpResponse<String> adminEditPage = get("/users?edit=" + testUser);
-                        JettraAssert.assertEquals(200, adminEditPage.statusCode(),
-                                        "Admin debe poder abrir edición de cualquier usuario");
-                        JettraAssert.assertTrue(adminEditPage.body().contains("Editar Usuario: " + testUser),
-                                        "Debe mostrar formulario de edición para " + testUser);
-
-                        HttpResponse<String> adminSave = postForm("/users",
-                                        "action=save_user&username=" + testUser
-                                                        + "&password=&globalRole=OPERATOR&description=Editado_Por_Admin&db_role_example_factura_db=READ_WRITE");
-                        JettraAssert.assertEquals(302, adminSave.statusCode(),
-                                        "POST save_user como admin debe redirigir 302");
-
-                        JettraUser updatedByAdmin = plugin.findUser(testUser).orElse(null);
-                        JettraAssert.assertNotNull(updatedByAdmin, "El usuario debe existir tras edición");
-                        JettraAssert.assertEquals("pass123", updatedByAdmin.getPassword(),
-                                        "Si password va vacío en edición debe conservar el password previo");
-                        JettraAssert.assertEquals("Editado_Por_Admin", updatedByAdmin.getDescription(),
-                                        "Admin debe actualizar descripción");
-                        JettraAssert.assertEquals(JettraUser.GlobalRole.OPERATOR, updatedByAdmin.getGlobalRole(),
-                                        "Admin debe poder cambiar el rol global");
-
-                        // 3. Usuario no-admin inicia sesión: puede editar sus propios datos, pero NO
-                        // los de admin ni escalar su rol
-                        String devCookie = loginAndGetSessionCookie(sharedPort, testUser, "pass123");
-
-                        HttpResponse<String> selfEditPage = get("/users?edit=" + testUser, devCookie);
-                        JettraAssert.assertEquals(200, selfEditPage.statusCode(),
-                                        "Usuario estándar debe poder abrir su propio perfil");
-                        JettraAssert.assertTrue(selfEditPage.body().contains("Editar Usuario: " + testUser),
-                                        "Debe mostrar formulario de edición propio");
-
-                        HttpResponse<String> selfSave = postForm("/users",
-                                        "action=save_user&username=" + testUser
-                                                        + "&password=newpass456&globalRole=ADMIN&description=AutoEditado",
-                                        devCookie);
-                        JettraAssert.assertEquals(302, selfSave.statusCode(), "Autoedición debe redirigir 302");
-
-                        JettraUser selfUpdated = plugin.findUser(testUser).orElse(null);
-                        JettraAssert.assertNotNull(selfUpdated, "Usuario debe existir tras autoedición");
-                        JettraAssert.assertEquals("newpass456", selfUpdated.getPassword(),
-                                        "Debe actualizar su propia contraseña");
-                        JettraAssert.assertEquals("AutoEditado", selfUpdated.getDescription(),
-                                        "Debe actualizar su propia descripción");
-                        JettraAssert.assertEquals(JettraUser.GlobalRole.OPERATOR, selfUpdated.getGlobalRole(),
-                                        "Usuario no-admin no debe poder auto-escalar su rol a ADMIN");
-
-                        // 4. Usuario no-admin intenta editar a 'admin' -> rechazado
-                        HttpResponse<String> forbiddenEditPage = get("/users?edit=admin", devCookie);
-                        JettraAssert.assertTrue(forbiddenEditPage.body().contains("Acceso denegado"),
-                                        "No-admin no debe poder abrir edición de otro usuario");
-
-                        HttpResponse<String> forbiddenPost = postForm("/users",
-                                        "action=save_user&username=admin&password=hacked&description=Hacked",
-                                        devCookie);
-                        JettraAssert.assertTrue(
-                                        forbiddenPost.headers().firstValue("Location").orElse("")
-                                                        .contains("msg=forbidden"),
-                                        "POST de no-admin intentando editar otro usuario debe responder forbidden");
-                        JettraAssert.assertEquals("admin123", plugin.findUser("admin").orElseThrow().getPassword(),
-                                        "La contraseña de admin no debe haber sido alterada");
-                } finally {
+                withLivePrimaryNode(() -> {
+                        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                        String testUser = "dev_edit_test";
                         plugin.deleteUser(testUser);
-                }
+
+                        try {
+                                // 1. Admin crea usuario dev_edit_test
+                                JettraUser u = new JettraUser(testUser, "pass123", "Desarrollador Inicial",
+                                                JettraUser.GlobalRole.DEVELOPER);
+                                u.setRoleForDatabase("example_factura_db", JettraDatabaseRole.READ_ONLY);
+                                plugin.saveOrUpdateUser(u);
+
+                                // 2. Admin abre formulario de edición de dev_edit_test y actualiza descripción
+                                // y rol
+                                HttpResponse<String> adminEditPage = get("/users?edit=" + testUser);
+                                JettraAssert.assertEquals(200, adminEditPage.statusCode(),
+                                                "Admin debe poder abrir edición de cualquier usuario");
+                                JettraAssert.assertTrue(adminEditPage.body().contains("Editar Usuario: " + testUser),
+                                                "Debe mostrar formulario de edición para " + testUser);
+
+                                HttpResponse<String> adminSave = postForm("/users",
+                                                "action=save_user&username=" + testUser
+                                                                + "&password=&globalRole=OPERATOR&description=Editado_Por_Admin&db_role_example_factura_db=READ_WRITE");
+                                JettraAssert.assertEquals(302, adminSave.statusCode(),
+                                                "POST save_user como admin debe redirigir 302");
+
+                                JettraUser updatedByAdmin = plugin.findUser(testUser).orElse(null);
+                                JettraAssert.assertNotNull(updatedByAdmin, "El usuario debe existir tras edición");
+                                JettraAssert.assertEquals("pass123", updatedByAdmin.getPassword(),
+                                                "Si password va vacío en edición debe conservar el password previo");
+                                JettraAssert.assertEquals("Editado_Por_Admin", updatedByAdmin.getDescription(),
+                                                "Admin debe actualizar descripción");
+                                JettraAssert.assertEquals(JettraUser.GlobalRole.OPERATOR, updatedByAdmin.getGlobalRole(),
+                                                "Admin debe poder cambiar el rol global");
+
+                                // 3. Usuario no-admin inicia sesión: puede editar sus propios datos, pero NO
+                                // los de admin ni escalar su rol
+                                String devCookie = loginAndGetSessionCookie(sharedPort, testUser, "pass123");
+
+                                HttpResponse<String> selfEditPage = get("/users?edit=" + testUser, devCookie);
+                                JettraAssert.assertEquals(200, selfEditPage.statusCode(),
+                                                "Usuario estándar debe poder abrir su propio perfil");
+                                JettraAssert.assertTrue(selfEditPage.body().contains("Editar Usuario: " + testUser),
+                                                "Debe mostrar formulario de edición propio");
+
+                                HttpResponse<String> selfSave = postForm("/users",
+                                                "action=save_user&username=" + testUser
+                                                                + "&password=newpass456&globalRole=ADMIN&description=AutoEditado",
+                                                devCookie);
+                                JettraAssert.assertEquals(302, selfSave.statusCode(), "Autoedición debe redirigir 302");
+
+                                JettraUser selfUpdated = plugin.findUser(testUser).orElse(null);
+                                JettraAssert.assertNotNull(selfUpdated, "Usuario debe existir tras autoedición");
+                                JettraAssert.assertEquals("newpass456", selfUpdated.getPassword(),
+                                                "Debe actualizar su propia contraseña");
+                                JettraAssert.assertEquals("AutoEditado", selfUpdated.getDescription(),
+                                                "Debe actualizar su propia descripción");
+                                JettraAssert.assertEquals(JettraUser.GlobalRole.OPERATOR, selfUpdated.getGlobalRole(),
+                                                "Usuario no-admin no debe poder auto-escalar su rol a ADMIN");
+
+                                // 4. Usuario no-admin intenta editar a 'admin' -> rechazado
+                                HttpResponse<String> forbiddenEditPage = get("/users?edit=admin", devCookie);
+                                JettraAssert.assertTrue(forbiddenEditPage.body().contains("Acceso denegado"),
+                                                "No-admin no debe poder abrir edición de otro usuario");
+
+                                HttpResponse<String> forbiddenPost = postForm("/users",
+                                                "action=save_user&username=admin&password=hacked&description=Hacked",
+                                                devCookie);
+                                JettraAssert.assertTrue(
+                                                forbiddenPost.headers().firstValue("Location").orElse("")
+                                                                .contains("msg=forbidden"),
+                                                "POST de no-admin intentando editar otro usuario debe responder forbidden");
+                                JettraAssert.assertEquals("admin123", plugin.findUser("admin").orElseThrow().getPassword(),
+                                                "La contraseña de admin no debe haber sido alterada");
+                        } finally {
+                                plugin.deleteUser(testUser);
+                        }
+                });
         }
 
         @Test
         @DisplayName("29. Administrar Usuarios por Base de Datos en /databases (Solo Rol ADMIN)")
         public void testDatabaseUserManagementAdminOnly() throws Exception {
-                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
-                String testUser = "dev_db_test";
-                plugin.deleteUser(testUser);
-
-                try {
-                        JettraUser u = new JettraUser(testUser, "dbpass123", "Usuario de prueba BD",
-                                        JettraUser.GlobalRole.DEVELOPER);
-                        plugin.saveOrUpdateUser(u);
-
-                        // 1. Admin ve botón "Administrar Usuarios" en /databases y puede añadir/remover
-                        // usuario en example_factura_db
-                        HttpResponse<String> adminDbRes = get(
-                                        "/databases?db=example_factura_db&manage_users_db=example_factura_db");
-                        JettraAssert.assertEquals(200, adminDbRes.statusCode(),
-                                        "Admin debe acceder a /databases con manage_users_db");
-                        JettraAssert.assertTrue(adminDbRes.body().contains("Administrar Usuarios"),
-                                        "Debe mostrar botón Administrar Usuarios");
-                        JettraAssert.assertTrue(adminDbRes.body().contains(
-                                        "Administración de Usuarios de la Base de Datos [example_factura_db]"),
-                                        "Debe abrir el panel de administración de usuarios de la BD");
-
-                        HttpResponse<String> addRes = postForm("/databases",
-                                        "action=add_db_user&db=example_factura_db&username=" + testUser
-                                                        + "&role=READ_WRITE");
-                        JettraAssert.assertEquals(302, addRes.statusCode(),
-                                        "Añadir usuario a BD como admin debe redirigir 302");
-                        JettraAssert.assertEquals(JettraDatabaseRole.READ_WRITE,
-                                        plugin.findUser(testUser).orElseThrow()
-                                                        .getRoleForDatabase("example_factura_db"),
-                                        "El usuario debe quedar asignado con rol READ_WRITE en example_factura_db");
-
-                        HttpResponse<String> removeRes = postForm("/databases",
-                                        "action=remove_db_user&db=example_factura_db&username=" + testUser);
-                        JettraAssert.assertEquals(302, removeRes.statusCode(),
-                                        "Remover usuario de BD como admin debe redirigir 302");
-                        JettraAssert.assertEquals(JettraDatabaseRole.NONE,
-                                        plugin.findUser(testUser).orElseThrow()
-                                                        .getRoleForDatabase("example_factura_db"),
-                                        "El usuario debe quedar removido (NONE) de example_factura_db");
-
-                        // 2. Usuario no-admin NO tiene activada la opción y sus peticiones POST son
-                        // denegadas
-                        String devCookie = loginAndGetSessionCookie(sharedPort, testUser, "dbpass123");
-                        HttpResponse<String> nonAdminDbPage = get(
-                                        "/databases?db=example_factura_db&manage_users_db=example_factura_db",
-                                        devCookie);
-                        JettraAssert.assertEquals(200, nonAdminDbPage.statusCode(),
-                                        "/databases debe responder HTTP 200");
-                        JettraAssert.assertTrue(nonAdminDbPage.body().contains("🔒 Administrar Usuarios"),
-                                        "No-admin debe ver el botón bloqueado");
-                        JettraAssert.assertFalse(nonAdminDbPage.body().contains(
-                                        "Administración de Usuarios de la Base de Datos [example_factura_db]"),
-                                        "No-admin no debe poder abrir el panel de administración de usuarios de BD");
-
-                        HttpResponse<String> forbiddenAdd = postForm("/databases",
-                                        "action=add_db_user&db=example_factura_db&username=" + testUser + "&role=ADMIN",
-                                        devCookie);
-                        JettraAssert.assertTrue(
-                                        forbiddenAdd.headers().firstValue("Location").orElse("")
-                                                        .contains("msg=forbidden"),
-                                        "POST add_db_user por no-admin debe ser rechazado con forbidden");
-                        JettraAssert.assertEquals(JettraDatabaseRole.NONE,
-                                        plugin.findUser(testUser).orElseThrow()
-                                                        .getRoleForDatabase("example_factura_db"),
-                                        "Los permisos del usuario en la BD no deben cambiar tras intento no autorizado");
-                } finally {
+                withLivePrimaryNode(() -> {
+                        JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                        String testUser = "dev_db_test";
                         plugin.deleteUser(testUser);
-                }
+
+                        try {
+                                JettraUser u = new JettraUser(testUser, "dbpass123", "Usuario de prueba BD",
+                                                JettraUser.GlobalRole.DEVELOPER);
+                                plugin.saveOrUpdateUser(u);
+
+                                // 1. Admin ve botón "Administrar Usuarios" en /databases y puede añadir/remover
+                                // usuario en example_factura_db
+                                HttpResponse<String> adminDbRes = get(
+                                                "/databases?db=example_factura_db&manage_users_db=example_factura_db");
+                                JettraAssert.assertEquals(200, adminDbRes.statusCode(),
+                                                "Admin debe acceder a /databases con manage_users_db");
+                                JettraAssert.assertTrue(adminDbRes.body().contains("Administrar Usuarios"),
+                                                "Debe mostrar botón Administrar Usuarios");
+                                JettraAssert.assertTrue(adminDbRes.body().contains(
+                                                "Administración de Usuarios de la Base de Datos [example_factura_db]"),
+                                                "Debe abrir el panel de administración de usuarios de la BD");
+
+                                HttpResponse<String> addRes = postForm("/databases",
+                                                "action=add_db_user&db=example_factura_db&username=" + testUser
+                                                                + "&role=READ_WRITE");
+                                JettraAssert.assertEquals(302, addRes.statusCode(),
+                                                "Añadir usuario a BD como admin debe redirigir 302");
+                                JettraAssert.assertEquals(JettraDatabaseRole.READ_WRITE,
+                                                plugin.findUser(testUser).orElseThrow()
+                                                                .getRoleForDatabase("example_factura_db"),
+                                                "El usuario debe quedar asignado con rol READ_WRITE en example_factura_db");
+
+                                HttpResponse<String> removeRes = postForm("/databases",
+                                                "action=remove_db_user&db=example_factura_db&username=" + testUser);
+                                JettraAssert.assertEquals(302, removeRes.statusCode(),
+                                                "Remover usuario de BD como admin debe redirigir 302");
+                                JettraAssert.assertEquals(JettraDatabaseRole.NONE,
+                                                plugin.findUser(testUser).orElseThrow()
+                                                                .getRoleForDatabase("example_factura_db"),
+                                                "El usuario debe quedar removido (NONE) de example_factura_db");
+
+                                // 2. Usuario no-admin NO tiene activada la opción y sus peticiones POST son
+                                // denegadas
+                                String devCookie = loginAndGetSessionCookie(sharedPort, testUser, "dbpass123");
+                                HttpResponse<String> nonAdminDbPage = get(
+                                                "/databases?db=example_factura_db&manage_users_db=example_factura_db",
+                                                devCookie);
+                                JettraAssert.assertEquals(200, nonAdminDbPage.statusCode(),
+                                                "/databases debe responder HTTP 200");
+                                JettraAssert.assertTrue(nonAdminDbPage.body().contains("🔒 Administrar Usuarios"),
+                                                "No-admin debe ver el botón bloqueado");
+                                JettraAssert.assertFalse(nonAdminDbPage.body().contains(
+                                                "Administración de Usuarios de la Base de Datos [example_factura_db]"),
+                                                "No-admin no debe poder abrir el panel de administración de usuarios de BD");
+
+                                HttpResponse<String> forbiddenAdd = postForm("/databases",
+                                                "action=add_db_user&db=example_factura_db&username=" + testUser + "&role=ADMIN",
+                                                devCookie);
+                                JettraAssert.assertTrue(
+                                                forbiddenAdd.headers().firstValue("Location").orElse("")
+                                                                .contains("msg=forbidden"),
+                                                "POST add_db_user por no-admin debe ser rechazado con forbidden");
+                                JettraAssert.assertEquals(JettraDatabaseRole.NONE,
+                                                plugin.findUser(testUser).orElseThrow()
+                                                                .getRoleForDatabase("example_factura_db"),
+                                                "Los permisos del usuario en la BD no deben cambiar tras intento no autorizado");
+                        } finally {
+                                plugin.deleteUser(testUser);
+                        }
+                });
         }
 
         @Test
@@ -4248,6 +4252,236 @@ public class JettraStoreExplorerTest {
                         if (node03 != null) {
                                 node03.setPort(origPort3);
                                 node03.setOnline(origOn3);
+                        }
+                }
+        }
+
+        @Test
+        @DisplayName("RF-80: Botón Usuarios y rutas /users se habilitan solo con conexión al clúster y nodo PRIMARY activo")
+        public void testUsersButtonAndRoutesRequireClusterConnectionAndPrimaryRf80() throws Exception {
+                ensureSharedServer();
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                ServerNodeInfo node01 = plugin.getNodeById("node-01");
+                ServerNodeInfo node02 = plugin.getNodeById("node-02");
+                ServerNodeInfo node03 = plugin.getNodeById("node-03");
+
+                int origPort1 = node01.getPort();
+                int origPort2 = node02.getPort();
+                int origPort3 = node03 != null ? node03.getPort() : 59003;
+                int origRest2 = node02.getRestPort();
+                String origRole1 = node01.getRole();
+                String origRole2 = node02.getRole();
+                boolean origOn1 = node01.isOnline();
+                boolean origOn2 = node02.isOnline();
+                boolean origOn3 = node03 != null && node03.isOnline();
+                String origRaft1 = node01.getRaftState();
+                String origRaft2 = node02.getRaftState();
+                boolean origConnected = plugin.isConnected();
+
+                int closedPort1;
+                int closedPort2;
+                int closedPort3;
+                try (java.net.ServerSocket s1 = new java.net.ServerSocket(0);
+                     java.net.ServerSocket s2 = new java.net.ServerSocket(0);
+                     java.net.ServerSocket s3 = new java.net.ServerSocket(0)) {
+                        closedPort1 = s1.getLocalPort();
+                        closedPort2 = s2.getLocalPort();
+                        closedPort3 = s3.getLocalPort();
+                }
+
+                java.util.concurrent.atomic.AtomicReference<String> healthRoleNode2 =
+                                new java.util.concurrent.atomic.AtomicReference<>("SECONDARY");
+                com.sun.net.httpserver.HttpServer mockHealth2 = null;
+                String createdTempUser = "rf80_temp_user";
+                plugin.deleteUser(createdTempUser);
+
+                try (java.net.ServerSocket mockNode1Tcp = new java.net.ServerSocket(0);
+                     java.net.ServerSocket mockNode2Tcp = new java.net.ServerSocket(0)) {
+                        mockHealth2 = com.sun.net.httpserver.HttpServer
+                                        .create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+                        mockHealth2.createContext("/api/v1/health", exchange -> {
+                                String r = healthRoleNode2.get();
+                                byte[] body = ("{\"status\":\"UP\",\"role\":\"" + r
+                                                + "\",\"raft_term\":11,\"node_id\":\"node-02\"}")
+                                                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                                exchange.sendResponseHeaders(200, body.length);
+                                exchange.getResponseBody().write(body);
+                                exchange.close();
+                        });
+                        mockHealth2.start();
+                        int mockRest2 = mockHealth2.getAddress().getPort();
+
+                        // 1. Sin conexión al clúster (todos los nodos desconectados) -> botón Usuarios deshabilitado y mutaciones bloqueadas
+                        node01.setPort(closedPort1);
+                        node01.setOnline(false);
+                        node01.setRaftState("DISCONNECTED");
+                        node02.setPort(closedPort2);
+                        node02.setOnline(false);
+                        node02.setRaftState("DISCONNECTED");
+                        if (node03 != null) {
+                                node03.setPort(closedPort3);
+                                node03.setOnline(false);
+                        }
+                        plugin.disconnectFromCluster();
+                        plugin.refreshAllNodeStatuses(true);
+
+                        JettraAssert.assertFalse(plugin.isClusterConnected(), "Sin nodos activos isClusterConnected() debe ser false");
+                        JettraAssert.assertFalse(plugin.canManageUsers(), "Sin conexión al clúster canManageUsers() debe ser false");
+
+                        HttpResponse<String> statusOffline = get("/api/cluster/status");
+                        JettraAssert.assertTrue(statusOffline.body().contains("\"clusterConnected\":false")
+                                        && statusOffline.body().contains("\"canManageUsers\":false"),
+                                        "Status sin conexión debe reportar clusterConnected=false y canManageUsers=false: "
+                                                        + statusOffline.body());
+
+                        HttpResponse<String> pageOffline = get("/cluster");
+                        int offTopIdx = pageOffline.body().indexOf("id=\"topbar-users-btn\"");
+                        int offSideIdx = pageOffline.body().indexOf("id=\"sidebar-users-btn\"");
+                        JettraAssert.assertTrue(offTopIdx > 0 && offSideIdx > 0, "Deben existir ambos botones Usuarios");
+                        String offTopTag = pageOffline.body().substring(pageOffline.body().lastIndexOf("<a", offTopIdx), pageOffline.body().indexOf("</a>", offTopIdx) + 4);
+                        String offSideTag = pageOffline.body().substring(pageOffline.body().lastIndexOf("<a", offSideIdx), pageOffline.body().indexOf("</a>", offSideIdx) + 4);
+                        JettraAssert.assertTrue(offTopTag.contains("disabled=\"disabled\"")
+                                        && offTopTag.contains("aria-disabled=\"true\"")
+                                        && offTopTag.contains("flux-tab-disabled")
+                                        && offTopTag.contains("href=\"#\""),
+                                        "Sin conexión, topbar Usuarios debe estar deshabilitado: " + offTopTag);
+                        JettraAssert.assertTrue(offSideTag.contains("disabled=\"disabled\"")
+                                        && offSideTag.contains("aria-disabled=\"true\"")
+                                        && offSideTag.contains("flux-nav-disabled"),
+                                        "Sin conexión, sidebar Usuarios debe estar deshabilitado: " + offSideTag);
+
+                        HttpResponse<String> usersBlockedPage = get("/users");
+                        JettraAssert.assertEquals(200, usersBlockedPage.statusCode());
+                        JettraAssert.assertTrue(usersBlockedPage.body().contains("users-blocked-banner"),
+                                        "Vista /users sin conexión debe mostrar aviso de bloqueo");
+
+                        HttpResponse<String> blockedSaveOffline = postForm("/users",
+                                        "action=save_user&username=" + createdTempUser + "&password=123456&globalRole=DEVELOPER");
+                        JettraAssert.assertTrue(blockedSaveOffline.headers().firstValue("Location").orElse("")
+                                        .contains("msg=primary_required"),
+                                        "POST /users sin conexión debe bloquearse con primary_required");
+                        JettraAssert.assertTrue(plugin.findUser(createdTempUser).isEmpty(),
+                                        "No debe crearse usuario sin conexión al clúster");
+
+                        // 2. Conectado al clúster pero SIN PRIMARY activo (solo SECONDARY online) -> botón Usuarios sigue deshabilitado
+                        node02.setRole("SECONDARY");
+                        node02.setPort(mockNode2Tcp.getLocalPort());
+                        node02.setRestPort(mockRest2);
+                        node02.setOnline(true);
+                        plugin.setConnected(true);
+                        plugin.refreshAllNodeStatuses(true);
+
+                        JettraAssert.assertTrue(plugin.isClusterConnected(), "Con SECONDARY online isClusterConnected() debe ser true");
+                        JettraAssert.assertFalse(plugin.hasActivePrimaryNode(), "Solo con SECONDARY no hay PRIMARY activo");
+                        JettraAssert.assertFalse(plugin.canManageUsers(), "Sin PRIMARY activo canManageUsers() debe permanecer false");
+
+                        HttpResponse<String> statusOnlySec = get("/api/cluster/status");
+                        JettraAssert.assertTrue(statusOnlySec.body().contains("\"clusterConnected\":true")
+                                        && statusOnlySec.body().contains("\"primaryOnline\":false")
+                                        && statusOnlySec.body().contains("\"canManageUsers\":false"),
+                                        "Status solo SECONDARY debe mantener canManageUsers=false: " + statusOnlySec.body());
+
+                        HttpResponse<String> pageOnlySec = get("/cluster");
+                        int secTopIdx = pageOnlySec.body().indexOf("id=\"topbar-users-btn\"");
+                        String secTopTag = pageOnlySec.body().substring(pageOnlySec.body().lastIndexOf("<a", secTopIdx), pageOnlySec.body().indexOf("</a>", secTopIdx) + 4);
+                        JettraAssert.assertTrue(secTopTag.contains("disabled=\"disabled\"")
+                                        && secTopTag.contains("flux-tab-disabled")
+                                        && secTopTag.contains("href=\"#\""),
+                                        "Solo con SECONDARY activo, Usuarios debe seguir deshabilitado: " + secTopTag);
+
+                        HttpResponse<String> blockedSaveNoPrimary = postForm("/users",
+                                        "action=save_user&username=" + createdTempUser + "&password=123456&globalRole=DEVELOPER");
+                        JettraAssert.assertTrue(blockedSaveNoPrimary.headers().firstValue("Location").orElse("")
+                                        .contains("msg=primary_required"),
+                                        "POST /users sin PRIMARY activo debe bloquearse");
+
+                        // 3. Conectado al clúster y con nodo PRIMARY activo -> botón Usuarios habilitado y mutaciones permitidas
+                        node01.setRole("PRIMARY");
+                        node01.setPort(mockNode1Tcp.getLocalPort());
+                        node01.setOnline(true);
+                        node01.setRaftState("LEADER");
+                        plugin.setConnected(true);
+                        plugin.refreshAllNodeStatuses(true);
+
+                        JettraAssert.assertTrue(plugin.canManageUsers(),
+                                        "Con conexión activa y PRIMARY sano canManageUsers() debe ser true");
+
+                        HttpResponse<String> statusReady = get("/api/cluster/status");
+                        JettraAssert.assertTrue(statusReady.body().contains("\"clusterConnected\":true")
+                                        && statusReady.body().contains("\"primaryOnline\":true")
+                                        && statusReady.body().contains("\"canManageUsers\":true"),
+                                        "Status con PRIMARY activo debe emitir canManageUsers=true: " + statusReady.body());
+
+                        HttpResponse<String> pageReady = get("/cluster");
+                        int okTopIdx = pageReady.body().indexOf("id=\"topbar-users-btn\"");
+                        int okSideIdx = pageReady.body().indexOf("id=\"sidebar-users-btn\"");
+                        String okTopTag = pageReady.body().substring(pageReady.body().lastIndexOf("<a", okTopIdx), pageReady.body().indexOf("</a>", okTopIdx) + 4);
+                        String okSideTag = pageReady.body().substring(pageReady.body().lastIndexOf("<a", okSideIdx), pageReady.body().indexOf("</a>", okSideIdx) + 4);
+                        JettraAssert.assertTrue(okTopTag.contains("href=\"/users\"")
+                                        && !okTopTag.contains("flux-tab-disabled")
+                                        && !okTopTag.contains("disabled=\"disabled\""),
+                                        "Con conexión y PRIMARY activos topbar Usuarios debe estar habilitado: " + okTopTag);
+                        JettraAssert.assertTrue(okSideTag.contains("href=\"/users\"")
+                                        && !okSideTag.contains("flux-nav-disabled")
+                                        && !okSideTag.contains("disabled=\"disabled\""),
+                                        "Con conexión y PRIMARY activos sidebar Usuarios debe estar habilitado: " + okSideTag);
+
+                        HttpResponse<String> saveOk = postForm("/users",
+                                        "action=save_user&username=" + createdTempUser + "&password=123456&globalRole=DEVELOPER");
+                        JettraAssert.assertTrue(saveOk.headers().firstValue("Location").orElse("").contains("msg=user_saved"),
+                                        "Con conexión y PRIMARY activos debe guardar usuarios");
+                        JettraAssert.assertTrue(plugin.findUser(createdTempUser).isPresent());
+
+                        // 4. Transición dinámica: caída de PRIMARY -> deshabilita inmediatamente; failover a node-02 -> rehabilita
+                        node01.setPort(closedPort1);
+                        node01.setOnline(false);
+                        plugin.refreshAllNodeStatuses(true);
+                        JettraAssert.assertFalse(plugin.canManageUsers(),
+                                        "Tras caída del PRIMARY sin reemplazo promovido, canManageUsers() debe caer a false");
+
+                        // Sesión abierta en /users durante pérdida de conexión debe bloquear mutaciones de formulario
+                        HttpResponse<String> usersDuringOutage = get("/users");
+                        JettraAssert.assertTrue(usersDuringOutage.body().contains("users-live-unavailable-banner")
+                                        && usersDuringOutage.body().contains("users-blocked-banner"),
+                                        "Sesión abierta en /users debe advertir pérdida de PRIMARY/conexión");
+
+                        // Failover: node-02 promovido a PRIMARY en /api/v1/health -> rehabilita automáticamente
+                        healthRoleNode2.set("PRIMARY");
+                        plugin.refreshAllNodeStatuses(true);
+                        JettraAssert.assertTrue(plugin.canManageUsers(),
+                                        "Tras promoción de node-02 a PRIMARY en failover, canManageUsers() debe recuperarse a true");
+
+                        HttpResponse<String> sseAfterFailover = get("/api/cluster/events");
+                        JettraAssert.assertTrue(sseAfterFailover.body().contains("\"canManageUsers\":true"),
+                                        "Stream SSE /api/cluster/events debe notificar canManageUsers=true tras failover");
+
+                        // Pérdida explícita de conexión -> deshabilita aunque un nodo hubiera quedado en memoria
+                        plugin.disconnectFromCluster();
+                        JettraAssert.assertFalse(plugin.canManageUsers(),
+                                        "Al desconectarse del clúster, canManageUsers() debe cambiar inmediatamente a false");
+                } finally {
+                        plugin.deleteUser(createdTempUser);
+                        if (mockHealth2 != null) {
+                                mockHealth2.stop(0);
+                        }
+                        node01.setPort(origPort1);
+                        node01.setRole(origRole1);
+                        node01.setOnline(origOn1);
+                        node01.setRaftState(origRaft1);
+                        node02.setPort(origPort2);
+                        node02.setRestPort(origRest2);
+                        node02.setRole(origRole2);
+                        node02.setOnline(origOn2);
+                        node02.setRaftState(origRaft2);
+                        if (node03 != null) {
+                                node03.setPort(origPort3);
+                                node03.setOnline(origOn3);
+                        }
+                        if (origConnected) {
+                                plugin.setConnected(true);
+                        } else {
+                                plugin.disconnectFromCluster();
                         }
                 }
         }

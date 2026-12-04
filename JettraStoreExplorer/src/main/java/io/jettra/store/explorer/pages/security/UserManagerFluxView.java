@@ -25,16 +25,27 @@ public class UserManagerFluxView extends FluxView {
     private final boolean isAdmin;
     private final JettraUser editUser;
     private final String message;
+    private final boolean canManageUsers;
+    private final String usersUnavailableReason;
 
     public UserManagerFluxView(String message) {
         this(null, true, null, message);
     }
 
     public UserManagerFluxView(String loggedUsername, boolean isAdmin, JettraUser editUser, String message) {
+        this(loggedUsername, isAdmin, editUser, message,
+                JettraStorePlugin.getInstance().canManageUsers(),
+                JettraStorePlugin.getInstance().getUsersUnavailableReason());
+    }
+
+    public UserManagerFluxView(String loggedUsername, boolean isAdmin, JettraUser editUser, String message,
+            boolean canManageUsers, String usersUnavailableReason) {
         this.loggedUsername = loggedUsername;
         this.isAdmin = isAdmin;
         this.editUser = editUser;
         this.message = message;
+        this.canManageUsers = canManageUsers;
+        this.usersUnavailableReason = usersUnavailableReason != null ? usersUnavailableReason : "";
     }
 
     @Override
@@ -43,10 +54,12 @@ public class UserManagerFluxView extends FluxView {
         List<JettraUser> users = plugin.getUsers();
         List<String> dbs = plugin.getDatabaseNames();
 
-        // 1. Mensaje Flash
+        // 1. Mensaje Flash y Alerta Reactiva RF-80
         Widget flashWidget = null;
         if (message != null && !message.isBlank()) {
-            boolean isError = message.toLowerCase().contains("denegado") || message.toLowerCase().contains("permiso");
+            String lowMsg = message.toLowerCase();
+            boolean isError = lowMsg.contains("denegado") || lowMsg.contains("permiso")
+                    || lowMsg.contains("bloquead") || lowMsg.contains("primary") || lowMsg.contains("conexi");
             String bg = isError ? "rgba(239, 68, 68, 0.15)" : "rgba(0, 212, 255, 0.15)";
             String border = isError ? "#ef4444" : "#00d4ff";
             String color = isError ? "#ef4444" : "#00d4ff";
@@ -54,6 +67,33 @@ public class UserManagerFluxView extends FluxView {
             flash.modifier(new Modifier()
                     .style("background: " + bg + "; border: 1px solid " + border + "; color: " + color + "; padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1.25rem; font-weight: 600; font-size: 0.9rem;"));
             flashWidget = flash;
+        }
+
+        Div liveMsgSpan = Div.of(Text.of(!usersUnavailableReason.isBlank()
+                ? usersUnavailableReason
+                : "Se requiere conexión activa al clúster y un nodo PRIMARY activo para crear, editar o revocar usuarios."));
+        liveMsgSpan.id("users-live-unavailable-msg");
+        liveMsgSpan.modifier(new Modifier().attribute("id", "users-live-unavailable-msg"));
+
+        Div liveBanner = Div.of(
+                Div.of(Text.of("⚠️ Gestión de Usuarios Bloqueada / Solo Lectura (RF-80)"))
+                        .modifier(new Modifier().style("font-weight:800; margin-bottom:0.25rem;")),
+                liveMsgSpan
+        );
+        liveBanner.id("users-live-unavailable-banner");
+        liveBanner.modifier(new Modifier()
+                .attribute("id", "users-live-unavailable-banner")
+                .style("display:" + (canManageUsers ? "none" : "block")
+                        + "; background: rgba(239, 68, 68, 0.16); border: 1px solid #ef4444; color: #fca5a5; padding: 0.85rem 1rem; border-radius: 8px; margin-bottom: 1.25rem; font-size: 0.9rem;"));
+
+        Widget blockedStaticBanner = null;
+        if (!canManageUsers) {
+            Div b = Div.of(Text.of("🔒 Operaciones de creación, edición y revocación de usuarios deshabilitadas: se requiere conexión activa al clúster y un nodo PRIMARY activo."));
+            b.id("users-blocked-banner");
+            b.modifier(new Modifier()
+                    .attribute("id", "users-blocked-banner")
+                    .style("background: rgba(245, 158, 11, 0.14); border: 1px solid #f59e0b; color: #fcd34d; padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1.25rem; font-weight: 600; font-size: 0.88rem;"));
+            blockedStaticBanner = b;
         }
 
         // 2. Formulario para Crear / Editar Usuario (Admin: todos; Usuario estándar: solo su propio perfil)
@@ -105,17 +145,34 @@ public class UserManagerFluxView extends FluxView {
 
             List<Widget> actionItems = new java.util.ArrayList<>();
             if (canEdit) {
-                actionItems.add(FluxUi.linkButton("/users?edit=" + encodeUrl(u.getUsername()), "✏️ Editar", "app-btn-secondary",
-                        "margin-right:6px; padding:0.35rem 0.65rem; font-size:0.78rem;"));
+                if (canManageUsers) {
+                    Widget editBtn = FluxUi.linkButton("/users?edit=" + encodeUrl(u.getUsername()), "✏️ Editar", "app-btn-secondary",
+                            "margin-right:6px; padding:0.35rem 0.65rem; font-size:0.78rem;");
+                    actionItems.add(editBtn);
+                } else {
+                    Widget disabledEdit = FluxUi.coloredSpan("🔒 Editar",
+                            "margin-right:6px; padding:0.35rem 0.65rem; font-size:0.78rem; opacity:0.45; cursor:not-allowed;");
+                    disabledEdit.modifier(new Modifier().attribute("data-users-mutation", "true").attribute("disabled", "disabled").attribute("aria-disabled", "true"));
+                    actionItems.add(disabledEdit);
+                }
             }
             if (isAdmin && !"admin".equalsIgnoreCase(u.getUsername())) {
+                Widget delBtn = FluxUi.submitButton("Revocar", "app-btn-danger", null);
+                Modifier delBtnMod = new Modifier().attribute("data-users-mutation", "true");
+                if (!canManageUsers) {
+                    delBtnMod.attribute("disabled", "disabled").attribute("aria-disabled", "true")
+                             .style("opacity:0.45; cursor:not-allowed;");
+                }
+                delBtn.modifier(delBtnMod);
                 Form delForm = Form.of(
                         FluxUi.hidden("action", "delete_user"),
                         FluxUi.hidden("username", u.getUsername()),
-                        FluxUi.submitButton("Revocar", "app-btn-danger", null)
+                        delBtn
                 ).action("/users").method("POST");
                 delForm.modifier(new Modifier().style("display:inline;")
-                        .attribute("onsubmit", "return confirm('¿Revocar usuario " + escapeHtml(u.getUsername()) + "?');"));
+                        .attribute("onsubmit", canManageUsers
+                                ? ("return confirm('¿Revocar usuario " + escapeHtml(u.getUsername()) + "?');")
+                                : "return false;"));
                 actionItems.add(delForm);
             } else if (!canEdit) {
                 actionItems.add(FluxUi.coloredSpan("Solo lectura", "color:var(--text-muted); font-size:0.75rem;"));
@@ -136,10 +193,15 @@ public class UserManagerFluxView extends FluxView {
 
         List<Widget> rootChildren = new java.util.ArrayList<>();
         if (flashWidget != null) rootChildren.add(flashWidget);
+        rootChildren.add(liveBanner);
+        if (blockedStaticBanner != null) rootChildren.add(blockedStaticBanner);
         if (userFormCard != null) rootChildren.add(userFormCard);
         rootChildren.add(usersCard);
 
-        return Div.of(rootChildren.toArray(new Widget[0]));
+        Div root = Div.of(rootChildren.toArray(new Widget[0]));
+        root.id("users-management-root");
+        root.modifier(new Modifier().attribute("id", "users-management-root"));
+        return root;
     }
 
     private Widget buildUserFormCard(List<String> dbs) {
@@ -158,7 +220,13 @@ public class UserManagerFluxView extends FluxView {
             List<Widget> infoChildren = new java.util.ArrayList<>();
             infoChildren.add(msgDiv);
             if (loggedUsername != null && !loggedUsername.isBlank()) {
-                infoChildren.add(FluxUi.linkButton("/users?edit=" + encodeUrl(loggedUsername), "✏️ Editar Mi Perfil", "app-btn-primary", null));
+                if (canManageUsers) {
+                    infoChildren.add(FluxUi.linkButton("/users?edit=" + encodeUrl(loggedUsername), "✏️ Editar Mi Perfil", "app-btn-primary", null));
+                } else {
+                    Widget lockedSelf = FluxUi.coloredSpan("🔒 Editar Mi Perfil (Requiere PRIMARY)", "opacity:0.5; cursor:not-allowed;");
+                    lockedSelf.modifier(new Modifier().attribute("data-users-mutation", "true").attribute("disabled", "disabled").attribute("aria-disabled", "true"));
+                    infoChildren.add(lockedSelf);
+                }
             }
             Widget row = Div.of(infoChildren.toArray(new Widget[0]))
                     .modifier(new Modifier().style("display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem;"));
@@ -217,12 +285,22 @@ public class UserManagerFluxView extends FluxView {
         if (isEditing) {
             footerBtns.add(FluxUi.linkButton("/users", "Cancelar", "app-btn-secondary", "margin-right:0.5rem;"));
         }
-        footerBtns.add(FluxUi.submitButton(isEditing ? "💾 Actualizar Usuario" : "➕ Guardar Usuario", "app-btn-primary", null));
+        Widget submitUserBtn = FluxUi.submitButton(isEditing ? "💾 Actualizar Usuario" : "➕ Guardar Usuario", "app-btn-primary", null);
+        Modifier submitMod = new Modifier().attribute("data-users-mutation", "true");
+        if (!canManageUsers) {
+            submitMod.attribute("disabled", "disabled").attribute("aria-disabled", "true")
+                     .style("opacity:0.45; cursor:not-allowed;");
+        }
+        submitUserBtn.modifier(submitMod);
+        footerBtns.add(submitUserBtn);
         Widget footerRow = Div.of(footerBtns.toArray(new Widget[0]))
                 .modifier(new Modifier().style("display: flex; justify-content: flex-end; align-items: center;"));
 
         Form form = Form.of(FluxUi.hidden("action", "save_user"), topFields, dbRolesTitle, dbRolesRow, footerRow)
                 .action("/users").method("POST");
+        if (!canManageUsers) {
+            form.modifier(new Modifier().attribute("onsubmit", "return false;"));
+        }
 
         Div card = Div.of(header, form);
         String borderStyle = isEditing ? " border-left: 4px solid #ffd700;" : "";

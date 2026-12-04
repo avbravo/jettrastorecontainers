@@ -931,5 +931,20 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
 2. **Conservación y actualización automática al detener/reiniciar el contenedor:**
    - Al iniciar o reiniciar **JettraStoreExplorer**, `loadConnections()` conserva y redescubre las carpetas existentes en `/app/connection/<nombre>/cluster-state.config` mediante `discoverPersistedConnectionProfiles()`, `initServerNodesWithoutRefresh()` precarga el estado persistido y `syncTopologyFromPrimaryIfChanged(true)` sondea al clúster activo (`PRIMARY -> SECONDARY`) para descargar y actualizar inmediatamente `/app/connection/<nombre>/cluster-state.config` desde el nodo `PRIMARY` vigente.
 
+---
+
+## Control Reactivo del Botón «Usuarios» según Conexión al Clúster y Nodo PRIMARY Activo (RF-80)
+
+1. **Regla centralizada en `JettraStorePlugin` (`canManageUsers = isClusterConnected && hasActivePrimaryNode`):**
+   - `JettraStorePlugin.isClusterConnected()` inicia desconectado (`connected = false`) hasta confirmar conectividad válida con el clúster (`hasAnyOnlineNode()` y sin errores en `lastConnectionSyncError`).
+   - `JettraStorePlugin.canManageUsers()` evalúa simultáneamente `isClusterConnected() && hasActivePrimaryNode()`; en caso contrario `getUsersUnavailableReason()` describe si falta conexión al clúster o un nodo `PRIMARY` activo y saludable (excluyendo nodos en transición `ELECTION`/`DISCONNECTED`/`STANDBY` o clústeres con solo réplicas `SECONDARY`).
+2. **Estado inicial y actualización reactiva en la barra y menú lateral (`StoreExplorerFluxTemplateView`):**
+   - Tanto el botón superior `#topbar-users-btn` (`👥 Usuarios`) como el acceso lateral `#sidebar-users-btn` (`👥 Seguridad y Roles de Usuario`) se renderizan deshabilitados (`disabled`, `aria-disabled="true"`, `flux-tab-disabled` / `flux-nav-disabled`, `href="#"`) cuando `!canManageUsers()`.
+   - El cliente web consume `/api/cluster/status` (sondeo) y `/api/cluster/events` (SSE), que exponen `clusterConnected`, `canManageUsers` y `usersUnavailableReason`. Ante cualquier caída de conexión, pérdida o degradación de `PRIMARY`, o recuperación/failover hacia un nuevo `PRIMARY`, `applyTopbarClusterData(...)` habilita o deshabilita ambos botones de forma inmediata.
+3. **Protección de sesiones o flujos en curso en `/users` (`UserManagerFluxView` y `App`):**
+   - Si se pierde la conexión o deja de haber un nodo `PRIMARY` activo mientras `/users` está abierto, `applyTopbarClusterData(...)` muestra la alerta `#users-live-unavailable-banner` y deshabilita los controles de mutación en curso (`[data-users-mutation="true"]`, formularios de `/users`).
+   - En servidor, `App.handleUsersGet`, `App.handleUsersPost` (`save_user`, `update_user`, `delete_user`) y las mutaciones de permisos de usuarios en `/databases` (`add_db_user`, `remove_db_user`) validan `plugin.canManageUsers()`, bloquean la edición/mutación y redirigen con `?msg=primary_required` mostrando `#users-blocked-banner` sin alterar el catálogo de usuarios.
+
+
 
 

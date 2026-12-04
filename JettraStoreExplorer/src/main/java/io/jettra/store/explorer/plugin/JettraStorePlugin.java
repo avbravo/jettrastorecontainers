@@ -58,7 +58,7 @@ public class JettraStorePlugin {
 
     private final List<ConnectionProfile> connectionProfiles = new ArrayList<>();
     private ConnectionProfile activeConnection;
-    private boolean connected = true;
+    private volatile boolean connected = false;
 
     private final List<JettraUser> users = new ArrayList<>();
     private final List<ServerNodeInfo> serverNodes = new CopyOnWriteArrayList<>();
@@ -571,7 +571,7 @@ public class JettraStorePlugin {
             saveOrUpdateProfile(primaryProfile);
             this.activeConnection = primaryProfile;
         }
-        this.connected = true;
+        this.connected = snap != null || hasAnyOnlineNode();
 
         this.lastCatalogSyncMs = 0L;
         this.databasesCatalog.clear();
@@ -2084,7 +2084,7 @@ public class JettraStorePlugin {
                 ? profile.getUsername().trim()
                 : "admin";
         this.activeConnection = profile;
-        this.connected = true;
+        this.connected = false;
         this.activeClusterConnectionState = new io.jettra.driver.config.JettraConnectionConfigManager.ConnectionState(
                 normalized, List.copyOf(endpoints), effectiveUser, false,
                 io.jettra.driver.config.JettraConnectionConfigManager.resolveConnectionConfigFile());
@@ -2175,10 +2175,13 @@ public class JettraStorePlugin {
             refreshAllNodeStatuses(true);
             this.lastCatalogSyncMs = 0L;
             if (remoteConnected || hasAnyOnlineNode()) {
+                this.connected = true;
                 this.lastConnectionSyncError = null;
                 syncDatabasesFromPrimary(true);
+                notifyClusterChanged();
                 return true;
             }
+            this.connected = false;
             ConnectionProfile active = this.activeConnection;
             String connName = active != null ? active.getName() : "clúster seleccionado";
             String seedsDesc = this.activeClusterConnectionState != null
@@ -2220,7 +2223,17 @@ public class JettraStorePlugin {
                     }
                 }
             }
+            boolean prevCanManageUsers = canManageUsers();
             if (reconcilePrimaryLeadership()) {
+                notifyClusterChanged();
+            }
+            boolean anyOnline = hasAnyOnlineNode();
+            if (!anyOnline) {
+                this.connected = false;
+            } else if (this.lastConnectionSyncError == null || this.lastConnectionSyncError.isBlank()) {
+                this.connected = true;
+            }
+            if (prevCanManageUsers != canManageUsers()) {
                 notifyClusterChanged();
             }
             this.lastRefreshEpochMs = System.currentTimeMillis();
@@ -2358,6 +2371,55 @@ public class JettraStorePlugin {
 
     public boolean hasActivePrimaryNode() {
         return getActivePrimaryNode() != null;
+    }
+
+    /**
+     * RF-80: Indica si existe una conexión activa y válida establecida con el clúster.
+     */
+    public boolean isClusterConnected() {
+        return this.connected
+                && (this.lastConnectionSyncError == null || this.lastConnectionSyncError.isBlank())
+                && hasAnyOnlineNode();
+    }
+
+    /**
+     * RF-80: Regla centralizada que determina si la gestión de usuarios está habilitada.
+     * Solo se habilita cuando existe conexión activa con el clúster Y al menos un nodo PRIMARY activo y sano.
+     */
+    public boolean canManageUsers() {
+        return isClusterConnected() && hasActivePrimaryNode();
+    }
+
+    /**
+     * RF-80: Motivo legible por el cual la gestión de usuarios y el botón Usuarios están deshabilitados.
+     */
+    public String getUsersUnavailableReason() {
+        if (canManageUsers()) {
+            return "";
+        }
+        if (!isClusterConnected()) {
+            if (this.lastConnectionSyncError != null && !this.lastConnectionSyncError.isBlank()) {
+                return this.lastConnectionSyncError;
+            }
+            return "Gestión de usuarios deshabilitada: se requiere una conexión activa y válida con el clúster y un nodo PRIMARY activo.";
+        }
+        return "Gestión de usuarios deshabilitada: " + getPrimaryUnavailableReason();
+    }
+
+    public synchronized void setConnected(boolean connected) {
+        this.connected = connected;
+        if (!connected && (this.lastConnectionSyncError == null || this.lastConnectionSyncError.isBlank())) {
+            this.lastConnectionSyncError = "Desconectado del clúster.";
+        } else if (connected) {
+            this.lastConnectionSyncError = null;
+        }
+        notifyClusterChanged();
+    }
+
+    public synchronized void disconnectFromCluster() {
+        this.connected = false;
+        this.lastConnectionSyncError = "No hay conexión activa con el clúster.";
+        notifyClusterChanged();
     }
 
     private static boolean isHealthyLeaderState(ServerNodeInfo node) {
@@ -5981,6 +6043,6 @@ public class JettraStorePlugin {
     }
 
     public boolean isConnected() {
-        return connected;
+        return isClusterConnected();
     }
 }
