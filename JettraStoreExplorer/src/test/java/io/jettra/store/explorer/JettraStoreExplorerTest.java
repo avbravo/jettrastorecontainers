@@ -4485,4 +4485,76 @@ public class JettraStoreExplorerTest {
                         }
                 }
         }
+
+        @Test
+        @DisplayName("RF-81: Botón cluster-state.config muestra ProgressBar asíncrono, previene duplicados y restaura estado en éxito o error")
+        public void testClusterConfigProgressBarAndAsyncHandlingRf81() throws Exception {
+                ensureSharedServer();
+                HttpResponse<String> clusterPage = get("/cluster");
+                JettraAssert.assertEquals(200, clusterPage.statusCode(), "GET /cluster debe responder HTTP 200");
+                String html = clusterPage.body();
+
+                // 1. Estado inicial: ProgressBar oculto y alerta oculta
+                JettraAssert.assertTrue(html.contains("id=\"jettra-operation-progress-overlay\"")
+                                && html.contains("data-progress-active=\"false\"")
+                                && html.contains("role=\"progressbar\""),
+                                "El ProgressBar debe existir oculto inicialmente (data-progress-active=false)");
+                JettraAssert.assertTrue(html.contains("id=\"jettra-cluster-config-alert\"")
+                                && html.contains("display:none;"),
+                                "La alerta global de cluster-state.config debe iniciar oculta");
+
+                // 2. Botones cluster-state.config en topbar y sidebar listos (no deshabilitados) y vinculados a handler async
+                int topCfgIdx = html.indexOf("id=\"topbar-cluster-config-btn\"");
+                int sideCfgIdx = html.indexOf("id=\"sidebar-cluster-config-btn\"");
+                JettraAssert.assertTrue(topCfgIdx > 0 && sideCfgIdx > 0,
+                                "Deben renderizarse #topbar-cluster-config-btn y #sidebar-cluster-config-btn");
+                String topCfgTag = html.substring(html.lastIndexOf("<a", topCfgIdx), html.indexOf("</a>", topCfgIdx) + 4);
+                String sideCfgTag = html.substring(html.lastIndexOf("<a", sideCfgIdx), html.indexOf("</a>", sideCfgIdx) + 4);
+                JettraAssert.assertTrue(topCfgTag.contains("data-cluster-config-action=\"true\"")
+                                && topCfgTag.contains("handleClusterConfigAction")
+                                && topCfgTag.contains("href=\"/cluster-config\"")
+                                && !topCfgTag.contains("disabled=\"disabled\""),
+                                "El botón topbar cluster-state.config debe iniciar habilitado y conectado al handler async: " + topCfgTag);
+                JettraAssert.assertTrue(sideCfgTag.contains("data-cluster-config-action=\"true\"")
+                                && sideCfgTag.contains("handleClusterConfigAction")
+                                && !sideCfgTag.contains("disabled=\"disabled\""),
+                                "El botón sidebar cluster-state.config debe iniciar habilitado y conectado al handler async: " + sideCfgTag);
+
+                // 3. Controlador JS: activación inmediata, bloqueo por concurrencia, timeout con AbortController y limpieza en finally
+                JettraAssert.assertTrue(html.contains("window.__jettraClusterConfigInFlight")
+                                && html.contains("window.setClusterConfigActionBusy(true)")
+                                && html.contains("window.showJettraProgressBar(")
+                                && html.contains("new AbortController()")
+                                && html.contains("window.hideJettraProgressBar()")
+                                && html.contains("window.setClusterConfigActionBusy(false)")
+                                && html.contains("window.showClusterConfigAlert("),
+                                "La vista debe incluir la lógica Vanilla JS completa de ProgressBar, bloqueo de duplicados, AbortController y finally");
+
+                // 4. Respuesta exitosa de consulta/recarga y renderizado interno de botones en /cluster-config
+                HttpResponse<String> reloadRes = get("/cluster-config?action=reload");
+                JettraAssert.assertEquals(200, reloadRes.statusCode(), "GET /cluster-config?action=reload debe responder HTTP 200");
+                JettraAssert.assertTrue(reloadRes.body().contains("id=\"fluxContentSurface\"")
+                                && reloadRes.body().contains("id=\"btnReloadClusterConfig\"")
+                                && reloadRes.body().contains("id=\"btnSaveClusterConfig\"")
+                                && reloadRes.body().contains("id=\"btnSyncClusterConfig\"")
+                                && reloadRes.body().contains("data-cluster-config-action=\"true\""),
+                                "/cluster-config debe exponer los botones de acción marcados con data-cluster-config-action=true");
+
+                // 5. Simulación de fallo de servidor/autorización (HTTP 403 con usuario no-admin) -> debe devolver error controlado sin colgar UI
+                JettraStorePlugin plugin = JettraStorePlugin.getInstance();
+                String nonAdmin = "rf81_dev_user";
+                plugin.deleteUser(nonAdmin);
+                try {
+                        plugin.saveOrUpdateUser(new JettraUser(nonAdmin, "dev123", "Dev", JettraUser.GlobalRole.DEVELOPER));
+                        String devCookie = loginAndGetSessionCookie(sharedPort, nonAdmin, "dev123");
+                        HttpResponse<String> errPost = postForm("/cluster-config", "action=sync_cluster_config&clusterConfigContent=", devCookie);
+                        JettraAssert.assertEquals(403, errPost.statusCode(),
+                                        "Usuario sin rol ADMIN debe recibir HTTP 403 manejable por catch/finally del ProgressBar");
+                        JettraAssert.assertTrue(errPost.body().contains("Acceso denegado")
+                                        || errPost.body().contains("Acceso Restringido"),
+                                        "Debe reportar mensaje claro ante error HTTP");
+                } finally {
+                        plugin.deleteUser(nonAdmin);
+                }
+        }
 }

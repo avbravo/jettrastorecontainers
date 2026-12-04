@@ -96,7 +96,15 @@ public class ClusterConfigFluxView extends FluxView {
                         : "background: rgba(239,68,68,0.2); border: 1px solid #ef4444; color: #f87171;")));
 
         Link reloadLink = Link.of("/cluster-config?action=reload", "🔄 Recargar desde PRIMARY");
-        reloadLink.modifier(new Modifier().cssClass("app-btn-secondary").style("font-size: 0.8rem;"));
+        reloadLink.id("btnReloadClusterConfig");
+        reloadLink.modifier(new Modifier()
+                .cssClass("app-btn-secondary js-cluster-config-btn")
+                .attribute("data-cluster-config-action", "true")
+                .attribute("data-href", "/cluster-config?action=reload")
+                .attribute("data-progress-title", "⏳ Recargando cluster-state.config...")
+                .attribute("data-progress-detail", "Consultando cluster-state.config vigente desde el nodo PRIMARY...")
+                .attribute("onclick", "if(window.handleClusterConfigAction){return window.handleClusterConfigAction(event,this);}")
+                .style("font-size: 0.8rem;"));
 
         Row metaRow = Row.of(sourceBadge, integrityBadge, reloadLink);
         metaRow.modifier(new Modifier().style("display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; margin-bottom: 1rem;"));
@@ -130,7 +138,8 @@ public class ClusterConfigFluxView extends FluxView {
         Button saveBtn = Button.of("💾 Guardar y Replicar cluster-state.config");
         saveBtn.id("btnSaveClusterConfig");
         saveBtn.modifier(new Modifier()
-                .cssClass("app-btn-primary")
+                .cssClass("app-btn-primary js-cluster-config-btn")
+                .attribute("data-cluster-config-action", "true")
                 .attribute("type", "submit")
                 .attribute("name", "action")
                 .attribute("value", "save_config")
@@ -139,7 +148,8 @@ public class ClusterConfigFluxView extends FluxView {
         Button syncBtn = Button.of("🔄 SINCRONIZAR TODOS LOS NODOS");
         syncBtn.id("btnSyncClusterConfig");
         syncBtn.modifier(new Modifier()
-                .cssClass("app-btn-primary")
+                .cssClass("app-btn-primary js-cluster-config-btn")
+                .attribute("data-cluster-config-action", "true")
                 .attribute("type", "submit")
                 .attribute("name", "action")
                 .attribute("value", "sync_cluster_config")

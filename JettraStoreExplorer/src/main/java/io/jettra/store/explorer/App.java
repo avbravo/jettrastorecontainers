@@ -736,8 +736,11 @@ public class App {
         String msg = req.getQueryParam("msg");
         String action = req.getQueryParam("action");
         String flash = msg;
-        if ("reload".equalsIgnoreCase(action) && (flash == null || flash.isBlank())) {
-            flash = "Archivo cluster-state.config recargado desde el nodo PRIMARY.";
+        if ("reload".equalsIgnoreCase(action)) {
+            JettraStorePlugin.getInstance().refreshAllNodeStatuses(true);
+            if (flash == null || flash.isBlank()) {
+                flash = "Archivo cluster-state.config recargado desde el nodo PRIMARY.";
+            }
         }
         Widget content = new ClusterConfigFluxView(isAdmin, flash, List.of(), null);
         renderTemplate(resp, server, getLoggedUser(req), "Estado del Clúster (cluster-state.config)", "cluster-config",

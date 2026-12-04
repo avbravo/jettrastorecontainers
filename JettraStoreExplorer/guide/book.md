@@ -945,6 +945,19 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
    - Si se pierde la conexión o deja de haber un nodo `PRIMARY` activo mientras `/users` está abierto, `applyTopbarClusterData(...)` muestra la alerta `#users-live-unavailable-banner` y deshabilita los controles de mutación en curso (`[data-users-mutation="true"]`, formularios de `/users`).
    - En servidor, `App.handleUsersGet`, `App.handleUsersPost` (`save_user`, `update_user`, `delete_user`) y las mutaciones de permisos de usuarios en `/databases` (`add_db_user`, `remove_db_user`) validan `plugin.canManageUsers()`, bloquean la edición/mutación y redirigen con `?msg=primary_required` mostrando `#users-blocked-banner` sin alterar el catálogo de usuarios.
 
+---
+
+## Indicador de Progreso (`ProgressBar`) al Presionar el Botón `cluster-state.config` (RF-81)
+
+1. **Activación inmediata del ProgressBar y ejecución asíncrona:**
+   - Al hacer clic en el botón **`cluster-state.config`** de la barra superior (`#topbar-cluster-config-btn`), el acceso del menú lateral (`#sidebar-cluster-config-btn`) o los botones internos de `/cluster-config` (`#btnReloadClusterConfig`, `#btnSaveClusterConfig`, `#btnSyncClusterConfig` marcados con `data-cluster-config-action="true"`), `StoreExplorerFluxTemplateView` invoca `window.handleClusterConfigAction(...)` / `window.runClusterConfigAsyncRequest(...)` mostrando de inmediato el overlay indeterminado `#jettra-operation-progress-overlay` (`role="progressbar"`, `data-progress-active="true"`, `.is-visible`).
+   - La petición se ejecuta de forma asíncrona con `fetch` nativo y `AbortController` contra el servidor HTTP con Virtual Threads (`App.handleClusterConfigGet` / `App.handleClusterConfigPost`).
+2. **Prevención de duplicados y estado ocupado:**
+   - Mientras la operación está en progreso (`window.__jettraClusterConfigInFlight === true`), `setClusterConfigActionBusy(true)` aplica la clase `.is-loading` y establece `disabled="disabled"`, `aria-disabled="true"` y `aria-busy="true"` sobre todos los controles `[data-cluster-config-action="true"]`, evitando disparos concurrentes.
+3. **Finalización determinista (éxito, error y timeout):**
+   - En el bloque `finally` de `runClusterConfigAsyncRequest(...)`, el `ProgressBar` se oculta siempre (`window.hideJettraProgressBar()`, `data-progress-active="false"`), se restauran los botones (`setClusterConfigActionBusy(false)`) y se actualiza `#jettra-cluster-config-alert` con el mensaje de confirmación o el detalle del error / timeout (`AbortError`).
+
+
 
 
 

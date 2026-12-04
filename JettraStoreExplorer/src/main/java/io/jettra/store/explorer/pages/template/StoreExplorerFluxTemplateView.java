@@ -312,7 +312,8 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         adminLinks.add(createUsersDependentNavLink("/users", "👥 Seguridad y Roles de Usuario", isActive("users", "security"),
                 canManageUsers, usersReason));
         if (isAdmin) {
-            adminLinks.add(createNavLink("/cluster-config", "📄 Estado Clúster (cluster-state.config)", isActive("cluster-config")));
+            adminLinks.add(createClusterConfigActionLink("sidebar-cluster-config-btn", "/cluster-config",
+                    "📄 Estado Clúster (cluster-state.config)", "nav-link", isActive("cluster-config")));
         }
         adminLinks.add(createClusterDependentNavLink("/backups", "💾 Copias de Respaldo y Snapshots", isActive("backups"), clusterHasOnlineNodes));
         adminLinks.add(createExternalNavLink("/swagger-ui", "📄 OpenAPI / Swagger UI"));
@@ -374,7 +375,8 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         tabWidgets.add(createUsersDependentTabLink("/users", "👥 Usuarios", isActive("users"),
                 canManageUsers, usersReason));
         if (isAdminTab) {
-            tabWidgets.add(createTabLink("/cluster-config", "📄 cluster-state.config", isActive("cluster-config")));
+            tabWidgets.add(createClusterConfigActionLink("topbar-cluster-config-btn", "/cluster-config",
+                    "📄 cluster-state.config", "tab-pill", isActive("cluster-config")));
         }
         tabWidgets.add(createClusterDependentTabLink("/backups", "💾 Backups", isActive("backups"), clusterHasOnlineNodes));
         Div tabs = Div.of(tabWidgets.toArray(new Widget[0]));
@@ -395,11 +397,18 @@ public class StoreExplorerFluxTemplateView extends FluxView {
             innerContent = Div.of();
         }
 
+        Div globalAlert = Div.of();
+        globalAlert.id("jettra-cluster-config-alert");
+        globalAlert.modifier(new Modifier()
+                .attribute("id", "jettra-cluster-config-alert")
+                .attribute("role", "alert")
+                .style("display:none; padding: 0.75rem 1rem; border-radius: 8px; margin-bottom: 1rem; font-weight: 600; font-size: 0.88rem;"));
+
         Div contentSurface = Div.of(innerContent);
         contentSurface.id("fluxContentSurface");
         contentSurface.modifier(new Modifier().cssClass("ui-card flux-content-surface"));
 
-        Div center = Div.of(toolbar, contentSurface);
+        Div center = Div.of(toolbar, globalAlert, contentSurface);
         center.modifier(new Modifier().cssClass("ui-layout-center flux-layout-center"));
         return center;
     }
@@ -540,6 +549,21 @@ public class StoreExplorerFluxTemplateView extends FluxView {
         Link link = Link.of(href, label);
         String classes = active ? "nav-link active" : "nav-link";
         link.modifier(new Modifier().cssClass(classes));
+        return link;
+    }
+
+    private Link createClusterConfigActionLink(String id, String href, String label, String baseClass, boolean active) {
+        Link link = Link.of(href, label);
+        link.id(id);
+        String classes = (active ? baseClass + " active" : baseClass) + " js-cluster-config-btn";
+        link.modifier(new Modifier()
+                .cssClass(classes)
+                .attribute("data-cluster-config-action", "true")
+                .attribute("data-href", href)
+                .attribute("data-base-label", label)
+                .attribute("data-progress-title", "⏳ Procesando cluster-state.config...")
+                .attribute("data-progress-detail", "Consultando y sincronizando cluster-state.config con el clúster activo. Por favor espere...")
+                .attribute("onclick", "if(window.handleClusterConfigAction){return window.handleClusterConfigAction(event,this);}"));
         return link;
     }
 
@@ -1400,6 +1424,12 @@ public class StoreExplorerFluxTemplateView extends FluxView {
               50% { left: 32%; width: 52%; }
               100% { left: 102%; }
             }
+            [data-cluster-config-action="true"].is-loading,
+            .js-cluster-config-btn.is-loading {
+              opacity: 0.55 !important;
+              pointer-events: none !important;
+              cursor: wait !important;
+            }
         """;
     }
 
@@ -1462,6 +1492,135 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 overlay.setAttribute('data-progress-active', 'false');
                 overlay.classList.remove('is-visible');
               }
+            };
+
+            window.__jettraClusterConfigInFlight = false;
+            window.setClusterConfigActionBusy = function(busy) {
+              document.querySelectorAll('[data-cluster-config-action="true"]').forEach(function(btn) {
+                if (busy) {
+                  btn.classList.add('is-loading');
+                  btn.setAttribute('disabled', 'disabled');
+                  btn.setAttribute('aria-disabled', 'true');
+                  btn.setAttribute('aria-busy', 'true');
+                } else {
+                  btn.classList.remove('is-loading');
+                  btn.removeAttribute('disabled');
+                  btn.removeAttribute('aria-disabled');
+                  btn.removeAttribute('aria-busy');
+                }
+              });
+            };
+            window.showClusterConfigAlert = function(msg, isError) {
+              const alertBox = document.getElementById('jettra-cluster-config-alert');
+              if (!alertBox) return;
+              if (!msg) {
+                alertBox.style.display = 'none';
+                alertBox.textContent = '';
+                return;
+              }
+              alertBox.style.display = 'block';
+              alertBox.style.background = isError ? 'rgba(239, 68, 68, 0.16)' : 'rgba(16, 185, 129, 0.16)';
+              alertBox.style.border = isError ? '1px solid #ef4444' : '1px solid #10b981';
+              alertBox.style.color = isError ? '#fca5a5' : '#6ee7b7';
+              alertBox.textContent = (isError ? '⚠️ ' : '✅ ') + msg;
+            };
+            window.runClusterConfigAsyncRequest = async function(targetUrl, fetchInit, title, detail, successMsg) {
+              if (window.__jettraClusterConfigInFlight) {
+                return false;
+              }
+              window.__jettraClusterConfigInFlight = true;
+              window.setClusterConfigActionBusy(true);
+              if (typeof window.showJettraProgressBar === 'function') {
+                window.showJettraProgressBar(
+                  title || '⏳ Procesando cluster-state.config...',
+                  detail || 'Consultando y sincronizando cluster-state.config con el clúster activo. Por favor espere...'
+                );
+              }
+              const timeoutMs = Number(window.JETTRA_CLUSTER_CONFIG_TIMEOUT_MS || 15000);
+              const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+              const timerId = controller ? setTimeout(function() { controller.abort(); }, timeoutMs) : null;
+              try {
+                const reqOpts = Object.assign({ cache: 'no-store', credentials: 'same-origin' }, fetchInit || {});
+                if (controller) reqOpts.signal = controller.signal;
+                const res = await fetch(targetUrl, reqOpts);
+                const htmlText = await res.text();
+                if (!res.ok) {
+                  throw new Error('Error HTTP ' + res.status + ' al procesar cluster-state.config.');
+                }
+                const parsed = new DOMParser().parseFromString(htmlText, 'text/html');
+                const nextSurface = parsed.getElementById('fluxContentSurface');
+                const curSurface = document.getElementById('fluxContentSurface');
+                if (nextSurface && curSurface) {
+                  curSurface.innerHTML = nextSurface.innerHTML;
+                }
+                if (window.history && typeof window.history.pushState === 'function' && reqOpts.method !== 'POST') {
+                  window.history.pushState(null, '', targetUrl);
+                }
+                document.querySelectorAll('.tab-pill, .nav-link').forEach(function(el) {
+                  if (el.getAttribute('data-cluster-config-action') === 'true'
+                      && (el.id === 'topbar-cluster-config-btn' || el.id === 'sidebar-cluster-config-btn')) {
+                    el.classList.add('active');
+                  } else if (el.classList.contains('active') && !el.closest('#fluxContentSurface')) {
+                    el.classList.remove('active');
+                  }
+                });
+                if (typeof window.bindClusterConfigForm === 'function') {
+                  window.bindClusterConfigForm();
+                }
+                window.showClusterConfigAlert(successMsg || 'cluster-state.config cargado y sincronizado correctamente.', false);
+                return true;
+              } catch (err) {
+                const isTimeout = err && err.name === 'AbortError';
+                const reason = isTimeout
+                  ? 'Tiempo de espera agotado (' + timeoutMs + ' ms) al consultar cluster-state.config en el clúster.'
+                  : (err && err.message ? err.message : 'Error de comunicación con el clúster al procesar cluster-state.config.');
+                window.showClusterConfigAlert(reason, true);
+                return false;
+              } finally {
+                if (timerId) clearTimeout(timerId);
+                if (typeof window.hideJettraProgressBar === 'function') {
+                  window.hideJettraProgressBar();
+                }
+                window.setClusterConfigActionBusy(false);
+                window.__jettraClusterConfigInFlight = false;
+              }
+            };
+            window.handleClusterConfigAction = function(event, triggerEl) {
+              if (event) event.preventDefault();
+              if (!triggerEl || window.__jettraClusterConfigInFlight || triggerEl.getAttribute('aria-busy') === 'true') {
+                return false;
+              }
+              const targetUrl = triggerEl.getAttribute('data-href') || triggerEl.getAttribute('href') || '/cluster-config';
+              const title = triggerEl.getAttribute('data-progress-title') || '⏳ Procesando cluster-state.config...';
+              const detail = triggerEl.getAttribute('data-progress-detail') || 'Consultando cluster-state.config desde el nodo PRIMARY...';
+              window.runClusterConfigAsyncRequest(targetUrl, { method: 'GET' }, title, detail,
+                'cluster-state.config actualizado correctamente.');
+              return false;
+            };
+            window.bindClusterConfigForm = function() {
+              const cfgForm = document.getElementById('clusterConfigForm');
+              if (!cfgForm || cfgForm.dataset.asyncBound === '1') return;
+              cfgForm.dataset.asyncBound = '1';
+              cfgForm.addEventListener('submit', function(ev) {
+                ev.preventDefault();
+                if (window.__jettraClusterConfigInFlight) return false;
+                const submitter = ev.submitter || document.getElementById('btnSaveClusterConfig');
+                const actionVal = submitter && submitter.value ? submitter.value : 'save_config';
+                const editor = document.getElementById('clusterConfigEditor');
+                const body = new URLSearchParams();
+                body.set('action', actionVal);
+                body.set('clusterConfigContent', editor ? editor.value : '');
+                const isSync = actionVal === 'sync_cluster_config';
+                window.runClusterConfigAsyncRequest('/cluster-config', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                  body: body.toString()
+                },
+                isSync ? '⏳ Sincronizando cluster-state.config...' : '⏳ Guardando cluster-state.config...',
+                isSync ? 'Replicando cluster-state.config hacia todos los nodos del clúster...' : 'Validando integridad y replicando cluster-state.config al nodo PRIMARY...',
+                isSync ? 'Sincronización de cluster-state.config completada.' : 'Archivo cluster-state.config guardado y replicado.');
+                return false;
+              });
             };
 
             window.addEventListener('pageshow', function() {
@@ -1793,10 +1952,12 @@ public class StoreExplorerFluxTemplateView extends FluxView {
                 document.addEventListener('DOMContentLoaded', function() {
                   initThemedSelects();
                   initResponsiveDatatables();
+                  if (typeof window.bindClusterConfigForm === 'function') window.bindClusterConfigForm();
                 });
               } else {
                 initThemedSelects();
                 initResponsiveDatatables();
+                if (typeof window.bindClusterConfigForm === 'function') window.bindClusterConfigForm();
               }
 
               const globalConnSwitcher = document.getElementById('global-connection-switcher');
