@@ -3,6 +3,13 @@
   "name" : "node-02",
   "role" : "SECONDARY",
   "host" : "127.0.0.1",
-  "port" : 41359,
+  "port" : 50002,
+  "heapMaxMb" : 2048
+}, {
+  "id" : "node-03",
+  "name" : "node-03",
+  "role" : "SECONDARY",
+  "host" : "127.0.0.1",
+  "port" : 50003,
   "heapMaxMb" : 2048
 } ]

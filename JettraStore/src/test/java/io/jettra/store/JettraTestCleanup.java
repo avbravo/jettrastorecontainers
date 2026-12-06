@@ -31,11 +31,12 @@ public final class JettraTestCleanup {
             deleteRecursively(p);
         }
 
-        // 2. Eliminar bases de datos de test en storage path configurado
+        // 2. Eliminar bases de datos de test en storage path configurado (sin invocar JettraStoreConfig.load()
+        //    para evitar crear cluster-state.config basura en directorios de producción durante limpieza)
         try {
-            JettraStoreConfig cfg = JettraStoreConfig.load();
-            if (cfg != null && cfg.getStoragePath() != null) {
-                cleanTestDatabases(Path.of(cfg.getStoragePath()));
+            Path resolvedStorage = io.jettra.store.core.JettraConfigValidator.resolveStoragePathDirPath(null);
+            if (resolvedStorage != null && Files.exists(resolvedStorage)) {
+                cleanTestDatabases(resolvedStorage);
             }
         } catch (Exception ignored) {}
 

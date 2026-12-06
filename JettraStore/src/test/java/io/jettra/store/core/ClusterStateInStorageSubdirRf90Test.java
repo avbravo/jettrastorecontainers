@@ -377,4 +377,225 @@ public class ClusterStateInStorageSubdirRf90Test {
         assertFalse(dockerfile.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state"),
                 "Dockerfile no debe forzar ENV JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state");
     }
+
+    @Test
+    @DisplayName("cluster-state.config solo se transmite al conectar, editar o remover nodos (nunca en latidos ni envíos sin cambios)")
+    public void testPrimaryAndSecondaryReceiveClusterStateConfigViaSync() throws Exception {
+        String prevMp = System.getProperty("microprofile.config.file");
+        String prevCfg = System.getProperty("cluster.config.path");
+        String prevStorage = System.getProperty("jettra.storage.path");
+        String prevStateDir = System.getProperty("jettra.cluster_state_config_dir");
+
+        Path root = Files.createTempDirectory("jettra_cluster_state_delivery_");
+        int g1 = freePort(), r1 = freePort();
+        int g2 = freePort(), r2 = freePort();
+        int g3 = freePort(), r3 = freePort();
+
+        JettraStoreServer srv1 = null;
+        JettraStoreServer srv2 = null;
+        try {
+            System.clearProperty("cluster.config.path");
+            System.clearProperty("jettra.storage.path");
+            System.clearProperty("jettra.cluster_state_config_dir");
+
+            Path storage1 = root.resolve("node1-storage");
+            Path storage2 = root.resolve("node2-storage");
+            Path stateFile1 = storage1.resolve("jettra-cluster").resolve("state").resolve("cluster-state.config");
+            Path stateFile2 = storage2.resolve("jettra-cluster").resolve("state").resolve("cluster-state.config");
+
+            Path mp1 = writeMicroProfileWithoutStateDir(root.resolve("mp1"), "node-01", "PRIMARY", g1, r1, storage1);
+            Path mp2 = writeMicroProfileWithoutStateDir(root.resolve("mp2"), "node-02", "SECONDARY", g2, r2, storage2);
+
+            System.setProperty("microprofile.config.file", mp1.toString());
+            srv1 = new JettraStoreServer(JettraStoreConfig.load());
+            srv1.start();
+
+            System.setProperty("microprofile.config.file", mp2.toString());
+            srv2 = new JettraStoreServer(JettraStoreConfig.load());
+            srv2.start();
+            assertTrue(srv2.getConfig().isStandbyMode(), "node-02 debe iniciar en STANDBY sin cluster-state.config");
+
+            // 1. Al conectar/añadir node-02 -> PRIMARY y SECONDARY reciben cluster-state.config
+            List<JettraConfigValidator.ClusterNodeInfo> twoNodes = List.of(
+                new JettraConfigValidator.ClusterNodeInfo("node-01", "PRIMARY", "127.0.0.1", g1, r1, ""),
+                new JettraConfigValidator.ClusterNodeInfo("node-02", "SECONDARY", "127.0.0.1", g2, r2, "")
+            );
+            byte[] twoNodesBytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
+                twoNodes, Map.of("node-01", "RUNNING", "node-02", "RUNNING"), null, 1L, "jettra-driver-admin");
+
+            var syncFrame1 = io.jettra.store.cluster.JettraRaftFrame.syncClusterConfig(1L, "jettra-driver-admin", twoNodesBytes);
+            try (java.net.Socket s = new java.net.Socket("127.0.0.1", g1);
+                 var bos = new java.io.BufferedOutputStream(s.getOutputStream(), 8192);
+                 var bis = new java.io.BufferedInputStream(s.getInputStream(), 8192)) {
+                io.jettra.store.cluster.JettraClusterProtocol.writeFrame(bos, syncFrame1);
+                var resp = io.jettra.store.cluster.JettraClusterProtocol.readFrame(bis);
+                assertNotNull(resp);
+                assertEquals(io.jettra.store.cluster.JettraRaftFrame.TYPE_ACK, resp.frameType());
+            }
+
+            assertTrue(waitUntil(3000, () -> Files.exists(stateFile1)
+                && JettraConfigValidator.parseExplicitClusterNodes(readPropsQuietly(stateFile1)).size() == 2),
+                "PRIMARY debe persistir cluster-state.config con los 2 nodos");
+            assertTrue(waitUntil(3000, () -> Files.exists(stateFile2)
+                && JettraConfigValidator.parseExplicitClusterNodes(readPropsQuietly(stateFile2)).size() == 2),
+                "SECONDARY debe recibir y persistir cluster-state.config desde PRIMARY");
+            assertFalse(srv2.getConfig().isStandbyMode(), "SECONDARY debe salir de STANDBY tras recibir cluster-state.config");
+
+            // Esperar a que termine la primera detección de peerRecoveryListener
+            Thread.sleep(350);
+            long syncCountBaseline = srv2.getTransportServer().getClusterConfigSyncReceivedCount();
+
+            // 2. Durante latidos en estado estable (sin conectar/remover/editar) y al enviar datos idénticos (no-op),
+            //    NO debe retransmitirse cluster-state.config hacia SECONDARY.
+            Thread.sleep(500);
+            try (java.net.Socket s = new java.net.Socket("127.0.0.1", g1);
+                 var bos = new java.io.BufferedOutputStream(s.getOutputStream(), 8192);
+                 var bis = new java.io.BufferedInputStream(s.getInputStream(), 8192)) {
+                io.jettra.store.cluster.JettraClusterProtocol.writeFrame(bos, syncFrame1);
+                var resp = io.jettra.store.cluster.JettraClusterProtocol.readFrame(bis);
+                assertNotNull(resp);
+                assertEquals(io.jettra.store.cluster.JettraRaftFrame.TYPE_ACK, resp.frameType());
+            }
+            Thread.sleep(200);
+            assertEquals(syncCountBaseline, srv2.getTransportServer().getClusterConfigSyncReceivedCount(),
+                "No debe transmitirse cluster-state.config en latidos ni cuando no hay cambios de topología");
+
+            // 3. Al editar/añadir datos del clúster desde cliente externo (Explorer/Shell/Driver) ->
+            //    PRIMARY se actualiza primero, emite evento NODE_ADDED y replica a SECONDARY.
+            List<io.jettra.store.cluster.ClusterLiveEvent> capturedEvents = new java.util.concurrent.CopyOnWriteArrayList<>();
+            java.util.function.Consumer<io.jettra.store.cluster.ClusterLiveEvent> evtListener = capturedEvents::add;
+            io.jettra.store.cluster.JettraClusterEventBus.getInstance().subscribe(evtListener);
+            try {
+                List<JettraConfigValidator.ClusterNodeInfo> threeNodes = List.of(
+                    new JettraConfigValidator.ClusterNodeInfo("node-01", "PRIMARY", "127.0.0.1", g1, r1, ""),
+                    new JettraConfigValidator.ClusterNodeInfo("node-02", "SECONDARY", "127.0.0.1", g2, r2, ""),
+                    new JettraConfigValidator.ClusterNodeInfo("node-03", "SECONDARY", "127.0.0.1", g3, r3, "")
+                );
+                byte[] threeNodesBytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
+                    threeNodes, Map.of("node-01", "RUNNING", "node-02", "RUNNING", "node-03", "STOPPED"), null, 1L, "jettra-explorer-config");
+                var syncFrame3 = io.jettra.store.cluster.JettraRaftFrame.syncClusterConfig(1L, "jettra-explorer-config", threeNodesBytes);
+                try (java.net.Socket s = new java.net.Socket("127.0.0.1", g2);
+                     var bos = new java.io.BufferedOutputStream(s.getOutputStream(), 8192);
+                     var bis = new java.io.BufferedInputStream(s.getInputStream(), 8192)) {
+                    io.jettra.store.cluster.JettraClusterProtocol.writeFrame(bos, syncFrame3);
+                    var resp = io.jettra.store.cluster.JettraClusterProtocol.readFrame(bis);
+                    assertNotNull(resp);
+                    assertEquals(io.jettra.store.cluster.JettraRaftFrame.TYPE_ACK, resp.frameType());
+                }
+                assertTrue(waitUntil(3000, () ->
+                    JettraConfigValidator.parseExplicitClusterNodes(readPropsQuietly(stateFile1)).size() == 3),
+                    "PRIMARY debe recibir y persistir cluster-state.config al añadir node-03");
+                assertTrue(waitUntil(3000, () ->
+                    JettraConfigValidator.parseExplicitClusterNodes(readPropsQuietly(stateFile2)).size() == 3),
+                    "SECONDARY debe recibir cluster-state.config actualizado al añadir node-03");
+                assertTrue(capturedEvents.stream().anyMatch(e ->
+                    io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_ADDED.equals(e.type())
+                    && "node-03".equalsIgnoreCase(e.sourceNodeId())),
+                    "Debe emitirse evento NODE_ADDED para node-03");
+
+                // 3b. Editar información de node-03 (nuevo puerto REST) desde cliente externo (Shell/Driver) ->
+                //     PRIMARY se actualiza primero, emite NODE_EDITED y replica a SECONDARY.
+                int editedRest3 = freePort();
+                List<JettraConfigValidator.ClusterNodeInfo> editedThreeNodes = List.of(
+                    new JettraConfigValidator.ClusterNodeInfo("node-01", "PRIMARY", "127.0.0.1", g1, r1, ""),
+                    new JettraConfigValidator.ClusterNodeInfo("node-02", "SECONDARY", "127.0.0.1", g2, r2, ""),
+                    new JettraConfigValidator.ClusterNodeInfo("node-03", "SECONDARY", "127.0.0.1", g3, editedRest3, "")
+                );
+                byte[] editedBytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
+                    editedThreeNodes, Map.of("node-01", "RUNNING", "node-02", "RUNNING", "node-03", "STOPPED"), null, 1L, "jettra-shell");
+                var editFrame = io.jettra.store.cluster.JettraRaftFrame.syncClusterConfig(1L, "jettra-shell", editedBytes);
+                try (java.net.Socket s = new java.net.Socket("127.0.0.1", g1);
+                     var bos = new java.io.BufferedOutputStream(s.getOutputStream(), 8192);
+                     var bis = new java.io.BufferedInputStream(s.getInputStream(), 8192)) {
+                    io.jettra.store.cluster.JettraClusterProtocol.writeFrame(bos, editFrame);
+                    var resp = io.jettra.store.cluster.JettraClusterProtocol.readFrame(bis);
+                    assertNotNull(resp);
+                    assertEquals(io.jettra.store.cluster.JettraRaftFrame.TYPE_ACK, resp.frameType());
+                }
+                assertTrue(waitUntil(3000, () -> {
+                    var n3On2 = JettraConfigValidator.findNodeInCluster(
+                        JettraConfigValidator.parseExplicitClusterNodes(readPropsQuietly(stateFile2)), "node-03");
+                    return n3On2 != null && n3On2.restPort() == editedRest3;
+                }), "SECONDARY debe recibir el puerto REST editado de node-03 desde PRIMARY");
+                assertTrue(capturedEvents.stream().anyMatch(e ->
+                    io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_EDITED.equals(e.type())
+                    && "node-03".equalsIgnoreCase(e.sourceNodeId())),
+                    "Debe emitirse evento NODE_EDITED para node-03");
+
+                // 4. Al remover un nodo (node-03) -> PRIMARY actualiza primero, emite NODE_REMOVED y replica a SECONDARY
+                final JettraStoreServer finalSrv2 = srv2;
+                long beforeRemoveCount = finalSrv2.getTransportServer().getClusterConfigSyncReceivedCount();
+                srv1.removeClusterNode("node-03");
+                assertTrue(waitUntil(3000, () ->
+                    JettraConfigValidator.parseExplicitClusterNodes(readPropsQuietly(stateFile2)).size() == 2
+                    && finalSrv2.getTransportServer().getClusterConfigSyncReceivedCount() > beforeRemoveCount),
+                    "SECONDARY debe recibir cluster-state.config actualizado al remover un nodo");
+                assertTrue(capturedEvents.stream().anyMatch(e ->
+                    io.jettra.store.cluster.ClusterLiveEvent.TYPE_NODE_REMOVED.equals(e.type())
+                    && "node-03".equalsIgnoreCase(e.sourceNodeId())),
+                    "Debe emitirse evento NODE_REMOVED para node-03");
+            } finally {
+                io.jettra.store.cluster.JettraClusterEventBus.getInstance().unsubscribe(evtListener);
+            }
+        } finally {
+            if (srv2 != null) try { srv2.stop(); } catch (Exception ignored) {}
+            if (srv1 != null) try { srv1.stop(); } catch (Exception ignored) {}
+            restoreProp("microprofile.config.file", prevMp);
+            restoreProp("cluster.config.path", prevCfg);
+            restoreProp("jettra.storage.path", prevStorage);
+            restoreProp("jettra.cluster_state_config_dir", prevStateDir);
+            JettraTestCleanup.deleteRecursively(root);
+        }
+    }
+
+    @Test
+    @DisplayName("Garantía de PRIMARY activo: nunca permite un PRIMARY STOPPED con nodos SECONDARY RUNNING en cluster-state.config")
+    public void testAlwaysGuaranteesActiveRunningPrimaryInClusterState() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_active_primary_invariant_");
+        try {
+            Path stateFile = tmp.resolve("cluster-state.config");
+            List<JettraConfigValidator.ClusterNodeInfo> nodes = List.of(
+                new JettraConfigValidator.ClusterNodeInfo("node-01", "PRIMARY", "127.0.0.1", 50001, 60001, ""),
+                new JettraConfigValidator.ClusterNodeInfo("node-02", "SECONDARY", "127.0.0.1", 50002, 60002, ""),
+                new JettraConfigValidator.ClusterNodeInfo("node-03", "SECONDARY", "127.0.0.1", 50003, 60003, "")
+            );
+
+            // Caso 1: Se construye un estado donde PRIMARY está STOPPED y SECONDARYs están RUNNING
+            byte[] bytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
+                nodes,
+                Map.of("node-01", "STOPPED", "node-02", "RUNNING", "node-03", "RUNNING"),
+                null, 2L, "test");
+            JettraConfigValidator.writeClusterConfigAtomically(stateFile, bytes);
+
+            Properties p = JettraConfigValidator.loadProperties(stateFile);
+            List<JettraConfigValidator.ClusterNodeInfo> parsed = JettraConfigValidator.parseExplicitClusterNodes(p);
+            Map<String, String> st = JettraConfigValidator.parseClusterNodeStatuses(p);
+
+            var n1 = JettraConfigValidator.findNodeInCluster(parsed, "node-01");
+            var n2 = JettraConfigValidator.findNodeInCluster(parsed, "node-02");
+            var n3 = JettraConfigValidator.findNodeInCluster(parsed, "node-03");
+            assertNotNull(n1);
+            assertNotNull(n2);
+            assertNotNull(n3);
+            assertEquals("SECONDARY", n1.role(), "El PRIMARY detenido debe degradarse a SECONDARY");
+            assertEquals("STOPPED", st.get("node-01"));
+            assertEquals("PRIMARY", n2.role(), "Un SECONDARY RUNNING debe promoverse automáticamente a PRIMARY");
+            assertEquals("RUNNING", st.get("node-02"));
+            assertEquals("SECONDARY", n3.role());
+
+            // Caso 2: Detener el nuevo PRIMARY (node-02) vía updateNodeStatusInStateFile debe promover node-03
+            byte[] afterStopN2 = JettraConfigValidator.updateNodeStatusInStateFile(stateFile, "node-02", "STOPPED", "test");
+            assertNotNull(afterStopN2);
+            Properties p2 = JettraConfigValidator.loadProperties(stateFile);
+            List<JettraConfigValidator.ClusterNodeInfo> parsed2 = JettraConfigValidator.parseExplicitClusterNodes(p2);
+            Map<String, String> st2 = JettraConfigValidator.parseClusterNodeStatuses(p2);
+
+            assertEquals("SECONDARY", JettraConfigValidator.findNodeInCluster(parsed2, "node-02").role());
+            assertEquals("PRIMARY", JettraConfigValidator.findNodeInCluster(parsed2, "node-03").role(),
+                "node-03 debe asumir automáticamente el rol PRIMARY al detenerse node-02");
+            assertEquals("RUNNING", st2.get("node-03"));
+        } finally {
+            JettraTestCleanup.deleteRecursively(tmp);
+        }
+    }
 }

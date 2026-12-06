@@ -24,6 +24,9 @@ public record ClusterLiveEvent(
     public static final String TYPE_NODE_ONLINE       = "NODE_ONLINE";
     public static final String TYPE_NODE_OFFLINE      = "NODE_OFFLINE";
     public static final String TYPE_NODE_STOPPED      = "NODE_STOPPED";
+    public static final String TYPE_NODE_ADDED        = "NODE_ADDED";
+    public static final String TYPE_NODE_REMOVED      = "NODE_REMOVED";
+    public static final String TYPE_NODE_EDITED       = "NODE_EDITED";
     public static final String TYPE_LEADER_ELECTION   = "LEADER_ELECTION";
     public static final String TYPE_LEADER_PROMOTED   = "LEADER_PROMOTED";
     public static final String TYPE_DATABASE_CREATED  = "DATABASE_CREATED";

@@ -41,6 +41,8 @@ public abstract class JettraStoreBaseTest {
 
     @AfterEach
     public void cleanUpAfterEach() {
+        JettraStoreServer.stopAllActiveServers();
+        JettraClusterTransportServer.stopAllActiveTransports();
         JettraTestCleanup.cleanUpNode1AndTestDatabases();
     }
 }

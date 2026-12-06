@@ -324,7 +324,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             base.setProperty("cluster.name", sanitizeConnectionDirName(connectionId));
             byte[] initialBytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
                     seedNodes, statuses, base, 1L, "jettra-shell-init");
-            JettraConfigValidator.writeClusterConfigAtomically(stateFile, initialBytes);
+            JettraConfigValidator.writeClusterConfigAtomically(stateFile, initialBytes, false);
         } catch (Exception ignored) {
         }
         return stateFile;
@@ -409,7 +409,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             }
             Path connStateFile = getActiveConnectionClusterStateFile();
             if (connStateFile != null) {
-                JettraConfigValidator.writeClusterConfigAtomically(connStateFile, cfgBytes);
+                JettraConfigValidator.writeClusterConfigAtomically(connStateFile, cfgBytes, false);
             }
             Properties props = new Properties();
             try (var bais = new java.io.ByteArrayInputStream(cfgBytes)) {
@@ -421,8 +421,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 parsed = JettraConfigValidator.parseClusterNodes(props);
             }
             Map<String, String> statuses = JettraConfigValidator.parseClusterNodeStatuses(props);
-            String sig = computeClusterTopologySignature(ver, parsed, statuses);
-            boolean changed = !sig.equals(this.lastClusterTopologySignature) || ver != this.lastClusterStateVersionSynced;
+            String sig = computeClusterTopologySignature(parsed, statuses);
+            boolean changed = !sig.equals(this.lastClusterTopologySignature);
             this.lastClusterStateVersionSynced = ver;
             this.lastClusterTopologySignature = sig;
             return changed;
@@ -432,11 +432,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
     }
 
     private String computeClusterTopologySignature(
-            long version,
             List<JettraConfigValidator.ClusterNodeInfo> nodes,
             Map<String, String> statuses) {
         StringBuilder sb = new StringBuilder();
-        sb.append("v=").append(version).append(";");
         if (nodes != null) {
             for (var n : nodes) {
                 String st = statuses != null ? statuses.getOrDefault(n.id().toLowerCase(Locale.ROOT), "RUNNING") : "RUNNING";
@@ -464,15 +462,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
             } catch (Exception ignored) {
             }
         }
-        org.jline.reader.LineReader reader = this.activeLineReader;
-        if (reader != null) {
-            try {
-                reader.printAbove(notice);
-                reader.callWidget(org.jline.reader.LineReader.REDRAW_LINE);
-                reader.callWidget(org.jline.reader.LineReader.REDISPLAY);
-            } catch (Exception ignored) {
-            }
-        }
+        // La sincronización en segundo plano es silenciosa: no imprime sobre activeLineReader
+        // para no interrumpir ni bloquear al usuario que escribe en la consola interactiva.
     }
 
     private void startClusterStatusSyncWorker() {
@@ -514,6 +505,34 @@ public final class JettraStoreShellApp implements AutoCloseable {
     private volatile AutoCloseable remoteSseSubscription;
     private volatile String remoteSseEndpoint = "";
 
+    private final java.util.concurrent.atomic.AtomicBoolean remoteStateSyncInProgress =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean remoteStateSyncPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private void triggerCoalescedShellStateSync() {
+        if (closed) {
+            return;
+        }
+        remoteStateSyncPending.set(true);
+        if (!remoteStateSyncInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofVirtual().name("jettra-shell-sse-state-sync").start(() -> {
+            try {
+                while (!closed && remoteStateSyncPending.getAndSet(false)) {
+                    syncLocalClusterConfigFromPrimary();
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                remoteStateSyncInProgress.set(false);
+                if (!closed && remoteStateSyncPending.get()) {
+                    triggerCoalescedShellStateSync();
+                }
+            }
+        });
+    }
+
     private synchronized void ensureRemoteClusterLiveEventSubscription() {
         if (closed || client == null) {
             return;
@@ -545,8 +564,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     || json.contains("NODE_EDITED") || json.contains("NODE_REMOVED")
                     || json.contains("LEADER_PROMOTED") || json.contains("LEADER_ELECTION")
                     || json.contains("cluster-state.config")) {
-                Thread.ofVirtual().name("jettra-shell-sse-state-sync")
-                        .start(this::syncLocalClusterConfigFromPrimary);
+                triggerCoalescedShellStateSync();
             }
         });
     }
@@ -644,7 +662,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
             } else if ("NODE_REMOVED".equals(type)) {
                 Path connStateFile = getActiveConnectionClusterStateFile();
                 if (connStateFile != null && Files.exists(connStateFile)) {
-                    JettraConfigValidator.removeDynamicNodeFromClusterConfig(connStateFile, srcNodeId);
+                    JettraConfigValidator.removeDynamicNodeFromClusterConfig(connStateFile, srcNodeId, false);
                 }
             }
         }
@@ -728,7 +746,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     try {
                         Path globalState = JettraConfigValidator.resolveClusterStateFile();
                         if (globalState != null && !globalState.equals(connStateFile)) {
-                            JettraConfigValidator.writeClusterConfigAtomically(globalState, bytes);
+                            JettraConfigValidator.writeClusterConfigAtomically(globalState, bytes, false);
                         }
                     } catch (Exception ignored) {
                     }
@@ -768,7 +786,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                     if (canWriteGlobalState) {
                         try {
                             Path localStateFile = JettraConfigValidator.resolveClusterStateFile();
-                            JettraConfigValidator.writeClusterConfigAtomically(localStateFile, cfgBytes);
+                            JettraConfigValidator.writeClusterConfigAtomically(localStateFile, cfgBytes, false);
                         } catch (IOException ignored) {
                         }
                     }
@@ -782,6 +800,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 } else {
                     applyPrimaryStatusSnapshotToClient(primarySnap);
                 }
+                ensureRemoteClusterLiveEventSubscription();
                 return true;
             }
             for (String ep : candidates) {
@@ -808,7 +827,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                             boolean changed = persistBytesToActiveConnectionStateFile(cfgBytes);
                             if (canWriteGlobalState) {
                                 Path localStateFile = JettraConfigValidator.resolveClusterStateFile();
-                                JettraConfigValidator.writeClusterConfigAtomically(localStateFile, cfgBytes);
+                                JettraConfigValidator.writeClusterConfigAtomically(localStateFile, cfgBytes, false);
                             }
                             Properties props = new Properties();
                             try (var bais = new java.io.ByteArrayInputStream(cfgBytes)) {
@@ -3101,7 +3120,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                 try {
                     Path globalStateFile = JettraConfigValidator.resolveClusterStateFile();
                     if (globalStateFile != null) {
-                        JettraConfigValidator.writeClusterConfigAtomically(globalStateFile, downloadedPrimaryBytes);
+                        JettraConfigValidator.writeClusterConfigAtomically(globalStateFile, downloadedPrimaryBytes, false);
                     }
                 } catch (Exception ignored) {
                 }
@@ -4118,7 +4137,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
         // re-indexando)
         boolean removedFromConfig = false;
         try {
-            removedFromConfig = JettraConfigValidator.removeDynamicNodeFromClusterConfig(id);
+            removedFromConfig = JettraConfigValidator.removeDynamicNodeFromClusterConfig(
+                    JettraConfigValidator.resolveClusterStateFile(), id, false);
         } catch (Exception ignored) {
         }
 
@@ -4588,7 +4608,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
 
         // Guardar atómicamente (tmp + fsync + ATOMIC_MOVE) en cluster-state.config y carpeta de la conexión
         try {
-            JettraConfigValidator.writeClusterConfigAtomically(stateFile, cfgBytes);
+            JettraConfigValidator.writeClusterConfigAtomically(stateFile, cfgBytes, false);
         } catch (Exception ignored) {
         }
         persistBytesToActiveConnectionStateFile(cfgBytes);
@@ -4638,7 +4658,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
         if (!remoteSynced && connStateFile != null) {
             try {
                 if (removed) {
-                    JettraConfigValidator.removeDynamicNodeFromClusterConfig(connStateFile, nodeId);
+                    JettraConfigValidator.removeDynamicNodeFromClusterConfig(connStateFile, nodeId, false);
                 } else {
                     ensureConnectionClusterStateDirectory(resolveEffectiveConnectionId(), null, false);
                     if (host != null && !host.isBlank() && grpcPort > 0) {

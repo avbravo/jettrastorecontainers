@@ -2055,19 +2055,49 @@ cluster.index.max.inmemory.keys = 100000
         sb.append("cluster.state.epoch = ").append(epochMs).append("\n");
         sb.append("cluster.state.updated.by = ").append(actor).append("\n");
 
+        // Invariante de clúster: siempre debe existir exactamente 1 nodo PRIMARY activo (RUNNING)
+        // mientras haya al menos un nodo RUNNING en la topología (nunca un PRIMARY STOPPED con SECONDARYs RUNNING).
+        String activePrimaryId = null;
+        String fallbackRunningId = null;
+        for (ClusterNodeInfo n : nodes) {
+            if (n == null || n.id() == null || n.id().isBlank()) continue;
+            String idTrim = n.id().trim();
+            String key = idTrim.toLowerCase(Locale.ROOT);
+            String st = (nodeStatuses != null)
+                ? nodeStatuses.getOrDefault(key, "RUNNING")
+                : "RUNNING";
+            boolean isRunning = !"STOPPED".equalsIgnoreCase(st) && !"OFFLINE".equalsIgnoreCase(st);
+            boolean isPrimary = n.role() != null && n.role().equalsIgnoreCase("PRIMARY");
+            if (isRunning) {
+                if (fallbackRunningId == null || idTrim.compareToIgnoreCase(fallbackRunningId) < 0) {
+                    fallbackRunningId = idTrim;
+                }
+                if (isPrimary && (activePrimaryId == null || idTrim.compareToIgnoreCase(activePrimaryId) < 0)) {
+                    activePrimaryId = idTrim;
+                }
+            }
+        }
+        String electedPrimaryId = activePrimaryId != null ? activePrimaryId : fallbackRunningId;
+
         int idx = 1;
         for (ClusterNodeInfo n : nodes) {
-            String role = (n.role() != null && n.role().equalsIgnoreCase("PRIMARY")) ? "PRIMARY" : "SECONDARY";
+            String idTrim = n.id().trim();
+            String role;
+            if (electedPrimaryId != null) {
+                role = idTrim.equalsIgnoreCase(electedPrimaryId) ? "PRIMARY" : "SECONDARY";
+            } else {
+                role = (n.role() != null && n.role().equalsIgnoreCase("PRIMARY")) ? "PRIMARY" : "SECONDARY";
+            }
             String ip = (n.ip() != null && !n.ip().isBlank()) ? n.ip().trim() : "127.0.0.1";
             int grpc = n.grpcPort() > 0 ? n.grpcPort() : (50000 + idx);
             int rest = n.restPort() > 0 ? n.restPort() : (60000 + idx);
             String st = (nodeStatuses != null)
-                ? nodeStatuses.getOrDefault(n.id().trim().toLowerCase(Locale.ROOT), "RUNNING")
+                ? nodeStatuses.getOrDefault(idTrim.toLowerCase(Locale.ROOT), "RUNNING")
                 : "RUNNING";
             sb.append("\n# ==============================================================================\n");
-            sb.append("# NODO ").append(idx).append(": ").append(n.id().trim()).append(" (").append(role).append(")\n");
+            sb.append("# NODO ").append(idx).append(": ").append(idTrim).append(" (").append(role).append(")\n");
             sb.append("# ==============================================================================\n");
-            sb.append("cluster.node.").append(idx).append(".id = ").append(n.id().trim()).append("\n");
+            sb.append("cluster.node.").append(idx).append(".id = ").append(idTrim).append("\n");
             sb.append("cluster.node.").append(idx).append(".role = ").append(role).append("\n");
             sb.append("cluster.node.").append(idx).append(".ip = ").append(ip).append("\n");
             sb.append("cluster.node.").append(idx).append(".grpc.port = ").append(grpc).append("\n");
@@ -2144,6 +2174,16 @@ cluster.index.max.inmemory.keys = 100000
      * de {@code cluster-state.config} previo a su reemplazo, y valida integridad antes de grabar.
      */
     public static boolean writeClusterConfigAtomically(Path target, byte[] newBytes) throws IOException {
+        return writeClusterConfigAtomically(target, newBytes, true);
+    }
+
+    /**
+     * Escribe {@code cluster-state.config} (o {@code cluster.config}) de manera atómica e idempotente.
+     * Si {@code createSequentialBackup} es {@code false}, reemplaza el archivo directamente en el lugar
+     * sin crear copias secuenciales ({@code .1}, {@code .2}, ...) ni emitir avisos por consola.
+     */
+    public static boolean writeClusterConfigAtomically(Path target, byte[] newBytes, boolean createSequentialBackup)
+            throws IOException {
         if (target == null || newBytes == null || newBytes.length == 0) {
             return false;
         }
@@ -2162,7 +2202,7 @@ cluster.index.max.inmemory.keys = 100000
                 if (java.util.Arrays.equals(existing, newBytes)) {
                     return false; // Ya es idéntico; evitar escritura redundante
                 }
-                if (existing.length > 0 && target.getFileName() != null
+                if (createSequentialBackup && existing.length > 0 && target.getFileName() != null
                         && CLUSTER_STATE_FILENAME.equals(target.getFileName().toString())) {
                     backupClusterStateSequentially(target);
                 }
@@ -2729,6 +2769,11 @@ cluster.index.max.inmemory.keys = 100000
      * re-indexa de forma limpia y verifica integridad antes de escribir atómicamente.
      */
     public static synchronized boolean removeDynamicNodeFromClusterConfig(Path clusterConfigFile, String nodeId) {
+        return removeDynamicNodeFromClusterConfig(clusterConfigFile, nodeId, true);
+    }
+
+    public static synchronized boolean removeDynamicNodeFromClusterConfig(
+            Path clusterConfigFile, String nodeId, boolean createSequentialBackup) {
         if (clusterConfigFile == null || nodeId == null || nodeId.isBlank() || "node-01".equalsIgnoreCase(nodeId.trim())) {
             return false;
         }
@@ -2784,7 +2829,7 @@ cluster.index.max.inmemory.keys = 100000
                     cleanTargetId, integrity.getSummary());
                 return false;
             }
-            writeClusterConfigAtomically(clusterConfigFile, canonicalBytes);
+            writeClusterConfigAtomically(clusterConfigFile, canonicalBytes, createSequentialBackup);
             return true;
         } catch (IOException e) {
             System.err.printf("[JettraStore] Error al eliminar nodo '%s' de '%s': %s%n",

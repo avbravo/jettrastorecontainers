@@ -365,6 +365,10 @@ public final class JettraClient implements AutoCloseable {
         this.activeConnectionEndpoints.clear();
         this.activeConnectionEndpoints.addAll(updatedEndpoints);
         this.clusterConnectionUnavailable = false;
+        int primaryRestPort = (resolvedSnap != null && resolvedSnap.primaryRestPort() > 0)
+                ? resolvedSnap.primaryRestPort()
+                : deriveRestPortForNode(primaryPort);
+        ensureDriverClusterStateAutoSync(primaryHost, primaryRestPort);
         String okMsg = String.format(
                 "[CONNECTED] Conexión '%s' activa en PRIMARY %s:%d (%s: %s).",
                 cleanName, primaryHost, primaryPort,
@@ -373,6 +377,160 @@ public final class JettraClient implements AutoCloseable {
         emitConnectionNotification(okMsg, false);
         return new ConnectionSyncResult(
                 true, cleanName, primaryHost, primaryPort, stateFile, replaced, List.copyOf(attempted), okMsg);
+    }
+
+    private volatile AutoCloseable driverClusterStateSseSub;
+    private volatile String driverClusterStateSseEndpoint = "";
+    private final java.util.concurrent.atomic.AtomicBoolean driverStateSyncInProgress =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean driverStateSyncPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile boolean clientClosed = false;
+
+    /**
+     * Mantiene una suscripción SSE en segundo plano (Virtual Thread) hacia el {@code PRIMARY} activo
+     * para sincronizar automáticamente {@code /connection/<id>/cluster-state.config} y los peers en memoria
+     * del driver ante eventos {@code NODE_ADDED}, {@code NODE_EDITED}, {@code NODE_REMOVED},
+     * {@code NODE_STOPPED} o {@code LEADER_PROMOTED}.
+     */
+    public synchronized void ensureDriverClusterStateAutoSync(String host, int restPort) {
+        if (clientClosed || host == null || host.isBlank() || restPort <= 0) {
+            return;
+        }
+        String endpoint = host.trim() + ":" + restPort;
+        if (endpoint.equals(this.driverClusterStateSseEndpoint) && this.driverClusterStateSseSub != null) {
+            return;
+        }
+        stopDriverClusterStateAutoSync();
+        this.driverClusterStateSseEndpoint = endpoint;
+        this.driverClusterStateSseSub = subscribeReplicationEvents(host.trim(), restPort, json -> {
+            if (clientClosed || json == null || json.isBlank()) {
+                return;
+            }
+            if (json.contains("NODE_ADDED") || json.contains("NODE_EDITED") || json.contains("NODE_REMOVED")
+                    || json.contains("NODE_ONLINE") || json.contains("NODE_OFFLINE") || json.contains("NODE_STOPPED")
+                    || json.contains("LEADER_PROMOTED") || json.contains("LEADER_ELECTION")
+                    || json.contains("cluster-state.config")) {
+                triggerAsyncDriverClusterStateSync();
+            }
+        });
+    }
+
+    public synchronized void stopDriverClusterStateAutoSync() {
+        AutoCloseable sub = this.driverClusterStateSseSub;
+        this.driverClusterStateSseSub = null;
+        this.driverClusterStateSseEndpoint = "";
+        if (sub != null) {
+            try {
+                sub.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public void triggerAsyncDriverClusterStateSync() {
+        if (clientClosed) {
+            return;
+        }
+        driverStateSyncPending.set(true);
+        if (!driverStateSyncInProgress.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofVirtual().name("jettra-driver-realtime-state-sync").start(() -> {
+            try {
+                while (!clientClosed && driverStateSyncPending.getAndSet(false)) {
+                    syncActiveConnectionStateFromPrimary();
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                driverStateSyncInProgress.set(false);
+                if (!clientClosed && driverStateSyncPending.get()) {
+                    triggerAsyncDriverClusterStateSync();
+                }
+            }
+        });
+    }
+
+    /**
+     * Descarga el {@code cluster-state.config} vigente desde el {@code PRIMARY} activo, reemplaza
+     * atómicamente el archivo de conexión local en el lugar (sin copias secuenciales) y actualiza los
+     * peers en memoria del driver.
+     */
+    public boolean syncActiveConnectionStateFromPrimary() {
+        if (clientClosed) {
+            return false;
+        }
+        List<String> seeds = new ArrayList<>();
+        Path stateFile = this.activeConnectionStateFile;
+        if (stateFile != null && Files.exists(stateFile)) {
+            for (var cn : io.jettra.driver.config.JettraConnectionConfigManager
+                    .parseOrderedNodesFromConnectionStateFile(stateFile)) {
+                if (cn.ip() != null && !cn.ip().isBlank() && cn.grpcPort() > 0) {
+                    String hp = cn.ip().trim() + ":" + cn.grpcPort();
+                    if (!seeds.contains(hp)) seeds.add(hp);
+                }
+            }
+        }
+        for (String ep : this.activeConnectionEndpoints) {
+            if (ep != null && !ep.isBlank() && !seeds.contains(ep.trim())) {
+                seeds.add(ep.trim());
+            }
+        }
+        if (config != null) {
+            for (String ep : config.getClusterEndpoints()) {
+                if (ep != null && !ep.isBlank() && !seeds.contains(ep.trim())) {
+                    seeds.add(ep.trim());
+                }
+            }
+        }
+        if (seeds.isEmpty()) {
+            return false;
+        }
+        PrimaryClusterStatusSnapshot snap = fetchPrimaryClusterStatus(seeds, 450, 900);
+        if (snap == null || snap.rawContent() == null || snap.rawContent().isBlank()) {
+            return false;
+        }
+        byte[] bytes = snap.rawContent().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (!io.jettra.store.core.JettraConfigValidator.validateClusterConfigIntegrity(bytes).isValid()) {
+            return false;
+        }
+        if (stateFile != null) {
+            io.jettra.driver.config.JettraConnectionConfigManager
+                    .replaceConnectionClusterStateAtomically(stateFile, bytes);
+        }
+        if (snap.nodes() != null && !snap.nodes().isEmpty()) {
+            List<String> updatedEndpoints = new ArrayList<>();
+            if (snap.primaryHost() != null && !snap.primaryHost().isBlank() && snap.primaryGrpcPort() > 0) {
+                updatedEndpoints.add(snap.primaryHost().trim() + ":" + snap.primaryGrpcPort());
+            }
+            if (ringEngine != null) {
+                Set<String> liveIds = new HashSet<>();
+                for (var cn : snap.nodes()) {
+                    if (cn.id() != null) liveIds.add(cn.id().toLowerCase(Locale.ROOT));
+                }
+                for (ClusterNode existing : new ArrayList<>(ringEngine.getPeers())) {
+                    if (existing.getId() != null && !liveIds.contains(existing.getId().toLowerCase(Locale.ROOT))) {
+                        ringEngine.removePeer(existing.getId());
+                    }
+                }
+                for (var cn : snap.nodes()) {
+                    if (cn.ip() != null && !cn.ip().isBlank() && cn.grpcPort() > 0) {
+                        ClusterNode.Role r = "PRIMARY".equalsIgnoreCase(cn.role())
+                                ? ClusterNode.Role.PRIMARY : ClusterNode.Role.SECONDARY;
+                        ringEngine.registerPeer(new ClusterNode(cn.id(), cn.ip().trim(), cn.grpcPort(), r));
+                        String hp = cn.ip().trim() + ":" + cn.grpcPort();
+                        if (!updatedEndpoints.contains(hp)) updatedEndpoints.add(hp);
+                    }
+                }
+            }
+            if (!updatedEndpoints.isEmpty()) {
+                this.activeConnectionEndpoints.clear();
+                this.activeConnectionEndpoints.addAll(updatedEndpoints);
+            }
+        }
+        if (snap.primaryHost() != null && !snap.primaryHost().isBlank() && snap.primaryRestPort() > 0) {
+            ensureDriverClusterStateAutoSync(snap.primaryHost(), snap.primaryRestPort());
+        }
+        return true;
     }
 
     public boolean isClusterConnectionUnavailable() {
@@ -1770,6 +1928,8 @@ public final class JettraClient implements AutoCloseable {
 
     @Override
     public void close() {
+        clientClosed = true;
+        stopDriverClusterStateAutoSync();
         JettraPolice.getInstance().removeNotificationListener(this.policeNotificationListener);
         for (JettraDatabase db : databases.values()) {
             try {
@@ -2458,7 +2618,8 @@ public final class JettraClient implements AutoCloseable {
 
     public boolean removeClusterPeer(String peerId) {
         boolean removed = ringEngine.removePeer(peerId);
-        io.jettra.store.core.JettraConfigValidator.removeDynamicNodeFromClusterConfig(peerId);
+        io.jettra.store.core.JettraConfigValidator.removeDynamicNodeFromClusterConfig(
+                io.jettra.store.core.JettraConfigValidator.resolveClusterStateFile(), peerId, false);
         return removed;
     }
 
@@ -2740,7 +2901,7 @@ public final class JettraClient implements AutoCloseable {
             if (remote != null && !remote.isBlank()) {
                 byte[] remoteBytes = remote.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 if (io.jettra.store.core.JettraConfigValidator.validateClusterConfigIntegrity(remoteBytes).isValid()) {
-                    io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(localStateFile, remoteBytes);
+                    io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(localStateFile, remoteBytes, false);
                 }
             }
         } catch (Exception ignored) {}
@@ -2882,7 +3043,7 @@ public final class JettraClient implements AutoCloseable {
         }
 
         boolean removedPeer = ringEngine.removePeer(cleanId);
-        boolean removedCfg = io.jettra.store.core.JettraConfigValidator.removeDynamicNodeFromClusterConfig(stateFile, cleanId);
+        boolean removedCfg = io.jettra.store.core.JettraConfigValidator.removeDynamicNodeFromClusterConfig(stateFile, cleanId, false);
         if ((removedPeer || removedCfg) && java.nio.file.Files.exists(stateFile)) {
             try {
                 byte[] cfgBytes = java.nio.file.Files.readAllBytes(stateFile);
@@ -2952,7 +3113,7 @@ public final class JettraClient implements AutoCloseable {
         }
         java.nio.file.Path stateFile = prepareWritableClusterStateFile();
         try {
-            io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(stateFile, bytes);
+            io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(stateFile, bytes, false);
         } catch (Exception e) {
             throw new RuntimeException("Error guardando cluster-state.config: " + e.getMessage(), e);
         }
@@ -3109,22 +3270,32 @@ public final class JettraClient implements AutoCloseable {
             return null;
         }
 
+        Map<String, String> parsedStatuses = io.jettra.store.core.JettraConfigValidator.parseClusterNodeStatuses(props);
         io.jettra.store.core.JettraConfigValidator.ClusterNodeInfo primaryCandidate = null;
         for (var n : parsedNodes) {
-            if ("PRIMARY".equalsIgnoreCase(n.role())) {
+            String st = parsedStatuses.getOrDefault(n.id().toLowerCase(Locale.ROOT), "RUNNING");
+            if ("PRIMARY".equalsIgnoreCase(n.role()) && !"STOPPED".equalsIgnoreCase(st)) {
                 primaryCandidate = n;
                 break;
+            }
+        }
+        if (primaryCandidate == null) {
+            for (var n : parsedNodes) {
+                if ("PRIMARY".equalsIgnoreCase(n.role())) {
+                    primaryCandidate = n;
+                    break;
+                }
             }
         }
         if (primaryCandidate == null) {
             primaryCandidate = parsedNodes.get(0);
         }
 
-        // Verificar si el nodo contactado ya es el PRIMARY o seguir hacia el PRIMARY activo
+        // Verificar si el nodo contactado ya es el PRIMARY (tolerando alias IPv4/localhost vs hostname de contenedor)
+        String primaryCandidateStatus = parsedStatuses.getOrDefault(primaryCandidate.id().toLowerCase(Locale.ROOT), "RUNNING");
         boolean contactedIsPrimary = seedRes.senderNodeId() != null
                 && seedRes.senderNodeId().equalsIgnoreCase(primaryCandidate.id())
-                && host.equalsIgnoreCase(primaryCandidate.ip())
-                && port == primaryCandidate.grpcPort();
+                && !"STOPPED".equalsIgnoreCase(primaryCandidateStatus);
 
         RemoteClusterConfigResult effectiveRes = seedRes;
         boolean fromPrimary = contactedIsPrimary;
@@ -3943,7 +4114,7 @@ public final class JettraClient implements AutoCloseable {
                         if (io.jettra.store.core.JettraConfigValidator.validateClusterConfigIntegrity(cfgBytes).isValid()) {
                             java.nio.file.Path targetStateFile = prepareWritableClusterStateFile();
                             try {
-                                io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(targetStateFile, cfgBytes);
+                                io.jettra.store.core.JettraConfigValidator.writeClusterConfigAtomically(targetStateFile, cfgBytes, false);
                             } catch (Exception ignored) {}
                         }
                     }
@@ -4303,35 +4474,51 @@ public final class JettraClient implements AutoCloseable {
         java.util.concurrent.atomic.AtomicBoolean active = new java.util.concurrent.atomic.AtomicBoolean(true);
         java.util.concurrent.atomic.AtomicReference<java.io.InputStream> streamRef = new java.util.concurrent.atomic.AtomicReference<>();
         Thread worker = Thread.ofVirtual().name("jettra-rf60-sse-" + host + "-" + restPort).start(() -> {
-            try {
-                java.net.http.HttpClient hc = java.net.http.HttpClient.newBuilder()
-                        .connectTimeout(java.time.Duration.ofMillis(1500))
-                        .build();
-                java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
-                        .uri(java.net.URI.create("http://" + host.trim() + ":" + restPort + "/api/v1/cluster/live?stream=true"))
-                        .header("Accept", "text/event-stream")
-                        .GET()
-                        .build();
-                var resp = hc.send(req, java.net.http.HttpResponse.BodyHandlers.ofInputStream());
-                if (resp.statusCode() != 200) {
-                    return;
-                }
-                try (java.io.InputStream is = resp.body();
-                     var br = new java.io.BufferedReader(new java.io.InputStreamReader(is, java.nio.charset.StandardCharsets.UTF_8))) {
-                    streamRef.set(is);
-                    String line;
-                    while (active.get() && (line = br.readLine()) != null) {
-                        if (line.startsWith("data:")) {
-                            String json = line.substring("data:".length()).trim();
-                            if (!json.isEmpty()) {
-                                try {
-                                    onEventJson.accept(json);
-                                } catch (Throwable ignored) {}
+            long backoffMs = 350L;
+            java.net.http.HttpClient hc = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofMillis(1500))
+                    .build();
+            java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://" + host.trim() + ":" + restPort + "/api/v1/cluster/live?stream=true"))
+                    .header("Accept", "text/event-stream")
+                    .GET()
+                    .build();
+            while (active.get()) {
+                try {
+                    var resp = hc.send(req, java.net.http.HttpResponse.BodyHandlers.ofInputStream());
+                    if (resp.statusCode() == 200) {
+                        backoffMs = 350L;
+                        try (java.io.InputStream is = resp.body();
+                             var br = new java.io.BufferedReader(new java.io.InputStreamReader(is, java.nio.charset.StandardCharsets.UTF_8))) {
+                            streamRef.set(is);
+                            String line;
+                            while (active.get() && (line = br.readLine()) != null) {
+                                if (line.startsWith("data:")) {
+                                    String json = line.substring("data:".length()).trim();
+                                    if (!json.isEmpty()) {
+                                        try {
+                                            onEventJson.accept(json);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                }
                             }
+                        } finally {
+                            streamRef.set(null);
                         }
                     }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
+                if (!active.get()) {
+                    break;
+                }
+                try {
+                    long jitter = java.util.concurrent.ThreadLocalRandom.current().nextLong(50L, 200L);
+                    Thread.sleep(backoffMs + jitter);
+                    backoffMs = Math.min(4000L, backoffMs * 2L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         });
         return () -> {

@@ -198,6 +198,16 @@ public final class JettraClusterStateBackupManager {
                 Files.deleteIfExists(stateFile);
                 if (Files.exists(backupFile)) {
                     moveAtomicallyOrReplace(backupFile, stateFile);
+                } else if (!state.hadOriginalFile && Files.isDirectory(stateDir)) {
+                    // Limpiar respaldos secuenciales/temporales generados durante los tests (cluster-state.config.1, .tmp.*)
+                    try (var stream = Files.list(stateDir)) {
+                        stream.forEach(p -> {
+                            String name = p.getFileName().toString();
+                            if (name.startsWith(JettraConfigValidator.CLUSTER_STATE_FILENAME + ".")) {
+                                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                            }
+                        });
+                    } catch (IOException ignored) {}
                 }
             }
         } catch (IOException ex) {

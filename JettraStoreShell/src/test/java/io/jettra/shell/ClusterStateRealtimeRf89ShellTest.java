@@ -244,6 +244,16 @@ public class ClusterStateRealtimeRf89ShellTest {
             // 5. Verificar que Shell NO sobrescribió el jettra.cluster_state_config_dir global de otro nodo
             JettraAssert.assertEquals(sentinelContent, Files.readString(sentinelFile, StandardCharsets.UTF_8),
                     "Shell usando carpeta de conexión dedicada no debe sobrescribir jettra.cluster_state_config_dir de otros nodos");
+
+            // 6. Verificar que Shell reemplazó cluster-state.config en el lugar sin crear copias secuenciales (.1, .2, ...)
+            try (var connFiles = Files.list(shellConnStateFile.getParent())) {
+                List<String> backupFiles = connFiles
+                        .map(p -> p.getFileName().toString())
+                        .filter(name -> name.startsWith(JettraConfigValidator.CLUSTER_STATE_FILENAME + "."))
+                        .toList();
+                JettraAssert.assertTrue(backupFiles.isEmpty(),
+                        "Shell no debe crear copias secuenciales en la carpeta de conexión, encontrados: " + backupFiles);
+            }
         } finally {
             if (shell != null) try { shell.close(); } catch (Exception ignored) {}
             if (n3 != null) try { n3.stop(); } catch (Exception ignored) {}

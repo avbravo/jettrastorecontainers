@@ -424,6 +424,7 @@ public class JettraReplicationOptimizationTest extends JettraStoreBaseTest {
             primProps.setProperty("jettra.replication.auth.secret", sharedSecret);
             primProps.setProperty("jettra.replication.queue.capacity", "16");
             primProps.setProperty("jettra.replication.batch.max.size", "4");
+            primProps.setProperty("jettra.replication.max.inflight.batches", "1");
             primProps.setProperty("jettra.replication.batch.flush.ms", "5");
             primProps.setProperty("jettra.replication.circuit.failure.threshold", "2");
             primProps.setProperty("jettra.replication.circuit.open.ms", "1500");

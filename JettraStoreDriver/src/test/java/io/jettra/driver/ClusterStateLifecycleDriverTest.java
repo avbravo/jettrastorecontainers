@@ -230,4 +230,105 @@ public class ClusterStateLifecycleDriverTest {
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g3, 2000));
         JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r3, 2000));
     }
+
+    @Test
+    @DisplayName("JettraStoreDriver conectado sincroniza automáticamente cluster-state.config en segundo plano ante cambios en PRIMARY")
+    public void testDriverBackgroundAutoSyncReceivesLiveClusterStateChanges() throws Exception {
+        Path tmp = Files.createTempDirectory("jettra_driver_autosync_");
+        Path data1 = tmp.resolve("d1"), state1 = tmp.resolve("s1");
+        Path data2 = tmp.resolve("d2"), state2 = tmp.resolve("s2");
+        Path connRoot = tmp.resolve("connection");
+        Files.createDirectories(data1); Files.createDirectories(state1);
+        Files.createDirectories(data2); Files.createDirectories(state2);
+
+        int g1 = freePort(), r1 = freePort();
+        int g2 = freePort(), r2 = freePort();
+        int g3 = freePort(), r3 = freePort();
+
+        Path seed = tmp.resolve("cluster.config");
+        Files.writeString(seed, String.format("""
+                cluster.node.1.id=node-01
+                cluster.node.1.role=PRIMARY
+                cluster.node.1.ip=127.0.0.1
+                cluster.node.1.grpc.port=%d
+                cluster.node.1.rest.port=%d
+                cluster.node.2.id=node-02
+                cluster.node.2.role=SECONDARY
+                cluster.node.2.ip=127.0.0.1
+                cluster.node.2.grpc.port=%d
+                cluster.node.2.rest.port=%d
+                """, g1, r1, g2, r2), StandardCharsets.UTF_8);
+
+        String prevStateProp = System.getProperty("jettra.cluster_state_config_dir");
+        String prevClusterProp = System.getProperty("cluster.config.path");
+        JettraStoreServer n1 = null, n2 = null;
+        try {
+            Properties st1 = JettraConfigValidator.seedOrLoadClusterState(
+                    state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME), seed);
+            Properties st2 = JettraConfigValidator.seedOrLoadClusterState(
+                    state2.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME), seed);
+
+            n1 = new JettraStoreServer(new JettraStoreConfig(baseProps("node-01", "PRIMARY", g1, r1, data1, state1), st1, new Properties()));
+            n1.setClusterStateFilePath(state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n1.setClusterConfigFilePath(seed);
+            n1.start();
+
+            n2 = new JettraStoreServer(new JettraStoreConfig(baseProps("node-02", "SECONDARY", g2, r2, data2, state2), st2, new Properties()));
+            n2.setClusterStateFilePath(state2.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME));
+            n2.setClusterConfigFilePath(seed);
+            n2.start();
+
+            JettraClientConfig cfg = JettraClientConfig.builder()
+                    .addClusterNode("127.0.0.1", g1)
+                    .addClusterNode("127.0.0.1", g2)
+                    .connectionsDirectory(connRoot)
+                    .credentials("admin", "admin-jettra")
+                    .role("admin")
+                    .build();
+            try (JettraClient client = JettraClient.connect(cfg)) {
+                var connRes = client.connectToConnectionProfile(
+                        "app-live", java.util.List.of("127.0.0.1:" + g1, "127.0.0.1:" + g2));
+                JettraAssert.assertTrue(connRes.connected(), "Driver debe conectar con cluster-state.config");
+                Path connStateFile = connRes.stateFile();
+                JettraAssert.assertTrue(Files.exists(connStateFile), "Debe existir archivo de estado de conexión");
+
+                // Mutar topología directamente en el PRIMARY -> el driver conectado debe recibirlo automáticamente en segundo plano
+                n1.addClusterNode("node-03", "SECONDARY", "127.0.0.1", g3, r3);
+
+                long deadline = System.currentTimeMillis() + 4000L;
+                boolean syncedAdd = false;
+                while (System.currentTimeMillis() < deadline) {
+                    String content = Files.readString(connStateFile, StandardCharsets.UTF_8);
+                    if (content.contains("node-03") && client.getRingEngine().getPeer("node-03") != null) {
+                        syncedAdd = true;
+                        break;
+                    }
+                    Thread.sleep(60);
+                }
+                JettraAssert.assertTrue(syncedAdd,
+                        "JettraClient en ejecución debe sincronizar automáticamente node-03 en su cluster-state.config local");
+
+                // Verificar que no se crearon copias secuenciales (.1, .2, ...)
+                try (var files = Files.list(connStateFile.getParent())) {
+                    var backups = files.map(p -> p.getFileName().toString())
+                            .filter(name -> name.startsWith(JettraConfigValidator.CLUSTER_STATE_FILENAME + "."))
+                            .toList();
+                    JettraAssert.assertTrue(backups.isEmpty(),
+                            "Driver no debe crear copias secuenciales en la carpeta de conexión: " + backups);
+                }
+            }
+        } finally {
+            if (n2 != null) try { n2.stop(); } catch (Exception ignored) {}
+            if (n1 != null) try { n1.stop(); } catch (Exception ignored) {}
+            if (prevStateProp == null) System.clearProperty("jettra.cluster_state_config_dir");
+            else System.setProperty("jettra.cluster_state_config_dir", prevStateProp);
+            if (prevClusterProp == null) System.clearProperty("cluster.config.path");
+            else System.setProperty("cluster.config.path", prevClusterProp);
+            deleteDir(tmp);
+        }
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g2, 2000));
+        JettraAssert.assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r2, 2000));
+    }
 }

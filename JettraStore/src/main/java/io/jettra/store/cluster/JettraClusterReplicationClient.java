@@ -43,6 +43,8 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
     private volatile Consumer<ClusterNode> peerOfflineListener;
     private volatile java.util.function.Supplier<String> clusterStateSignatureSupplier;
     private final java.util.Set<String> syncedPeerIds = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> pendingClusterConfigSyncPeers = ConcurrentHashMap.newKeySet();
+    private volatile byte[] latestClusterConfigBytes;
     private final ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> consecutiveHeartbeatFailures = new ConcurrentHashMap<>();
     private final java.util.Set<String> notifiedOfflinePeerIds = ConcurrentHashMap.newKeySet();
 
@@ -149,6 +151,7 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
             }
         }
         this.syncedPeerIds.retainAll(keepIds);
+        this.pendingClusterConfigSyncPeers.retainAll(keepIds);
         this.consecutiveHeartbeatFailures.keySet().retainAll(keepIds);
         this.notifiedOfflinePeerIds.retainAll(keepIds);
         for (String existingKey : new ArrayList<>(peerWorkers.keySet())) {
@@ -182,9 +185,8 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
     public boolean sendDistributeDatabaseToPeer(ClusterNode peer, String dbName, byte[] payload) {
         if (peer == null || dbName == null || dbName.isBlank()) return false;
         long term = currentTerm.get();
-        long idx = nextSequence();
+        long idx = logIndex.get();
         JettraRaftFrame frame = JettraRaftFrame.distributeDatabase(term, idx, localNodeId, dbName, payload);
-        replicationLog.recordSequenced(frame);
         PeerReplicationMetrics m = ensurePeerMetrics(peer);
         long startNanos = System.nanoTime();
         try (Socket s = ReplicationChannelSecurity.createClientSocket(peer.getIp(), peer.getPort(), 2000, 5000, config);
@@ -247,9 +249,8 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
      */
     public boolean broadcastDistributeDatabase(String dbName, byte[] payload) {
         long term = currentTerm.get();
-        long idx = nextSequence();
+        long idx = logIndex.get();
         JettraRaftFrame frame = JettraRaftFrame.distributeDatabase(term, idx, localNodeId, dbName, payload);
-        replicationLog.recordSequenced(frame);
         return broadcastFrameWithQuorum(frame);
     }
 
@@ -843,6 +844,18 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
                             m.setSyncStatus(PeerReplicationMetrics.SyncStatus.SYNCED);
                         }
                         boolean firstDetection = syncedPeerIds.add(peerKey);
+                        if (pendingClusterConfigSyncPeers.contains(peerKey)) {
+                            byte[] pendingBytes = this.latestClusterConfigBytes;
+                            if (pendingBytes != null && pendingBytes.length > 0) {
+                                executor.submit(() -> {
+                                    if (sendClusterConfigSyncToPeer(peer, pendingBytes)) {
+                                        pendingClusterConfigSyncPeers.remove(peerKey);
+                                    }
+                                });
+                            } else {
+                                pendingClusterConfigSyncPeers.remove(peerKey);
+                            }
+                        }
                         if ((wasOffline || firstDetection) && peerRecoveryListener != null) {
                             peerRecoveryListener.accept(peer);
                         }
@@ -877,15 +890,15 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
         if (peer == null || clusterConfigBytes == null || clusterConfigBytes.length == 0) return false;
         if (peer.getIp() == null || peer.getIp().isBlank() || peer.getPort() <= 0) return false;
         JettraRaftFrame frame = JettraRaftFrame.syncClusterConfig(currentTerm.get(), localNodeId, clusterConfigBytes);
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < 3; attempt++) {
             try {
                 JettraRaftFrame resp = sendFrameToPeer(peer, frame);
                 if (resp != null && resp.frameType() != JettraRaftFrame.TYPE_NACK) {
                     return true;
                 }
             } catch (Exception ignored) {
-                if (attempt == 0) {
-                    try { Thread.sleep(40); } catch (InterruptedException ie) {
+                if (attempt < 2) {
+                    try { Thread.sleep(attempt == 0 ? 50L : 150L); } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         return false;
                     }
@@ -895,26 +908,67 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
         return false;
     }
 
+    private List<ClusterNode> resolveClusterConfigBroadcastTargets(byte[] clusterConfigBytes) {
+        Map<String, ClusterNode> byId = new LinkedHashMap<>();
+        for (ClusterNode p : peers) {
+            if (p != null && p.getId() != null && !p.getId().equalsIgnoreCase(localNodeId)) {
+                byId.put(p.getId().toLowerCase(Locale.ROOT), p);
+            }
+        }
+        try {
+            java.util.Properties props = new java.util.Properties();
+            try (var bais = new java.io.ByteArrayInputStream(clusterConfigBytes)) {
+                props.load(bais);
+            }
+            for (var cn : io.jettra.store.core.JettraConfigValidator.parseExplicitClusterNodes(props)) {
+                if (cn.id() == null || cn.id().isBlank() || cn.id().equalsIgnoreCase(localNodeId)) continue;
+                if (cn.ip() == null || cn.ip().isBlank() || cn.grpcPort() <= 0) continue;
+                String key = cn.id().toLowerCase(Locale.ROOT);
+                byId.putIfAbsent(key, new ClusterNode(
+                    cn.id(), cn.ip().trim(), cn.grpcPort(),
+                    "PRIMARY".equalsIgnoreCase(cn.role()) ? ClusterNode.Role.PRIMARY : ClusterNode.Role.SECONDARY));
+            }
+        } catch (Exception ignored) {}
+        return new ArrayList<>(byId.values());
+    }
+
     public void broadcastClusterConfigSync(byte[] clusterConfigBytes) {
         if (clusterConfigBytes == null || clusterConfigBytes.length == 0) return;
-        List<ClusterNode> snapshot = new ArrayList<>(peers);
+        this.latestClusterConfigBytes = clusterConfigBytes;
+        List<ClusterNode> snapshot = resolveClusterConfigBroadcastTargets(clusterConfigBytes);
         for (ClusterNode peer : snapshot) {
-            executor.submit(() -> sendClusterConfigSyncToPeer(peer, clusterConfigBytes));
+            String peerKey = peer.getId().toLowerCase(Locale.ROOT);
+            pendingClusterConfigSyncPeers.add(peerKey);
+            executor.submit(() -> {
+                if (sendClusterConfigSyncToPeer(peer, clusterConfigBytes)) {
+                    pendingClusterConfigSyncPeers.remove(peerKey);
+                }
+            });
         }
     }
 
     /**
      * Difunde en paralelo {@code cluster-state.config} a todos los peers de la red y espera brevemente
      * confirmación (ACK) de los nodos alcanzables para garantizar consistencia inmediata en tiempo real.
+     * Cualquier peer temporalmente inalcanzable queda marcado como pendiente para entrega garantizada al reconectarse.
      */
     public int broadcastClusterConfigSyncAndAwait(byte[] clusterConfigBytes, long timeoutMs) {
         if (clusterConfigBytes == null || clusterConfigBytes.length == 0) return 0;
-        List<ClusterNode> snapshot = new ArrayList<>(peers);
+        this.latestClusterConfigBytes = clusterConfigBytes;
+        List<ClusterNode> snapshot = resolveClusterConfigBroadcastTargets(clusterConfigBytes);
         if (snapshot.isEmpty()) return 0;
         long effectiveTimeoutMs = Math.max(200L, timeoutMs);
         List<Future<Boolean>> futures = new ArrayList<>(snapshot.size());
         for (ClusterNode peer : snapshot) {
-            futures.add(executor.submit(() -> sendClusterConfigSyncToPeer(peer, clusterConfigBytes)));
+            String peerKey = peer.getId().toLowerCase(Locale.ROOT);
+            pendingClusterConfigSyncPeers.add(peerKey);
+            futures.add(executor.submit(() -> {
+                boolean ok = sendClusterConfigSyncToPeer(peer, clusterConfigBytes);
+                if (ok) {
+                    pendingClusterConfigSyncPeers.remove(peerKey);
+                }
+                return ok;
+            }));
         }
         long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
         int confirmed = 0;
@@ -934,7 +988,8 @@ public final class JettraClusterReplicationClient implements AutoCloseable {
     private SendResult sendFrameToPeerWithStats(ClusterNode peer, JettraRaftFrame frame) throws IOException {
         int readTimeout = (frame.frameType() == JettraRaftFrame.TYPE_REPLICATION_BATCH
             || frame.frameType() == JettraRaftFrame.TYPE_DISTRIBUTE_DATABASE
-            || frame.frameType() == JettraRaftFrame.TYPE_CREATE_DATABASE) ? 4000 : 1000;
+            || frame.frameType() == JettraRaftFrame.TYPE_CREATE_DATABASE
+            || frame.frameType() == JettraRaftFrame.TYPE_SYNC_CLUSTER_CONFIG) ? 3500 : 1000;
         try (Socket s = ReplicationChannelSecurity.createClientSocket(peer.getIp(), peer.getPort(), Math.max(TIMEOUT_MS, 500), readTimeout, config);
              BufferedOutputStream bos = new BufferedOutputStream(s.getOutputStream(), 65536);
              BufferedInputStream bis = new BufferedInputStream(s.getInputStream(), 65536)) {

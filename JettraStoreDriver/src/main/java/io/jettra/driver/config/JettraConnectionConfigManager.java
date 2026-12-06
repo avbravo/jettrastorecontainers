@@ -190,7 +190,7 @@ public final class JettraConnectionConfigManager {
         base.setProperty("cluster.name", sanitizeConnectionDirName(connectionId));
         byte[] initialBytes = JettraConfigValidator.buildCanonicalClusterStateBytes(
                 seedNodes, statuses, base, 1L, "jettra-driver-init");
-        JettraConfigValidator.writeClusterConfigAtomically(stateFile, initialBytes);
+        JettraConfigValidator.writeClusterConfigAtomically(stateFile, initialBytes, false);
         return stateFile;
     }
 
@@ -246,7 +246,7 @@ public final class JettraConnectionConfigManager {
             if (stateFile.getParent() != null && !Files.exists(stateFile.getParent())) {
                 Files.createDirectories(stateFile.getParent());
             }
-            JettraConfigValidator.writeClusterConfigAtomically(stateFile, clusterStateBytes);
+            JettraConfigValidator.writeClusterConfigAtomically(stateFile, clusterStateBytes, false);
             return true;
         } catch (Exception ignored) {
             return false;

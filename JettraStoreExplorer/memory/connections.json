@@ -5,11 +5,4 @@
   "username" : "admin",
   "password" : "admin123",
   "default" : true
-}, {
-  "id" : "UTICA-RED",
-  "name" : "UTICA RED",
-  "url" : "tcp://192.168.60.243:50001",
-  "username" : "admin",
-  "password" : "admin123",
-  "default" : false
 } ]

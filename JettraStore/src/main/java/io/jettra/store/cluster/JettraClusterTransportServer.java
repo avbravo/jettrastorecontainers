@@ -55,6 +55,7 @@ public final class JettraClusterTransportServer implements AutoCloseable {
     private final AtomicLong staleWritesRejected = new AtomicLong(0L);
     private final AtomicLong outOfOrderFramesRejected = new AtomicLong(0L);
     private final AtomicLong duplicateFramesIgnored = new AtomicLong(0L);
+    private final AtomicLong clusterConfigSyncReceivedCount = new AtomicLong(0L);
     private volatile long artificialDelayMs = 0L;
 
     public JettraClusterTransportServer(int port, JettraStoreServer server) {
@@ -71,6 +72,7 @@ public final class JettraClusterTransportServer implements AutoCloseable {
     public long getDuplicateFramesIgnored() { return duplicateFramesIgnored.get(); }
     public long getTotalAppliedOps() { return totalAppliedOps.get(); }
     public long getTotalAppliedBatches() { return totalAppliedBatches.get(); }
+    public long getClusterConfigSyncReceivedCount() { return clusterConfigSyncReceivedCount.get(); }
 
     public void setArtificialDelayMs(long delayMs) {
         this.artificialDelayMs = Math.max(0L, delayMs);
@@ -459,11 +461,13 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                 peer.start();
                             }
                         }
-                        String primaryStateSig = frame.key();
-                        if (!server.getConfig().isStandbyMode()
-                                && primaryStateSig != null && !primaryStateSig.isBlank()) {
+                        // Anti-entropía eficiente: si las firmas coinciden, 0 transmisiones en latidos;
+                        // solo si el SECONDARY carece de cluster-state.config o divergió del PRIMARY, se solicita pull único.
+                        String primarySig = frame.key();
+                        if (primarySig != null && !primarySig.isBlank()
+                                && server.getConfig().getNodeRole() == ClusterNode.Role.SECONDARY) {
                             String localSig = server.getLiveClusterStateSignature();
-                            if (!primaryStateSig.equals(localSig)) {
+                            if (localSig == null || localSig.isBlank() || !primarySig.equals(localSig)) {
                                 server.triggerAsyncPullClusterStateFromPrimary(frame.senderNodeId());
                             }
                         }
@@ -1155,6 +1159,7 @@ public final class JettraClusterTransportServer implements AutoCloseable {
             }
 
             case JettraRaftFrame.TYPE_SYNC_CLUSTER_CONFIG -> {
+                clusterConfigSyncReceivedCount.incrementAndGet();
                 byte[] cfgBytes = frame.payload();
                 if (cfgBytes != null && cfgBytes.length > 0) {
                     try {
@@ -1244,12 +1249,13 @@ public final class JettraClusterTransportServer implements AutoCloseable {
 
                             long incomingVersion = io.jettra.store.core.JettraConfigValidator.parseClusterStateVersion(syncedProps);
                             long localVersion = server != null ? server.getConfig().getClusterStateVersion() : 0L;
+                            boolean localFileExists = target != null && Files.exists(target) && Files.size(target) > 0;
                             boolean senderIsDeclaredPrimary = parsedNodes.stream()
                                 .anyMatch(n -> n.id().equalsIgnoreCase(senderId) && "PRIMARY".equalsIgnoreCase(n.role()));
                             boolean sameAuthoritativePrimary = server != null
                                 && senderId.equalsIgnoreCase(server.getLastAuthoritativePrimaryId());
-                            if (server != null && localVersion > 0L && incomingVersion > 0L && incomingVersion < localVersion
-                                    && (!senderIsDeclaredPrimary || sameAuthoritativePrimary)) {
+                            if (server != null && localFileExists && localVersion > 0L && incomingVersion > 0L && incomingVersion < localVersion
+                                    && !senderIsDeclaredPrimary) {
                                 System.out.printf("[JettraClusterTransport] ⏭️ Ignorado cluster-state.config obsoleto (v%d < local v%d) desde '%s'.%n",
                                     incomingVersion, localVersion, frame.senderNodeId());
                                 return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
@@ -1331,7 +1337,11 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                             }
                         }
                     } catch (Exception ex) {
-                        System.err.printf("[JettraClusterTransport] Error sincronizando cluster.config: %s%n", ex.getMessage());
+                        System.err.printf("[JettraClusterTransport] ❌ Error sincronizando cluster-state.config desde '%s': %s%n",
+                            frame.senderNodeId(), ex.getMessage());
+                        return JettraRaftFrame.nack(frame.term(), frame.logIndex(),
+                            server != null ? server.getConfig().getNodeId() : "local",
+                            "SYNC_CLUSTER_CONFIG_ERROR: " + ex.getMessage());
                     }
                 }
                 return JettraRaftFrame.ack(frame.term(), frame.logIndex(),
