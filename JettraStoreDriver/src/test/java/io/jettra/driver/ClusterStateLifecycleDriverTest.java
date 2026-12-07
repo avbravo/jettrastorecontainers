@@ -278,6 +278,9 @@ public class ClusterStateLifecycleDriverTest {
             n2.setClusterConfigFilePath(seed);
             n2.start();
 
+            Path primaryStateFile = state1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
+            byte[] primaryBytesBeforeDriverConnect = Files.readAllBytes(primaryStateFile);
+
             JettraClientConfig cfg = JettraClientConfig.builder()
                     .addClusterNode("127.0.0.1", g1)
                     .addClusterNode("127.0.0.1", g2)
@@ -291,6 +294,10 @@ public class ClusterStateLifecycleDriverTest {
                 JettraAssert.assertTrue(connRes.connected(), "Driver debe conectar con cluster-state.config");
                 Path connStateFile = connRes.stateFile();
                 JettraAssert.assertTrue(Files.exists(connStateFile), "Debe existir archivo de estado de conexión");
+                JettraAssert.assertTrue(java.util.Arrays.equals(primaryBytesBeforeDriverConnect, Files.readAllBytes(primaryStateFile)),
+                        "Conectar JettraStoreDriver NO debe alterar cluster-state.config del clúster en el PRIMARY");
+                JettraAssert.assertTrue(java.util.Arrays.equals(primaryBytesBeforeDriverConnect, Files.readAllBytes(connStateFile)),
+                        "Driver debe recibir el archivo exacto cluster-state.config del clúster");
 
                 // Mutar topología directamente en el PRIMARY -> el driver conectado debe recibirlo automáticamente en segundo plano
                 n1.addClusterNode("node-03", "SECONDARY", "127.0.0.1", g3, r3);

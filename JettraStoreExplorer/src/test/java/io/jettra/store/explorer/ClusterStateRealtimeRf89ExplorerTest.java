@@ -184,6 +184,9 @@ public class ClusterStateRealtimeRf89ExplorerTest {
             System.setProperty("jettra.connection.config.file", tmp.resolve("conecction.config").toAbsolutePath().toString());
             System.setProperty("jettra.cluster_state_config_dir", sentinelGlobalStateDir.toAbsolutePath().toString());
 
+            Path sf1 = stateDir1.resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
+            byte[] primaryBytesBeforeExplorerConnect = Files.readAllBytes(sf1);
+
             plugin.reloadRuntimeConfiguration();
             ConnectionProfile prof = new ConnectionProfile(
                     "cluster-exp", "Cluster Explorer RF-89", "tcp://127.0.0.1:" + g1, "admin", "admin-jettra", true);
@@ -194,6 +197,10 @@ public class ClusterStateRealtimeRf89ExplorerTest {
             Path expConnStateFile = connectionsRoot.resolve("cluster-exp").resolve(JettraConfigValidator.CLUSTER_STATE_FILENAME);
             JettraAssert.assertTrue(Files.exists(expConnStateFile),
                     "Explorer debe crear connection/cluster-exp/cluster-state.config");
+            JettraAssert.assertTrue(java.util.Arrays.equals(primaryBytesBeforeExplorerConnect, Files.readAllBytes(sf1)),
+                    "Conectar JettraStoreExplorer NO debe alterar cluster-state.config del clúster en el PRIMARY");
+            JettraAssert.assertTrue(java.util.Arrays.equals(primaryBytesBeforeExplorerConnect, Files.readAllBytes(expConnStateFile)),
+                    "Explorer debe recibir el archivo exacto cluster-state.config del clúster");
 
             // 1. AÑADIR node-03 en PRIMARY -> Explorer reacciona en tiempo real (SSE) y actualiza connection/cluster-exp/cluster-state.config
             n1.addClusterNode("node-03", "SECONDARY", "127.0.0.1", g3, r3);

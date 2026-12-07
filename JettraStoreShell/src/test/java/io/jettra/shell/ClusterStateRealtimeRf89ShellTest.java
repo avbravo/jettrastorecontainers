@@ -190,6 +190,8 @@ public class ClusterStateRealtimeRf89ShellTest {
             System.setProperty("jettra.shell.connections.file", tmp.resolve("shell-conns.properties").toAbsolutePath().toString());
             System.setProperty("jettra.cluster_state_config_dir", sentinelGlobalStateDir.toAbsolutePath().toString());
 
+            byte[] primaryBytesBeforeShellConnect = Files.readAllBytes(sf1);
+
             shell = new JettraStoreShellApp(false);
             String saveOut = shell.executeCommand("SAVE CONNECTION prod-cluster 127.0.0.1:" + g1 + " admin");
             JettraAssert.assertTrue(saveOut.contains("[SUCCESS]"), "Debe guardar conexión prod-cluster: " + saveOut);
@@ -201,6 +203,10 @@ public class ClusterStateRealtimeRf89ShellTest {
             JettraAssert.assertTrue(waitUntil(3000, () -> Files.exists(shellConnStateFile)
                     && JettraConfigValidator.parseExplicitClusterNodes(readProps(shellConnStateFile)).size() == 2),
                     "Shell debe descargar cluster-state.config inicial del PRIMARY en connection/prod-cluster/");
+            JettraAssert.assertTrue(java.util.Arrays.equals(primaryBytesBeforeShellConnect, Files.readAllBytes(sf1)),
+                    "Conectar JettraStoreShell NO debe alterar cluster-state.config del clúster en el PRIMARY");
+            JettraAssert.assertTrue(java.util.Arrays.equals(primaryBytesBeforeShellConnect, Files.readAllBytes(shellConnStateFile)),
+                    "Shell debe recibir el archivo exacto cluster-state.config del clúster");
 
             // 1. AÑADIR node-03 en el PRIMARY -> node-03 lee del PRIMARY en su jettra.cluster_state_config_dir,
             //    node-02 actualiza el suyo y Shell recibe el cambio en tiempo real en connection/prod-cluster/cluster-state.config

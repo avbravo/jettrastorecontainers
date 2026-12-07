@@ -442,6 +442,18 @@ public final class JettraClusterTransportServer implements AutoCloseable {
     private JettraRaftFrame processFrameBody(JettraRaftFrame frame) {
         switch (frame.frameType()) {
             case JettraRaftFrame.TYPE_HEARTBEAT -> {
+                String hbSender = frame.senderNodeId() != null ? frame.senderNodeId().trim() : "";
+                String hbSenderLower = hbSender.toLowerCase(java.util.Locale.ROOT);
+                boolean isClientProbe = hbSenderLower.isEmpty()
+                    || hbSenderLower.startsWith("jettra-probe")
+                    || hbSenderLower.startsWith("jettra-driver")
+                    || hbSenderLower.startsWith("jettra-shell")
+                    || hbSenderLower.startsWith("jettra-explorer");
+                if (isClientProbe) {
+                    // Sondeo de solo lectura desde Driver/Shell/Explorer: responder ACK sin alterar
+                    // term, liderazgo ni cluster-state.config del clúster.
+                    return JettraRaftFrame.heartbeatAck(currentTerm.get(), server != null ? server.getConfig().getNodeId() : "node-local");
+                }
                 if (frame.term() > currentTerm.get()) {
                     currentTerm.set(frame.term());
                 }
@@ -449,13 +461,12 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                     String localId = server.getConfig().getNodeId();
                     if (!server.getConfig().isStandbyMode()
                             && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY
-                            && frame.senderNodeId() != null
-                            && !frame.senderNodeId().equalsIgnoreCase(localId)) {
-                        server.resolveDualPrimaryConflict(frame.senderNodeId(), frame.term(), null);
+                            && !hbSender.equalsIgnoreCase(localId)) {
+                        server.resolveDualPrimaryConflict(hbSender, frame.term(), null);
                     } else {
-                        server.recordLeaderHeartbeat(frame.senderNodeId());
+                        server.recordLeaderHeartbeat(hbSender);
                         if (server.getRingEngine() != null) {
-                            ClusterNode peer = server.getRingEngine().getPeer(frame.senderNodeId());
+                            ClusterNode peer = server.getRingEngine().getPeer(hbSender);
                             if (peer != null) {
                                 peer.setRole(ClusterNode.Role.PRIMARY);
                                 peer.start();
@@ -468,7 +479,7 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                                 && server.getConfig().getNodeRole() == ClusterNode.Role.SECONDARY) {
                             String localSig = server.getLiveClusterStateSignature();
                             if (localSig == null || localSig.isBlank() || !primarySig.equals(localSig)) {
-                                server.triggerAsyncPullClusterStateFromPrimary(frame.senderNodeId());
+                                server.triggerAsyncPullClusterStateFromPrimary(hbSender);
                             }
                         }
                     }

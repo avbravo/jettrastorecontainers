@@ -1708,10 +1708,12 @@ public class JettraStorePlugin {
                     } catch (Throwable ignored) {
                     }
                     reconcilePrimaryLeadership();
-                    persistCurrentNodesSnapshotToFiles();
-                    localStateMutationSeq.incrementAndGet();
                     notifyClusterChanged();
-                    triggerPrimaryReplicaSyncToNode(node);
+                    // Al conectarse o detectar un nodo activo, nunca alterar la configuración del clúster
+                    // ni sobrescribir cluster-state.config con datos sintéticos; sincronizar solo lectura desde el clúster.
+                    if (this.connected) {
+                        triggerAsyncTopologySyncFromPrimary();
+                    }
                 }
                 return true;
             }
@@ -1755,8 +1757,10 @@ public class JettraStorePlugin {
             } catch (Throwable ignored) {
             }
             reconcilePrimaryLeadership();
-            persistCurrentNodesSnapshotToFiles();
             notifyClusterChanged();
+            if (this.connected) {
+                triggerAsyncTopologySyncFromPrimary();
+            }
         }
         return false;
     }
