@@ -7703,7 +7703,7 @@ public final class JettraStoreShellApp implements AutoCloseable {
                   cluster-distributed <nombre-base-datos>: distribuye la base de datos indicada
                   cluster-distributed info :            Muestra una tabla con los nodos y las bases de datos en cada nodo.
                   cluster live [límite]                     Muestra eventos y trazas del clúster en tiempo real.
-                  multinode / show multinode                Muestra el estado de cluster.multinode.active (ON/OFF).
+                  multinode               Muestra el estado de cluster.multinode.active (ON/OFF).
                   multinode on / multinode off              Activa o desactiva la distribución multinodo.
                   add node <id> <host> <port> [ROLE] [REST] Agrega un nodo, replica cluster.config y sincroniza datos.
                   cluster add-node <id> <host> <port> [R]   Alias de add node (PRIMARY -> SECONDARIES).

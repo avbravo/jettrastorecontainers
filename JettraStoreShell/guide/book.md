@@ -2588,7 +2588,7 @@ logout
   cluster-distributed <nombre-bd>       Distribuye la base de datos indicada.
   cluster-distributed info              Muestra una tabla con los nodos y las bases de datos en cada nodo.
   cluster live [límite]                 Muestra trazas y eventos en tiempo real de lo que ocurre en el clúster.
-  multinode / show multinode            Muestra el estado de cluster.multinode.active (ON/OFF).
+  multinode           Muestra el estado de cluster.multinode.active (ON/OFF).
   multinode on / multinode off          Activa o desactiva dinámicamente la distribución de datos.
   cluster add-node <id> <host> <port> [ROLE] [REST_PORT]  Agrega un nuevo nodo; replica cluster.config (PRIMARY -> SECONDARIES) y sincroniza datos desde PRIMARY.
   add node <id> <host> <port> [ROLE] [REST_PORT]    Agrega un nuevo nodo al clúster y replica cluster.config.
