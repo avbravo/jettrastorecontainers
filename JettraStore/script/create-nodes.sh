@@ -60,9 +60,15 @@ read_property_from_file() {
 
 expand_home_path() {
     local p="$1"
+    local user_home="${HOME:-}"
+    if [ -z "${user_home}" ]; then
+        user_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    p="${p//\$\{HOME\}/${user_home}}"
+    p="${p//\$HOME/${user_home}}"
     case "$p" in
-        "~") echo "$HOME" ;;
-        "~/"*) echo "$HOME/${p#~/}" ;;
+        "~") echo "${user_home}" ;;
+        "~/"*) echo "${user_home}/${p:2}" ;;
         *) echo "$p" ;;
     esac
 }
@@ -81,7 +87,7 @@ increment_storage_path_for_node() {
     fi
 }
 
-increment_state_dir_for_node() {
+increment_clusterstate_path_for_node() {
     local base_path="$1"
     local suffix="$2"
     local had_trailing_slash=false
@@ -89,11 +95,23 @@ increment_state_dir_for_node() {
         had_trailing_slash=true
     fi
     local trimmed="${base_path%/}"
-    trimmed=$(printf '%s' "$trimmed" | sed -E 's/-[0-9]+$//')
-    if [ "$had_trailing_slash" = true ]; then
-        echo "${trimmed}-${suffix}/"
+    local result
+    if [[ "$trimmed" == */jettra-cluster-state ]]; then
+        local parent="${trimmed%/jettra-cluster-state}"
+        parent=$(printf '%s' "$parent" | sed -E 's/-[0-9]+$//')
+        result="${parent}-${suffix}/jettra-cluster-state"
+    elif [[ "$trimmed" == */jettra-cluster/state ]]; then
+        local parent="${trimmed%/jettra-cluster/state}"
+        parent=$(printf '%s' "$parent" | sed -E 's/-[0-9]+$//')
+        result="${parent}-${suffix}/jettra-cluster/state"
     else
-        echo "${trimmed}-${suffix}"
+        trimmed=$(printf '%s' "$trimmed" | sed -E 's/-[0-9]+$//')
+        result="${trimmed}-${suffix}"
+    fi
+    if [ "$had_trailing_slash" = true ]; then
+        echo "${result}/"
+    else
+        echo "${result}"
     fi
 }
 
@@ -227,24 +245,24 @@ setup_node() {
     local node_dir="$HOME/jettra-$node_num"
     local mp_source="$PROJECT_ROOT/src/main/resources/META-INF/microprofile-config.properties"
     local base_storage_prop
-    local base_state_prop
-    base_storage_prop=$(read_property_from_file "$mp_source" 'jettra\.storage\.path' "~/jettra-storage/data")
-    base_state_prop=$(read_property_from_file "$mp_source" 'jettra\.cluster_state_config_dir' "~/jettra-cluster-state/")
+    local base_clusterstate_prop
+    base_storage_prop=$(read_property_from_file "$mp_source" 'jettra\.storage\.path' "\$HOME/jettra-storage/data")
+    base_clusterstate_prop=$(read_property_from_file "$mp_source" 'jettra\.clusterstate\.path' "\$HOME/jettra-storage/jettra-cluster-state")
 
     local storage_prop_path
-    local state_prop_path
+    local clusterstate_prop_path
     if [ "$path_mode" = "1" ]; then
         storage_prop_path="$base_storage_prop"
-        state_prop_path="$base_state_prop"
+        clusterstate_prop_path="$base_clusterstate_prop"
     else
         storage_prop_path=$(increment_storage_path_for_node "$base_storage_prop" "$node_suffix")
-        state_prop_path=$(increment_state_dir_for_node "$base_state_prop" "$node_suffix")
+        clusterstate_prop_path=$(increment_clusterstate_path_for_node "$base_clusterstate_prop" "$node_suffix")
     fi
 
     local storage_fs_path
-    local state_fs_path
+    local clusterstate_fs_path
     storage_fs_path=$(expand_home_path "$storage_prop_path")
-    state_fs_path=$(expand_home_path "$state_prop_path")
+    clusterstate_fs_path=$(expand_home_path "$clusterstate_prop_path")
 
     # Nota: microprofile-config.properties se copia dentro de config/, por lo que la ruta relativa interna es config/microprofile-config.properties
     local config_file="$node_dir/config/microprofile-config.properties"
@@ -253,10 +271,10 @@ setup_node() {
     echo "------------------------------------------------"
     echo "Configurando Nodo $node_num (Rol: $node_role)"
 
-    # 1. Crear directorios del nodo, almacenamiento y estado persistente del clúster
+    # 1. Crear directorios del nodo, almacenamiento y estado persistente del clúster (RF-92: nunca crea ~/jettra-cluster-state)
     mkdir -p "$node_dir/config"
     mkdir -p "$storage_fs_path"
-    mkdir -p "$state_fs_path"
+    mkdir -p "$clusterstate_fs_path"
 
     # 2. Copiar archivos base de configuración desde src/main/resources (cluster.config solo para PRIMARY)
     if [ "$node_role" = "PRIMARY" ]; then
@@ -335,7 +353,7 @@ setup_node() {
     update_property "$config_file" "cluster.node.grpc.port" "$grpc_port" " = "
     update_property "$config_file" "cluster.node.rest.port" "$rest_port" " = "
     update_property "$config_file" "jettra.storage.path" "$storage_prop_path" " = "
-    update_property "$config_file" "jettra.cluster_state_config_dir" "$state_prop_path" "="
+    update_property "$config_file" "jettra.clusterstate.path" "$clusterstate_prop_path" " = "
 
     # 6. Dar permisos de ejecución al script start-node.sh del nodo (lee todo desde microprofile-config.properties)
     chmod +x "$start_node_file"
@@ -344,7 +362,7 @@ setup_node() {
     echo "... IP Nodo  [$effective_ip] | Puertos [gRPC: $grpc_port | REST: $rest_port]"
     echo "... Memoria JVM [Perfil $heap_opt: $HEAP_LABEL]"
     echo "... Ruta de almacenamiento [$storage_prop_path]"
-    echo "... Estado del cluster [$state_prop_path]"
+    echo "... Estado del cluster [$clusterstate_prop_path]"
 }
 
 # -----------------------------------------------------------------------------
@@ -577,7 +595,8 @@ echo ""
 echo ""
    echo "============================================================================="
     echo "  Ajustes del path en microprofile-config.properties"
-    echo "  (Ajuste jettra.store.path y jettra.cluster_state_config_dir)"
+    echo "      (jettra.storage.path)"
+    echo "      (jettra.clusterstate.path)"
     echo "     1. Mantener el mismo en todos los nodos"
     echo "     2. Incrementar con el numero de nodo"
    echo "============================================================================="

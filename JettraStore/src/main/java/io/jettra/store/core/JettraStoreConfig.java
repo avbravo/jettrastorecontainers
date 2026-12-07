@@ -377,11 +377,7 @@ public final class JettraStoreConfig {
         if (configuredIndexPath == null) {
             configuredIndexPath = effectivePath + "/indexes";
         }
-        if (configuredIndexPath.startsWith("~" + java.io.File.separator) || configuredIndexPath.startsWith("~/")) {
-            configuredIndexPath = System.getProperty("user.home") + configuredIndexPath.substring(1);
-        } else if (configuredIndexPath.equals("~")) {
-            configuredIndexPath = System.getProperty("user.home");
-        }
+        configuredIndexPath = JettraConfigValidator.expandPathPlaceholders(configuredIndexPath);
         this.indexStoragePath = configuredIndexPath;
         ensureStorageDirectoriesExist();
         this.autoFlushBatchSize = Integer.parseInt(props.getProperty("jettra.storage.autoflush.batch.size", "50000"));

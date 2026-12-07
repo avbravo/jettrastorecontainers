@@ -67,12 +67,13 @@ public final class JettraClusterStateBackupManager {
                 dirs.add(resolved.toAbsolutePath().normalize());
             }
             if (mpProps != null) {
-                String rawMpDir = mpProps.getProperty("jettra.cluster_state_config_dir",
-                        mpProps.getProperty("cluster.state.config.dir"));
-                if (rawMpDir != null && !rawMpDir.isBlank()) {
-                    String expanded = JettraConfigValidator.expandPathPlaceholders(rawMpDir);
-                    if (!expanded.isBlank()) {
-                        dirs.add(Path.of(expanded).toAbsolutePath().normalize());
+                for (String key : new String[]{"jettra.clusterstate.path", "jettra.cluster_state_config_dir", "cluster.state.config.dir"}) {
+                    String rawMpDir = mpProps.getProperty(key);
+                    if (rawMpDir != null && !rawMpDir.isBlank()) {
+                        String expanded = JettraConfigValidator.expandPathPlaceholders(rawMpDir);
+                        if (!expanded.isBlank()) {
+                            dirs.add(Path.of(expanded).toAbsolutePath().normalize());
+                        }
                     }
                 }
                 Path storageDir = JettraConfigValidator.resolveStoragePathDirPath(mpProps);

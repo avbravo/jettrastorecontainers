@@ -248,7 +248,7 @@ public final class JettraStoreServer implements AutoCloseable {
             if (config.isClusterStateDirExplicit()
                     && config.getClusterStateConfigDir() != null
                     && !config.getClusterStateConfigDir().isBlank()) {
-                startupStateProps.setProperty("jettra.cluster_state_config_dir", config.getClusterStateConfigDir());
+                startupStateProps.setProperty("jettra.clusterstate.path", config.getClusterStateConfigDir());
             }
             JettraConfigValidator.initializeClusterStateConfigDirOnStartup(startupStateProps);
         Path storageDir = Path.of(config.getStoragePath());
@@ -271,7 +271,7 @@ public final class JettraStoreServer implements AutoCloseable {
                 : "Distribution DISABLED (Standalone local server mode)");
         System.out.printf("Cluster State Dir (%s): %s | Standby: %s%n",
             config.isClusterStateDirExplicit()
-                ? "jettra.cluster_state_config_dir"
+                ? "jettra.clusterstate.path"
                 : "jettra.storage.path/" + JettraConfigValidator.CLUSTER_STATE_RELATIVE_SUBDIR,
             resolveClusterStateFile().getParent(), config.isStandbyMode() ? "YES (UNASSIGNED)" : "NO (ACTIVE)");
         System.out.printf("Cluster Peers Registered: %d%n", ringEngine.getPeers().size());

@@ -75,23 +75,26 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
             MP_CFG_FILE=\"/conf/microprofile-config.properties\"; \
         fi; \
         STORAGE_DIR=\"${JETTRA_STORAGE_PATH:-/jettra/data}\"; \
-        STATE_DIR_OVERRIDE=\"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-}\"; \
+        STATE_DIR_OVERRIDE=\"${JETTRA_CLUSTERSTATE_PATH:-${JETTRA_CLUSTER_STATE_CONFIG_DIR:-}}\"; \
         if [ \"$MP_CFG_FILE\" != \"/app/config/microprofile-config.properties\" ]; then \
             MP_STORAGE=$(grep -E '^[[:space:]]*jettra\\.storage\\.path[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
             if [ -n \"$MP_STORAGE\" ]; then \
-                case \"$MP_STORAGE\" in '~/'*) MP_STORAGE=\"${HOME}/${MP_STORAGE#~/}\" ;; '~') MP_STORAGE=\"${HOME}\" ;; esac; \
+                MP_STORAGE=$(printf '%s' \"$MP_STORAGE\" | sed \"s|\\\${HOME}|${HOME}|g; s|\\\$HOME|${HOME}|g; s|^~/|${HOME}/|; s|^~$|${HOME}|\"); \
                 STORAGE_DIR=\"$MP_STORAGE\"; \
             fi; \
-            MP_STATE=$(grep -E '^[[:space:]]*jettra\\.cluster_state_config_dir[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
+            MP_STATE=$(grep -E '^[[:space:]]*jettra\\.clusterstate\\.path[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
+            if [ -z \"$MP_STATE\" ]; then \
+                MP_STATE=$(grep -E '^[[:space:]]*jettra\\.cluster_state_config_dir[[:space:]]*=' \"$MP_CFG_FILE\" | tail -n 1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); \
+            fi; \
             if [ -n \"$MP_STATE\" ]; then \
-                case \"$MP_STATE\" in '~/'*) MP_STATE=\"${HOME}/${MP_STATE#~/}\" ;; '~') MP_STATE=\"${HOME}\" ;; esac; \
+                MP_STATE=$(printf '%s' \"$MP_STATE\" | sed \"s|\\\${HOME}|${HOME}|g; s|\\\$HOME|${HOME}|g; s|^~/|${HOME}/|; s|^~$|${HOME}|\"); \
                 STATE_DIR_OVERRIDE=\"$MP_STATE\"; \
             fi; \
         fi; \
         STATE_DIR=\"${STATE_DIR_OVERRIDE:-${STORAGE_DIR}/jettra-cluster/state}\"; \
         STATE_DIR_ARG=\"\"; \
         if [ -n \"$STATE_DIR_OVERRIDE\" ]; then \
-            STATE_DIR_ARG=\"-Djettra.cluster_state_config_dir=${STATE_DIR_OVERRIDE}\"; \
+            STATE_DIR_ARG=\"-Djettra.clusterstate.path=${STATE_DIR_OVERRIDE}\"; \
         fi; \
         mkdir -p \"$STORAGE_DIR\" \"$STATE_DIR\"; \
         NODE_ID_VAL=\"${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}\"; \

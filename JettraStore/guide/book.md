@@ -58,9 +58,15 @@
    - [7.14 Selección Interactiva de Puertos gRPC/REST en `create-nodes.sh` (RF-64)](#714-selección-interactiva-de-puertos-grpcrest-en-create-nodessh-rf-64)
    - [7.15 Configuración Interactiva de `cluster.node.ip` en `create-nodes.sh` (RF-65)](#715-configuración-interactiva-de-clusternodeip-en-create-nodessh-rf-65)
    - [7.16 Menú "Memoria Asignada al Heap (JVM)" (`0`–`8`), Verificación de RAM del Host y Perfiles Java 25+ en `create-nodes.sh`](#716-menú-memoria-asignada-al-heap-jvm-08-verificación-de-ram-del-host-y-perfiles-java-25-en-create-nodessh)
-   - [7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.cluster_state_config_dir` en `create-nodes.sh` (RF-68)](#717-ajuste-interactivo-de-jettrastoragepath-y-jettracluster_state_config_dir-en-create-nodessh-rf-68)
+   - [7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.clusterstate.path` en `create-nodes.sh` (RF-68 / RF-92)](#717-ajuste-interactivo-de-jettrastoragepath-y-jettraclusterstatepath-en-create-nodessh-rf-68--rf-92)
    - [7.18 Selección de Memoria Heap JVM (`0`–`8`) en `generate-docker-image-to-dockerhub.sh` (RF-69)](#718-selección-de-memoria-heap-jvm-08-en-generate-docker-image-to-dockerhubsh-rf-69)
    - [7.19 Sincronización de `cluster.config` en el Nodo `PRIMARY` con `create-nodes.sh` (RF-70)](#719-sincronización-de-clusterconfig-en-el-nodo-primary-con-create-nodessh-rf-70)
+   - [7.20 Resolución Automática de Rol `PRIMARY`/`SECONDARY` y Respaldos Secuenciales de `cluster-state.config` (RF-82)](#720-resolución-automática-de-rol-primarysecondary-y-respaldos-secuenciales-de-cluster-stateconfig-rf-82)
+   - [7.21 Garantía de Liderazgo `PRIMARY` Continuo y Consenso Sin Nodos Huérfanos en `SECONDARY` (RF-83)](#721-garantía-de-liderazgo-primary-continuo-y-consenso-sin-nodos-huérfanos-en-secondary-rf-83)
+   - [7.22 Sincronización Integral de Estado, Datos, Índices y Usuarios Asignados (RF-84)](#722-sincronización-integral-de-estado-datos-índices-y-usuarios-asignados-rf-84)
+   - [7.23 Creación Automática de Directorios desde `microprofile-config.properties` al Iniciar (RF-86)](#723-creación-automática-de-directorios-desde-microprofile-configproperties-al-iniciar-rf-86)
+   - [7.24 Resolución Prioritaria de `/conf/microprofile-config.properties` por Instancia (RF-88)](#724-resolución-prioritaria-de-confmicroprofile-configproperties-por-instancia-rf-88)
+   - [7.25 Soporte de `$HOME` como Sinónimo de `~`, Propiedad `jettra.clusterstate.path` y `create-nodes.sh` (RF-92)](#725-soporte-de-home-como-sinónimo-de--propiedad-jettraclusterstatepath-y-create-nodessh-rf-92)
 
 ---
 
@@ -4101,26 +4107,26 @@ jcmd <PID> VM.flags
 
 ---
 
-### 7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.cluster_state_config_dir` en `create-nodes.sh` (RF-68)
+### 7.17 Ajuste Interactivo de `jettra.storage.path` y `jettra.clusterstate.path` en `create-nodes.sh` (RF-68 / RF-92)
 
 Para adaptar el despliegue tanto a clústeres multi-máquina (donde cada servidor físico usa rutas estándar idénticas) como a nodos co-ubicados en un mismo host (que requieren aislamiento estricto de datos y `cluster-state.config`), [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) añade el menú:
 
 ```text
-___________________________________________________
-Ajustes del path en microprofile-config.properties
-(Ajuste jettra.store.path y jettra.cluster_state_config_dir)
-1. Mantener el mismo en todos los nodos
-2. Incrementar con el numero de nodo
-_______________________________________________________
-Seleccione 1 o 2 [2]:
+=============================================================================
+  Ajustes del path en microprofile-config.properties
+  (Ajuste jettra.storage.path y jettra.clusterstate.path)
+     1. Mantener el mismo en todos los nodos
+     2. Incrementar con el numero de nodo
+=============================================================================
+    Seleccione 1 o 2 [2]:
 ```
 
 * **Opción `1` — Mantener el mismo en todos los nodos:**
-  Conserva sin cambios los valores definidos en `src/main/resources/META-INF/microprofile-config.properties` para `jettra.storage.path` (ej. `~/jettra-storage/data`) y `jettra.cluster_state_config_dir` (ej. `~/jettra-cluster-state/`) en el `config/microprofile-config.properties` de todos los nodos creados.
+  Conserva sin cambios los valores definidos en `src/main/resources/META-INF/microprofile-config.properties` para `jettra.storage.path` (ej. `~/jettra-storage/data` o `$HOME/jettra-storage/data`) y `jettra.clusterstate.path` (ej. `~/jettra-storage/jettra-cluster-state` o `$HOME/jettra-storage/jettra-cluster-state`) en el `config/microprofile-config.properties` de todos los nodos creados, sin crear `~/jettra-cluster-state`.
 * **Opción `2` — Incrementar con el número de nodo (por defecto):**
-  Genera rutas numeradas independientes por nodo (`jettra-node-01`, `jettra-node-02`, ...) y crea los directorios correspondientes en disco:
-  * **Nodo `node-01`:** `jettra.storage.path = ~/jettra-storage-01/data` y `jettra.cluster_state_config_dir=~/jettra-cluster-state-01/`
-  * **Nodo `node-02`:** `jettra.storage.path = ~/jettra-storage-02/data` y `jettra.cluster_state_config_dir=~/jettra-cluster-state-02/`
+  Genera rutas numeradas independientes por nodo (`jettra-node-01`, `jettra-node-02`, ...) aplicando la misma regla de incremento tanto a `jettra.storage.path` como a `jettra.clusterstate.path`, y crea los directorios correspondientes en disco (sin crear `~/jettra-cluster-state`):
+  * **Nodo `node-01`:** `jettra.storage.path = ~/jettra-storage-01/data` y `jettra.clusterstate.path = ~/jettra-storage-01/jettra-cluster-state`
+  * **Nodo `node-02`:** `jettra.storage.path = ~/jettra-storage-02/data` y `jettra.clusterstate.path = ~/jettra-storage-02/jettra-cluster-state`
 * **Modo no interactivo:** Soporta el flag `--path-mode 1|2` (`-d 1|2`), el quinto argumento posicional o la variable `JETTRA_PATH_MODE=1|2` (por ejemplo: `./script/create-nodes.sh --nodes 3 --port-mode 2 --ip-mode 1 --heap 2 --path-mode 2`).
 
 
@@ -4232,6 +4238,43 @@ Para garantizar que cada instancia de **JettraStore** que se ejecute resuelva de
 1. **Prioridad de búsqueda en `JettraConfigValidator`:**
    * [`JettraConfigValidator.locateMicroProfileConfigFile()`](../src/main/java/io/jettra/store/core/JettraConfigValidator.java) y `locateExternalConfMicroProfileConfig()` verifican explícitamente `/conf/microprofile-config.properties`, `conf/microprofile-config.properties` y `../conf/microprofile-config.properties` antes de `/config/` y `config/` (y el `ENTRYPOINT` de [Dockerfile](../Dockerfile) también prioriza `/conf/microprofile-config.properties` si está montado).
 2. **Creación automática en cada instancia (`JettraStoreServer.start()`):**
-   * Al iniciar cada instancia (`JettraConfigValidator.validateAndBootstrapOrHalt(...)`, `JettraStoreConfig.load()` y `JettraStoreServer.start()`), `ensureConfiguredDirectoriesFromConfFile(...)` lee `jettra.storage.path` y `jettra.cluster_state_config_dir` (por ejemplo `~/jettra-storage-01/data` y `~/jettra-cluster-state-01/`), expande `~` y crea automáticamente ambos directorios con `Files.createDirectories(...)` si aún no existen.
+   * Al iniciar cada instancia (`JettraConfigValidator.validateAndBootstrapOrHalt(...)`, `JettraStoreConfig.load()` y `JettraStoreServer.start()`), `ensureConfiguredDirectoriesFromConfFile(...)` lee `jettra.storage.path` y `jettra.clusterstate.path` (con compatibilidad retroactiva para `jettra.cluster_state_config_dir`), expande `~` y `$HOME` y crea automáticamente ambos directorios con `Files.createDirectories(...)` si aún no existen.
+
+
+---
+
+### 7.25 Soporte de `$HOME` como Sinónimo de `~`, Propiedad `jettra.clusterstate.path` y `create-nodes.sh` (RF-92)
+
+A partir de **RF-92**, **JettraStore** unifica la expansión del directorio personal del usuario y la gestión de la ruta del archivo `cluster-state.config` tanto en el motor Java como en los scripts operativos y contenedores:
+
+1. **ACCION-0 — `$HOME` y `${HOME}` como sinónimos exactos de `~` en `microprofile-config.properties`:**
+   * En [`JettraConfigValidator.expandPathPlaceholders(...)`](../src/main/java/io/jettra/store/core/JettraConfigValidator.java), [`script/create-nodes.sh`](../script/create-nodes.sh), [`script/start-node.sh`](../script/start-node.sh) y [`Dockerfile`](../Dockerfile), las expresiones `~`, `$HOME` y `${HOME}` resuelven siempre al mismo directorio del usuario actual (`/home/<usuario>` / `user.home`).
+   * Por consiguiente, las siguientes definiciones en `microprofile-config.properties` representan exactamente la misma ruta en disco:
+     ```properties
+     jettra.storage.path =~/jettra-storage/data
+     # equivalente a:
+     jettra.storage.path =$HOME/jettra-storage/data
+
+     jettra.clusterstate.path =~/jettra-storage/jettra-cluster-state
+     # equivalente a:
+     jettra.clusterstate.path =$HOME/jettra-storage/jettra-cluster-state
+     ```
+
+2. **ACCION-1 — `create-nodes.sh` no crea `~/jettra-cluster-state`:**
+   * [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) dejó de usar o crear la ruta heredada `~/jettra-cluster-state` y ya no escribe `jettra.cluster_state_config_dir` en los nodos generados.
+   * Cada nodo se inicializa únicamente con los directorios correspondientes a `jettra.storage.path` y `jettra.clusterstate.path`.
+
+3. **ACCION-2 — Propiedad `jettra.clusterstate.path` y regla de incremento en `create-nodes.sh`:**
+   * La propiedad `jettra.clusterstate.path` en [`src/main/resources/META-INF/microprofile-config.properties`](../src/main/resources/META-INF/microprofile-config.properties) (por ejemplo `jettra.clusterstate.path =~/jettra-storage/jettra-cluster-state`) define el directorio donde cada instancia de **JettraStore** almacena y actualiza `cluster-state.config` (`<home>/jettra-storage/jettra-cluster-state/cluster-state.config`), manteniendo respaldo automático en `<jettra.storage.path>/jettra-cluster/state` si la propiedad se omite (RF-90) y compatibilidad con la clave heredada `jettra.cluster_state_config_dir` o la variable `JETTRA_CLUSTERSTATE_PATH`.
+   * Al ejecutar [`script/create-nodes.sh`](../script/create-nodes.sh), la opción elegida en el menú **"Ajustes del path en microprofile-config.properties"** (`--path-mode 1|2`) se aplica de manera idéntica a `jettra.storage.path` y a `jettra.clusterstate.path`:
+
+| Modo (`--path-mode`) | Valor base en `microprofile-config.properties` | Nodo `node-01` | Nodo `node-02` |
+|---|---|---|---|
+| `1` (Mantener igual) | `~/jettra-storage/data`<br>`~/jettra-storage/jettra-cluster-state` | `~/jettra-storage/data`<br>`~/jettra-storage/jettra-cluster-state` | `~/jettra-storage/data`<br>`~/jettra-storage/jettra-cluster-state` |
+| `2` (Incrementar por nodo) | `~/jettra-storage/data`<br>`~/jettra-storage/jettra-cluster-state` | `~/jettra-storage-01/data`<br>`~/jettra-storage-01/jettra-cluster-state` | `~/jettra-storage-02/data`<br>`~/jettra-storage-02/jettra-cluster-state` |
+| `2` (Con `$HOME`) | `$HOME/jettra-storage/data`<br>`$HOME/jettra-storage/jettra-cluster-state` | `$HOME/jettra-storage-01/data`<br>`$HOME/jettra-storage-01/jettra-cluster-state` | `$HOME/jettra-storage-02/data`<br>`$HOME/jettra-storage-02/jettra-cluster-state` |
+
+   * Tanto [`script/start-node.sh`](../script/start-node.sh) como [`Dockerfile`](../Dockerfile) leen `jettra.clusterstate.path` (y `JETTRA_CLUSTERSTATE_PATH`), expanden `~` y `$HOME`, y crean automáticamente el directorio antes de arrancar el nodo.
+
 
 
