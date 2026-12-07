@@ -36,9 +36,9 @@ fi
 JAVA_OPTS_DEFAULT="-Xms64m -Xmx256m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=128m -XX:+UseG1GC -XX:+UseStringDeduplication -XX:CICompilerCount=2 -XX:+UnlockExperimentalVMOptions -XX:+UseCompactObjectHeaders --enable-preview --enable-native-access=ALL-UNNAMED"
 
 STATE_DIR_ARG=""
-if [ -n "${JETTRA_CLUSTER_STATE_CONFIG_DIR:-}" ]; then
-    mkdir -p "${JETTRA_CLUSTER_STATE_CONFIG_DIR}"
-    STATE_DIR_ARG="-Djettra.cluster_state_config_dir=${JETTRA_CLUSTER_STATE_CONFIG_DIR}"
+if [ -n "${JETTRA_CLUSTERSTATE_PATH:-}" ]; then
+    mkdir -p "${JETTRA_CLUSTERSTATE_PATH}"
+    STATE_DIR_ARG="-Djettra.clusterstate.path=${JETTRA_CLUSTERSTATE_PATH}"
 fi
 
 CONN_DIR_VAL="${JETTRA_SHELL_CONNECTIONS_DIR:-$SCRIPT_DIR/connection}"

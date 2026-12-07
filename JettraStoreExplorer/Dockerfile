@@ -36,13 +36,14 @@ COPY --from=packager --chown=1000:1000 /staging/config/microprofile-config.prope
 COPY --from=packager --chown=1000:1000 /staging/start.sh /app/start.sh
 
 # Flags Java 25+ (Generational ZGC configurable en JAVA_OPTS + Compact Object Headers + Panama FFM)
-ENV SERVER_HOST=0.0.0.0 \
+ENV HOME=/app \
+    SERVER_HOST=0.0.0.0 \
     SERVER_PORT=8085 \
     STORAGE_MODE=OFF_HEAP \
     JETTRA_DOCKER_COMPOSE=true \
     MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties \
     JETTRA_CONNECTION_CONFIG_DIR=/app/config \
-    JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state \
+    JETTRA_CLUSTERSTATE_PATH=/app/cluster-state \
     JETTRA_EXPLORER_CONNECTIONS_DIR=/app/connection \
     JETTRA_EXPLORER_CONNECTIONS_FILE=/app/memory/connections.json \
     JETTRA_EXPLORER_CLUSTER_NODES_FILE=/app/memory/cluster_nodes.json \
@@ -60,4 +61,4 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=8s --retries=3 \
 
 USER 1000:1000
 
-ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" \"${JETTRA_EXPLORER_CONNECTIONS_DIR:-/app/connection}\" \"$(dirname \"${JETTRA_EXPLORER_CONNECTIONS_FILE:-/app/memory/connections.json}\")\" \"/app/memory/security\"; exec java $JAVA_OPTS -Dserver.host=\"${SERVER_HOST:-0.0.0.0}\" -Dserver.port=\"${SERVER_PORT:-8085}\" -Djettra.storage.mode=\"${STORAGE_MODE:-OFF_HEAP}\" -Dmicroprofile.config.file=\"${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}\" -Djettra.explorer.config.file=\"${JETTRA_EXPLORER_CONFIG_FILE:-${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}}\" -Djettra.connection.config.dir=\"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" -Djettra.cluster_state_config_dir=\"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" -Djettra.explorer.connections.dir=\"${JETTRA_EXPLORER_CONNECTIONS_DIR:-/app/connection}\" -Djettra.explorer.connections.file=\"${JETTRA_EXPLORER_CONNECTIONS_FILE:-/app/memory/connections.json}\" -Djettra.explorer.cluster.nodes.file=\"${JETTRA_EXPLORER_CLUSTER_NODES_FILE:-/app/memory/cluster_nodes.json}\" -Dcluster.multinode.active=\"${CLUSTER_MULTINODE_ACTIVE:-on}\" -Dcluster.ip.nodes=\"${CLUSTER_IP_NODES:-127.0.0.1:50001}\" -jar /app/JettraStoreExplorer.jar \"$@\"", "--"]
+ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTERSTATE_PATH:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" \"${JETTRA_EXPLORER_CONNECTIONS_DIR:-/app/connection}\" \"$(dirname \"${JETTRA_EXPLORER_CONNECTIONS_FILE:-/app/memory/connections.json}\")\" \"/app/memory/security\"; exec java $JAVA_OPTS -Dserver.host=\"${SERVER_HOST:-0.0.0.0}\" -Dserver.port=\"${SERVER_PORT:-8085}\" -Djettra.storage.mode=\"${STORAGE_MODE:-OFF_HEAP}\" -Dmicroprofile.config.file=\"${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}\" -Djettra.explorer.config.file=\"${JETTRA_EXPLORER_CONFIG_FILE:-${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}}\" -Djettra.connection.config.dir=\"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" -Djettra.clusterstate.path=\"${JETTRA_CLUSTERSTATE_PATH:-/app/cluster-state}\" -Djettra.explorer.connections.dir=\"${JETTRA_EXPLORER_CONNECTIONS_DIR:-/app/connection}\" -Djettra.explorer.connections.file=\"${JETTRA_EXPLORER_CONNECTIONS_FILE:-/app/memory/connections.json}\" -Djettra.explorer.cluster.nodes.file=\"${JETTRA_EXPLORER_CLUSTER_NODES_FILE:-/app/memory/cluster_nodes.json}\" -Dcluster.multinode.active=\"${CLUSTER_MULTINODE_ACTIVE:-on}\" -Dcluster.ip.nodes=\"${CLUSTER_IP_NODES:-127.0.0.1:50001}\" -jar /app/JettraStoreExplorer.jar \"$@\"", "--"]

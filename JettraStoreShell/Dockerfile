@@ -39,7 +39,7 @@ COPY --from=packager --chown=1000:1000 /staging/start.sh /app/start.sh
 ENV HOME=/home/jettra \
     MICROPROFILE_CONFIG_FILE=/app/config/microprofile-config.properties \
     JETTRA_CONNECTION_CONFIG_DIR=/app/config \
-    JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state \
+    JETTRA_CLUSTERSTATE_PATH=/app/cluster-state \
     JETTRA_SHELL_CONNECTIONS_DIR=/app/connection \
     JETTRA_SHELL_CONNECTIONS_FILE=/app/config/connections.properties \
     CLUSTER_MULTINODE_ACTIVE=on \
@@ -53,4 +53,4 @@ VOLUME ["/home/jettra/.jettra", "/app/config", "/app/cluster-state", "/app/conne
 
 USER 1000:1000
 
-ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" \"${JETTRA_SHELL_CONNECTIONS_DIR:-/app/connection}\" \"$(dirname \"${JETTRA_SHELL_CONNECTIONS_FILE:-/app/config/connections.properties}\")\"; exec java $JAVA_OPTS -Dmicroprofile.config.file=\"${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}\" -Djettra.shell.config.file=\"${JETTRA_SHELL_CONFIG_FILE:-${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}}\" -Djettra.connection.config.dir=\"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" -Djettra.cluster_state_config_dir=\"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/app/cluster-state}\" -Djettra.shell.connections.dir=\"${JETTRA_SHELL_CONNECTIONS_DIR:-/app/connection}\" -Djettra.shell.connections.file=\"${JETTRA_SHELL_CONNECTIONS_FILE:-/app/config/connections.properties}\" -Dcluster.multinode.active=\"${CLUSTER_MULTINODE_ACTIVE:-on}\" -Dcluster.ip.nodes=\"${CLUSTER_IP_NODES:-127.0.0.1:50001}\" -Djettra.host=\"${JETTRA_HOST:-127.0.0.1}\" -Djettra.port=\"${JETTRA_PORT:-50001}\" -jar /app/JettraStoreShell.jar \"$@\"", "--"]
+ENTRYPOINT ["sh", "-c", "mkdir -p \"${JETTRA_CLUSTERSTATE_PATH:-/app/cluster-state}\" \"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" \"${JETTRA_SHELL_CONNECTIONS_DIR:-/app/connection}\" \"$(dirname \"${JETTRA_SHELL_CONNECTIONS_FILE:-/app/config/connections.properties}\")\"; exec java $JAVA_OPTS -Dmicroprofile.config.file=\"${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}\" -Djettra.shell.config.file=\"${JETTRA_SHELL_CONFIG_FILE:-${MICROPROFILE_CONFIG_FILE:-/app/config/microprofile-config.properties}}\" -Djettra.connection.config.dir=\"${JETTRA_CONNECTION_CONFIG_DIR:-/app/config}\" -Djettra.clusterstate.path=\"${JETTRA_CLUSTERSTATE_PATH:-/app/cluster-state}\" -Djettra.shell.connections.dir=\"${JETTRA_SHELL_CONNECTIONS_DIR:-/app/connection}\" -Djettra.shell.connections.file=\"${JETTRA_SHELL_CONNECTIONS_FILE:-/app/config/connections.properties}\" -Dcluster.multinode.active=\"${CLUSTER_MULTINODE_ACTIVE:-on}\" -Dcluster.ip.nodes=\"${CLUSTER_IP_NODES:-127.0.0.1:50001}\" -Djettra.host=\"${JETTRA_HOST:-127.0.0.1}\" -Djettra.port=\"${JETTRA_PORT:-50001}\" -jar /app/JettraStoreShell.jar \"$@\"", "--"]

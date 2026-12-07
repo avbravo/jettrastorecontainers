@@ -67,6 +67,7 @@
    - [7.23 Creación Automática de Directorios desde `microprofile-config.properties` al Iniciar (RF-86)](#723-creación-automática-de-directorios-desde-microprofile-configproperties-al-iniciar-rf-86)
    - [7.24 Resolución Prioritaria de `/conf/microprofile-config.properties` por Instancia (RF-88)](#724-resolución-prioritaria-de-confmicroprofile-configproperties-por-instancia-rf-88)
    - [7.25 Soporte de `$HOME` como Sinónimo de `~`, Propiedad `jettra.clusterstate.path` y `create-nodes.sh` (RF-92)](#725-soporte-de-home-como-sinónimo-de--propiedad-jettraclusterstatepath-y-create-nodessh-rf-92)
+   - [7.26 Adaptación de Imágenes Docker, `Dockerfile` y `docker-compose.yml` a `jettra.clusterstate.path` y `HOME=/jettra` (RF-96)](#726-adaptación-de-imágenes-docker-dockerfile-y-docker-composeyml-a-jettraclusterstatepath-y-homejettra-rf-96)
 
 ---
 
@@ -1834,7 +1835,7 @@ Por defecto, `JettraStore` inicia **sin instalar automáticamente** bases de dat
 Cuando se añade o se expulsa un nodo desde **JettraStoreExplorer** o **JettraStoreShell**:
 1. Se actualiza la topología consultando y sincronizando el estado del nodo `PRIMARY` (`cluster-state.config`).
 2. Se transmite el nuevo archivo `cluster-state.config` mediante la trama binaria Raft `TYPE_SYNC_CLUSTER_CONFIG` (`0x17`) al nodo `PRIMARY` y a los nodos `SECONDARY`.
-3. Cada nodo actualiza su `cluster-state.config` local dentro de `jettra.cluster_state_config_dir`, refresca los *peers* en `DynamicRingEngine` y publica un evento en `JettraClusterEventBus` visible en tiempo real en `/map`.
+3. Cada nodo actualiza su `cluster-state.config` local dentro de `jettra.clusterstate.path`, refresca los *peers* en `DynamicRingEngine` y publica un evento en `JettraClusterEventBus` visible en tiempo real en `/map`.
 
 
 ### 4.4 Sincronización de Nuevos Nodos y Consistencia Zero-Downtime
@@ -1894,13 +1895,13 @@ REMOVE NODE node-04
 ### 5.1 Archivo `microprofile-config.properties` (Identidad del Nodo, Red, Estado Persistente y Parámetros del Motor)
 
 JettraStore implementa una arquitectura de configuración limpia, moderna y libre de duplicidad alineada con **Eclipse MicroProfile Config 3.1** y **Jakarta EE**, separando con precisión:
-1. **`microprofile-config.properties`:** Identifica el nodo local (`cluster.node.id`, `cluster.node.role`) y sus endpoints locales (`cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port`), define su ruta propia de almacenamiento físico (`jettra.storage.path`) y su directorio de estado de clúster (`jettra.cluster_state_config_dir`), y configura todos los parámetros internos del motor (memoria Off-Heap Panama FFM, modo de almacenamiento por defecto `OFF_HEAP`, `JettraPolice`, índices, consultas, seguridad `JettraJWT` y arranque limpio sin bases de muestra).
-2. **`cluster-state.config` (en `jettra.cluster_state_config_dir`):** Fuente autoritativa y persistente de la topología viva del clúster (`PRIMARY`/`SECONDARY`, IPs, puertos gRPC/REST, estado `RUNNING`/`STOPPED`/`STANDBY` y `cluster.state.version`), replicada atómicamente desde el `PRIMARY` a todos los nodos `SECONDARY`.
-3. **`cluster.config` / `cluster.conf` (opcional, exclusivo del `PRIMARY`):** Semilla estática de solo lectura que **únicamente el nodo `PRIMARY`** puede cargar de forma opcional al arrancar por primera vez (cuando aún no existe `cluster-state.config`) hacia `jettra.cluster_state_config_dir`. Los nodos **`SECONDARY`** no utilizan ni requieren `cluster.config`: arrancan con sus propios `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` en modo `STANDBY` y reciben `cluster-state.config` directamente desde el `PRIMARY`.
+1. **`microprofile-config.properties`:** Identifica el nodo local (`cluster.node.id`, `cluster.node.role`) y sus endpoints locales (`cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port`), define su ruta propia de almacenamiento físico (`jettra.storage.path`) y su directorio de estado de clúster (`jettra.clusterstate.path`), y configura todos los parámetros internos del motor (memoria Off-Heap Panama FFM, modo de almacenamiento por defecto `OFF_HEAP`, `JettraPolice`, índices, consultas, seguridad `JettraJWT` y arranque limpio sin bases de muestra).
+2. **`cluster-state.config` (en `jettra.clusterstate.path`):** Fuente autoritativa y persistente de la topología viva del clúster (`PRIMARY`/`SECONDARY`, IPs, puertos gRPC/REST, estado `RUNNING`/`STOPPED`/`STANDBY` y `cluster.state.version`), replicada atómicamente desde el `PRIMARY` a todos los nodos `SECONDARY`.
+3. **`cluster.config` / `cluster.conf` (opcional, exclusivo del `PRIMARY`):** Semilla estática de solo lectura que **únicamente el nodo `PRIMARY`** puede cargar de forma opcional al arrancar por primera vez (cuando aún no existe `cluster-state.config`) hacia `jettra.clusterstate.path`. Los nodos **`SECONDARY`** no utilizan ni requieren `cluster.config`: arrancan con sus propios `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` en modo `STANDBY` y reciben `cluster-state.config` directamente desde el `PRIMARY`.
 
 El archivo estándar `microprofile-config.properties` reside en `META-INF/microprofile-config.properties` (o en la raíz del classpath), en la carpeta `config/` de cada nodo (`config/microprofile-config.properties`) o en el directorio de trabajo donde se ejecute el JAR.
 
-##### 5.1.1 Identidad Local (`cluster.node.*`), Estado Persistente (`jettra.cluster_state_config_dir`) y Comportamiento `PRIMARY` vs `SECONDARY`
+##### 5.1.1 Identidad Local (`cluster.node.*`), Estado Persistente (`jettra.clusterstate.path`) y Comportamiento `PRIMARY` vs `SECONDARY`
 * **Identidad y Endpoints Locales del Nodo:**
   ```properties
   cluster.node.id=node-01
@@ -1909,20 +1910,20 @@ El archivo estándar `microprofile-config.properties` reside en `META-INF/microp
   cluster.node.grpc.port=50001
   cluster.node.rest.port=60001
   jettra.storage.path=~/jettra-storage-01/data
-  jettra.cluster_state_config_dir=~/jettra-cluster-state/
+  jettra.clusterstate.path=~/jettra-cluster-state/
   ```
-* **Nodo `PRIMARY`:** Puede especificar o no `cluster.config`/`cluster.conf` (validando coherencia si se suministra) para inicializar `cluster-state.config` en `jettra.cluster_state_config_dir`. Una vez creado `cluster-state.config`, éste prevalece en reinicios sucesivos.
-* **Nodo `SECONDARY`:** Ignora `cluster.config`/`cluster.conf`, inicia con `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` en modo `STANDBY` (escuchando en red), y al ser detectado por el `PRIMARY` o añadido mediante `JettraStoreDriver`, `JettraStoreShell` o `JettraStoreExplorer`, recibe y almacena atómicamente `cluster-state.config` dentro de su `jettra.cluster_state_config_dir`.
-* **Scripts operativos bare-metal (`script/create-nodes.sh` y `script/start-node.sh`):** Generan e inician automáticamente nodos `PRIMARY` y `SECONDARY` inyectando `cluster.node.*`, `jettra.storage.path` y `jettra.cluster_state_config_dir`, omitiendo `cluster.config` en nodos `SECONDARY`.
+* **Nodo `PRIMARY`:** Puede especificar o no `cluster.config`/`cluster.conf` (validando coherencia si se suministra) para inicializar `cluster-state.config` en `jettra.clusterstate.path`. Una vez creado `cluster-state.config`, éste prevalece en reinicios sucesivos.
+* **Nodo `SECONDARY`:** Ignora `cluster.config`/`cluster.conf`, inicia con `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` en modo `STANDBY` (escuchando en red), y al ser detectado por el `PRIMARY` o añadido mediante `JettraStoreDriver`, `JettraStoreShell` o `JettraStoreExplorer`, recibe y almacena atómicamente `cluster-state.config` dentro de su `jettra.clusterstate.path`.
+* **Scripts operativos bare-metal (`script/create-nodes.sh` y `script/start-node.sh`):** Generan e inician automáticamente nodos `PRIMARY` y `SECONDARY` inyectando `cluster.node.*`, `jettra.storage.path` y `jettra.clusterstate.path`, omitiendo `cluster.config` en nodos `SECONDARY`.
 * **Persistencia real por modo y respaldo de pruebas:** Los tres modos de almacenamiento (`OFF_HEAP` por defecto, `DISK_MEMORY` y `JVM_RAM`) persisten los datos en `jettra.storage.path`, y durante pruebas automatizadas `JettraClusterStateBackupManager` (RF-34) respalda y restaura `cluster-state.config-backup` para no contaminar el estado de producción.
 
 ##### 5.1.2 Prioridad de Resolución
 El orden de resolución de parámetros en tiempo de ejecución cumple la especificación MicroProfile Config:
-1. **Propiedades del sistema JVM** pasadas como argumentos `-D` (ej. `-Dcluster.node.id=node-01`, `-Dcluster.node.role=PRIMARY`, `-Dcluster.node.ip=192.168.10.11`, `-Dcluster.node.grpc.port=50001`, `-Dcluster.node.rest.port=60001`, `-Djettra.cluster_state_config_dir=...`). Tienen la **máxima prioridad**.
-2. **Variables de entorno del sistema** (ej. `CLUSTER_NODE_ID`, `CLUSTER_NODE_ROLE`, `CLUSTER_NODE_IP`, `CLUSTER_NODE_GRPC_PORT`, `CLUSTER_NODE_REST_PORT`, `JETTRA_CLUSTER_STATE_CONFIG_DIR`, `JETTRA_STORAGE_PATH`), ideales para Docker y Kubernetes.
+1. **Propiedades del sistema JVM** pasadas como argumentos `-D` (ej. `-Dcluster.node.id=node-01`, `-Dcluster.node.role=PRIMARY`, `-Dcluster.node.ip=192.168.10.11`, `-Dcluster.node.grpc.port=50001`, `-Dcluster.node.rest.port=60001`, `-Djettra.clusterstate.path=...`). Tienen la **máxima prioridad**.
+2. **Variables de entorno del sistema** (ej. `CLUSTER_NODE_ID`, `CLUSTER_NODE_ROLE`, `CLUSTER_NODE_IP`, `CLUSTER_NODE_GRPC_PORT`, `CLUSTER_NODE_REST_PORT`, `JETTRA_CLUSTERSTATE_PATH`, `JETTRA_STORAGE_PATH`), ideales para Docker y Kubernetes.
 3. **Archivo de configuración externa** especificado mediante `-Dmicroprofile.config.file=...` o variable `MP_CONFIG_FILE`.
 4. **Archivo de configuración del nodo en disco (`microprofile-config.properties`)** localizado en `config/microprofile-config.properties` o `./microprofile-config.properties`.
-5. **Estado persistente `cluster-state.config`** en `jettra.cluster_state_config_dir` (o semilla opcional `cluster.config` únicamente en `PRIMARY`).
+5. **Estado persistente `cluster-state.config`** en `jettra.clusterstate.path` (o semilla opcional `cluster.config` únicamente en `PRIMARY`).
 6. **Valores predeterminados embebidos** en el classpath (`META-INF/microprofile-config.properties`).
 
 ##### 5.1.3 Parámetro `cluster.multinode.active` (Activación del Algoritmo de Consenso Distribuido)
@@ -1944,7 +1945,7 @@ La propiedad `cluster.multinode.active` define si JettraStore opera en modo dist
 | :--- | :--- | :--- | :--- |
 | **Perfil** | `mp.config.profile` | `production` | Perfil activo de Eclipse MicroProfile Config 3.1. |
 | **Almacenamiento** | `jettra.storage.path` | `~/jettra-storage-01/data` | Directorio físico exclusivo del nodo para archivos `.jettra` e índices (`<path>/indexes`). |
-| **Estado Clúster** | `jettra.cluster_state_config_dir` | `~/jettra-cluster-state/` | Directorio persistente donde cada nodo almacena `cluster-state.config` (creado automáticamente si no existe). |
+| **Estado Clúster** | `jettra.clusterstate.path` | `~/jettra-cluster-state/` | Directorio persistente donde cada nodo almacena `cluster-state.config` (creado automáticamente si no existe). |
 | **Identidad y Red** | `cluster.node.id` | `node-01` | Identificador único del nodo en el clúster. |
 | **Identidad y Red** | `cluster.node.role` | `PRIMARY` | Rol inicial del nodo (`PRIMARY` o `SECONDARY`). Solo `PRIMARY` admite semilla opcional `cluster.conf`/`cluster.config`. |
 | **Identidad y Red** | `cluster.node.ip` | `127.0.0.1` | Dirección IP o hostname anunciado por el nodo en la red. |
@@ -2000,7 +2001,7 @@ La propiedad `cluster.multinode.active` define si JettraStore opera en modo dist
 mp.config.profile=production
 jettra.storage.path = ~/jettra-storage-01/data
 # Configuración para almacenamiento permanente del estado persistente del clúster (cluster-state.config)
-jettra.cluster_state_config_dir=~/jettra-cluster-state/
+jettra.clusterstate.path=~/jettra-cluster-state/
 
 # Identificador, Rol y Endpoints del Nodo Local en el Clúster
 cluster.node.id=node-01
@@ -2298,7 +2299,7 @@ Este capítulo reúne la referencia oficial y actualizada de contenerización de
 La imagen oficial de **JettraStore** utiliza una construcción multi-etapa sobre `bellsoft/liberica-runtime-container:jre-25-stream-musl` optimizada para bajo consumo de RAM/CPU (~128 MB reservado, 640 MB límite), ejecutándose como usuario no-root (`UID 1000:1000`) con tres volúmenes persistentes independientes:
 * `/jettra/data`: archivos `.jettra` e índices (`<storage>/indexes`).
 * `/jettra/checkpoint`: checkpoints opcionales de CRaC/CRIU.
-* `/jettra/cluster-state`: directorio permanente configurado por `jettra.cluster_state_config_dir` donde cada nodo almacena `cluster-state.config`.
+* `/jettra/cluster-state`: directorio permanente configurado por `jettra.clusterstate.path` donde cada nodo almacena `cluster-state.config`.
 
 #### Referencia de Variables de Entorno (`microprofile-config.properties` ↔ Docker `ENV`)
 
@@ -2309,7 +2310,7 @@ La imagen oficial de **JettraStore** utiliza una construcción multi-etapa sobre
 | `cluster.node.ip` | `CLUSTER_NODE_IP` *(fallback `JETTRA_NODE_IP`)* | `0.0.0.0` | Dirección IP o hostname anunciado por el nodo en la red. |
 | `cluster.node.grpc.port` | `CLUSTER_NODE_GRPC_PORT` *(fallback `JETTRA_GRPC_PORT`)* | `50001` | Puerto TCP de replicación Raft y protocolo `JettraStoreDriver`. |
 | `cluster.node.rest.port` | `CLUSTER_NODE_REST_PORT` *(fallback `JETTRA_REST_PORT`)* | `60001` | Puerto HTTP de API REST y endpoint `/api/v1/health`. |
-| `jettra.cluster_state_config_dir` | `JETTRA_CLUSTER_STATE_CONFIG_DIR` | `/jettra/cluster-state` | Directorio persistente donde cada nodo almacena `cluster-state.config`. |
+| `jettra.clusterstate.path` | `JETTRA_CLUSTERSTATE_PATH` | `/jettra/cluster-state` | Directorio persistente donde cada nodo almacena `cluster-state.config`. |
 | `cluster.config.path` *(solo `PRIMARY`)* | `JETTRA_CLUSTER_CONFIG_PATH` | *(opcional)* | Ruta opcional al archivo semilla `cluster.conf` / `cluster.config` únicamente en `PRIMARY`. |
 | `cluster.multinode.active` | `JETTRA_MULTINODE_ACTIVE` | `on` | Activa (`on`) o desactiva (`off`) el transporte Raft y replicación multinodo. |
 | `jettra.storage.mode` | `JETTRA_STORAGE_MODE` | `OFF_HEAP` | Motor de almacenamiento (`OFF_HEAP`, `DISK_MEMORY`, `JVM_RAM`). |
@@ -2353,7 +2354,8 @@ COPY --from=packager --chown=1000:1000 /staging/JettraStore.jar /app/JettraStore
 COPY --from=packager --chown=1000:1000 /staging/config/ /app/config/
 
 # Flags Java 25+ y propiedades MicroProfile Config (cluster.node.*) optimizadas para contenedores
-ENV CLUSTER_NODE_ID=node-01 \
+ENV HOME=/jettra \
+    CLUSTER_NODE_ID=node-01 \
     CLUSTER_NODE_ROLE=PRIMARY \
     CLUSTER_NODE_IP=0.0.0.0 \
     CLUSTER_NODE_GRPC_PORT=50001 \
@@ -2362,7 +2364,7 @@ ENV CLUSTER_NODE_ID=node-01 \
     JETTRA_NODE_ROLE=PRIMARY \
     JETTRA_NODE_IP=0.0.0.0 \
     JETTRA_STORAGE_PATH=/jettra/data \
-    JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state \
+    JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state \
     JETTRA_STORAGE_MODE=OFF_HEAP \
     JETTRA_MULTINODE_ACTIVE=on \
     JETTRA_CRAC_CHECKPOINT_PATH=/jettra/checkpoint \
@@ -2377,7 +2379,7 @@ ENV CLUSTER_NODE_ID=node-01 \
 
 EXPOSE 60001 50001
 
-VOLUME ["/jettra/data", "/jettra/checkpoint", "/jettra/cluster-state"]
+VOLUME ["/jettra/data", "/jettra/checkpoint"]
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=8s --retries=3 \
     CMD curl -fsS http://localhost:${CLUSTER_NODE_REST_PORT:-${JETTRA_REST_PORT:-60001}}/api/v1/health || exit 1
@@ -2388,8 +2390,12 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
         echo '[CRaC] Restaurando JettraStore desde checkpoint CRIU en '$JETTRA_CRAC_CHECKPOINT_PATH'...'; \
         exec java -XX:CRaCRestoreFrom=$JETTRA_CRAC_CHECKPOINT_PATH; \
     else \
-        STATE_DIR=\"${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}\"; \
-        mkdir -p \"$STATE_DIR\" \"${JETTRA_STORAGE_PATH:-/jettra/data}\"; \
+        HOME=\"${HOME:-/jettra}\"; \
+        if [ \"$HOME\" = \"/\" ]; then HOME=\"/jettra\"; fi; \
+        export HOME; \
+        STORAGE_DIR=\"${JETTRA_STORAGE_PATH:-/jettra/data}\"; \
+        STATE_DIR=\"${JETTRA_CLUSTERSTATE_PATH:-${STORAGE_DIR}/jettra-cluster-state}\"; \
+        mkdir -p \"$STORAGE_DIR\" \"$STATE_DIR\"; \
         NODE_ID_VAL=\"${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}\"; \
         ROLE_UPPER=$(printf '%s' \"${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}\" | tr '[:lower:]' '[:upper:]'); \
         NODE_IP_VAL=\"${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-0.0.0.0}}\"; \
@@ -2421,7 +2427,7 @@ ENTRYPOINT ["sh", "-c", "if [ \"$JETTRA_CRAC_RESTORE\" = \"true\" ] && [ -d \"$J
             -Dcluster.node.grpc.port=${GRPC_PORT_VAL} \
             -Dcluster.node.rest.port=${REST_PORT_VAL} \
             -Djettra.storage.path=${JETTRA_STORAGE_PATH:-/jettra/data} \
-            -Djettra.cluster_state_config_dir=${STATE_DIR} \
+            -Djettra.clusterstate.path=${STATE_DIR} \
             -Djettra.storage.mode=${JETTRA_STORAGE_MODE:-OFF_HEAP} \
             -Dcluster.multinode.active=${JETTRA_MULTINODE_ACTIVE:-on} \
             -Djettra.samples.autoload=${JETTRA_SAMPLES_AUTOLOAD:-false} \
@@ -2477,8 +2483,8 @@ Para permitir un escalado **sin límite de nodos** y evitar inconsistencias de a
 
 | Rol de Arranque | ¿Usa `cluster.config` / `cluster.conf`? | Comportamiento al Iniciar | Persistencia de `cluster-state.config` |
 | :--- | :---: | :--- | :--- |
-| **`PRIMARY`** | **Opcional (exclusivo del `PRIMARY`)** | Si no existe `cluster-state.config`, puede sembrar la topología inicial desde `cluster.config`/`cluster.conf` o desde `JETTRA_CLUSTER_PEERS`. Una vez creado `cluster-state.config`, éste prevalece siempre en reinicios posteriores. | Persiste atómicamente (`.tmp` + `fsync` + `ATOMIC_MOVE`) en `<jettra.cluster_state_config_dir>/cluster-state.config`. |
-| **`SECONDARY`** | **No (nunca requiere ni monta `cluster.config`)** | Arranca escuchando en `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` en modo **`STANDBY`**, esperando ser detectado por el `PRIMARY` (si figura en sus pares) o añadido dinámicamente mediante `JettraStoreDriver`, `JettraStoreShell` o `JettraStoreExplorer`. | En cuanto es detectado o incorporado, recibe automáticamente `cluster-state.config` vía Raft (`TYPE_SYNC_CLUSTER_CONFIG`), lo persiste en su volumen local `jettra.cluster_state_config_dir` y pasa a `RUNNING`. |
+| **`PRIMARY`** | **Opcional (exclusivo del `PRIMARY`)** | Si no existe `cluster-state.config`, puede sembrar la topología inicial desde `cluster.config`/`cluster.conf` o desde `JETTRA_CLUSTER_PEERS`. Una vez creado `cluster-state.config`, éste prevalece siempre en reinicios posteriores. | Persiste atómicamente (`.tmp` + `fsync` + `ATOMIC_MOVE`) en `<jettra.clusterstate.path>/cluster-state.config`. |
+| **`SECONDARY`** | **No (nunca requiere ni monta `cluster.config`)** | Arranca escuchando en `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` en modo **`STANDBY`**, esperando ser detectado por el `PRIMARY` (si figura en sus pares) o añadido dinámicamente mediante `JettraStoreDriver`, `JettraStoreShell` o `JettraStoreExplorer`. | En cuanto es detectado o incorporado, recibe automáticamente `cluster-state.config` vía Raft (`TYPE_SYNC_CLUSTER_CONFIG`), lo persiste en su volumen local `jettra.clusterstate.path` y pasa a `RUNNING`. |
 
 ---
 
@@ -2520,7 +2526,7 @@ docker compose -f docker-compose.yml down
 # Utiliza network_mode: host y resuelve automáticamente la IP real de la máquina
 # mediante $(hostname -I | awk '{print $1}') (con fallback ip -4 route en Alpaquita/BusyBox)
 # cuando CLUSTER_NODE_IP=AUTO (valor por defecto).
-# Persiste cluster-state.config en jettra.cluster_state_config_dir (/jettra/cluster-state).
+# Persiste cluster-state.config en jettra.clusterstate.path (/jettra/cluster-state).
 # Solo el nodo PRIMARY puede recibir opcionalmente cluster.config vía JETTRA_CLUSTER_CONFIG_PATH.
 #
 # ------------------------------------------------------------------------------
@@ -2615,7 +2621,7 @@ services:
       - JETTRA_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
       - JETTRA_STORAGE_PATH=/jettra/data
       - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
+      - JETTRA_CLUSTERSTATE_PATH=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
       - JETTRA_CLUSTER_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
@@ -2632,7 +2638,7 @@ services:
       - sh
       - -c
       - |
-        STATE_DIR="$${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}"
+        STATE_DIR="$${JETTRA_CLUSTERSTATE_PATH:-/jettra/cluster-state}"
         mkdir -p "$$STATE_DIR" "$${JETTRA_STORAGE_PATH:-/jettra/data}"
         NODE_ID_VAL="$${CLUSTER_NODE_ID:-$${JETTRA_NODE_ID:-node-01}}"
         ROLE_UPPER=$$(printf '%s' "$${CLUSTER_NODE_ROLE:-$${JETTRA_NODE_ROLE:-PRIMARY}}" | tr '[:lower:]' '[:upper:]')
@@ -2666,7 +2672,7 @@ services:
           -Dcluster.node.grpc.port=$$GRPC_PORT_VAL \
           -Dcluster.node.rest.port=$$REST_PORT_VAL \
           -Djettra.storage.path=$${JETTRA_STORAGE_PATH:-/jettra/data} \
-          -Djettra.cluster_state_config_dir=$$STATE_DIR \
+          -Djettra.clusterstate.path=$$STATE_DIR \
           -Djettra.storage.mode=$${JETTRA_STORAGE_MODE:-OFF_HEAP} \
           -Dcluster.multinode.active=$${JETTRA_MULTINODE_ACTIVE:-on} \
           -Djettra.samples.autoload=$${JETTRA_SAMPLES_AUTOLOAD:-false} \
@@ -2771,7 +2777,7 @@ services:
       - JETTRA_REST_PORT=${JETTRA_NODE1_REST_PORT:-60001}
       - JETTRA_STORAGE_PATH=/jettra/data
       - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
+      - JETTRA_CLUSTERSTATE_PATH=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=on
       - JETTRA_CLUSTER_MULTINODE_ACTIVE=on
@@ -2821,7 +2827,7 @@ services:
       - JETTRA_REST_PORT=${JETTRA_NODE2_REST_PORT:-60002}
       - JETTRA_STORAGE_PATH=/jettra/data
       - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
+      - JETTRA_CLUSTERSTATE_PATH=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=on
       - JETTRA_CLUSTER_MULTINODE_ACTIVE=on
@@ -2871,7 +2877,7 @@ services:
       - JETTRA_REST_PORT=${JETTRA_NODE3_REST_PORT:-60003}
       - JETTRA_STORAGE_PATH=/jettra/data
       - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
+      - JETTRA_CLUSTERSTATE_PATH=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=on
       - JETTRA_CLUSTER_MULTINODE_ACTIVE=on
@@ -3407,7 +3413,7 @@ docker run -d \
   -e CLUSTER_NODE_IP=127.0.0.1 \
   -e CLUSTER_NODE_GRPC_PORT=50001 \
   -e CLUSTER_NODE_REST_PORT=60001 \
-  -e JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state \
+  -e JETTRA_CLUSTERSTATE_PATH=/jettra/cluster-state \
   -v jettradata:/jettra/data \
   -v jettrastate:/jettra/cluster-state \
   avbravo/jettrastore:1.0-SNAPSHOT
@@ -3425,7 +3431,7 @@ docker run -d \
 # Generar estructura aislada de nodos locales
 ./script/create-nodes.sh
 
-# Iniciar un nodo PRIMARY o SECONDARY inyectando cluster.node.* y jettra.cluster_state_config_dir
+# Iniciar un nodo PRIMARY o SECONDARY inyectando cluster.node.* y jettra.clusterstate.path
 ./script/start-node.sh --id node-01 --role PRIMARY --ip 192.168.60.243 --grpc 50001 --rest 60001
 ./script/start-node.sh --id node-02 --role SECONDARY --ip 192.168.60.246 --grpc 50001 --rest 60001
 ```
@@ -3437,7 +3443,7 @@ java --enable-preview --enable-native-access=ALL-UNNAMED -Xms128m -Xmx512m \
   -Dcluster.node.id=node-01 -Dcluster.node.role=PRIMARY -Dcluster.node.ip=192.168.60.243 \
   -Dcluster.node.grpc.port=50001 -Dcluster.node.rest.port=60001 \
   -Djettra.storage.path=/var/lib/jettrastore/data \
-  -Djettra.cluster_state_config_dir=/var/lib/jettrastore/cluster-state \
+  -Djettra.clusterstate.path=/var/lib/jettrastore/cluster-state \
   -Dcluster.config.path=/opt/jettrastore/config/cluster.config \
   -Dcluster.multinode.active=on \
   -jar target/JettraStore-1.0-SNAPSHOT-uber.jar
@@ -3447,7 +3453,7 @@ java --enable-preview --enable-native-access=ALL-UNNAMED -Xms128m -Xmx512m \
   -Dcluster.node.id=node-02 -Dcluster.node.role=SECONDARY -Dcluster.node.ip=192.168.60.246 \
   -Dcluster.node.grpc.port=50001 -Dcluster.node.rest.port=60001 \
   -Djettra.storage.path=/var/lib/jettrastore/data \
-  -Djettra.cluster_state_config_dir=/var/lib/jettrastore/cluster-state \
+  -Djettra.clusterstate.path=/var/lib/jettrastore/cluster-state \
   -Dcluster.multinode.active=on \
   -jar target/JettraStore-1.0-SNAPSHOT-uber.jar
 ```
@@ -3620,22 +3626,22 @@ cd ../JettraStoreShell && mvn test
 1. **Cierre garantizado de instancias y procesos de prueba (`mvn clean verify`):**
    - `JettraStoreServer`, `JettraClusterTransportServer` y `App` (`JettraStoreExplorer`) mantienen un registro central de instancias iniciadas en la JVM junto con `stopAllActiveServers()` / `stopAllActiveTransports()` / `stopAllApplications()` y *Shutdown Hooks* automáticos.
    - Al concluir cada método de prueba (`finally`), cada suite (`@AfterAll`) y al finalizar `mvn clean verify`, se detienen todas las instancias de prueba, se cierran los subprocesos hijos lanzados por el test (sin afectar nunca procesos externos ajenos a la ejecución de prueba) y se verifica mediante `awaitTcpPortAvailable(...)` que todos los puertos TCP/gRPC/REST queden liberados.
-   - `JettraClusterStateBackupManager` respalda automáticamente cualquier `cluster-state.config` preexistente en `jettra.cluster_state_config_dir` como `cluster-state.config-backup` y lo restaura al finalizar la suite.
+   - `JettraClusterStateBackupManager` respalda automáticamente cualquier `cluster-state.config` preexistente en `jettra.clusterstate.path` como `cluster-state.config-backup` y lo restaura al finalizar la suite.
 
 2. **`Dockerfile` y manifiestos `docker-compose` bajo modelo `PRIMARY` / `SECONDARY`:**
    - **Nodo `PRIMARY` (`jettra-node-01`):** Único servicio que monta o utiliza `cluster.config` (`JETTRA_CLUSTER_CONFIG_PATH=/jettra/config/cluster.config`) como semilla inicial cuando aún no existe `cluster-state.config` en `/jettra/cluster-state`.
-   - **Nodos `SECONDARY` (`jettra-node-02`, `jettra-node-03`, ...):** En `docker-compose.yml`, `JettraStore/docker/docker-compose.yml`, `JettraStore/docker/hub/docker-compose-hub.yml` (`avbravo/jettrastore:1.0-SNAPSHOT`), `JettraStore/docker/ip/docker-compose-node-servers.yml` y `docker-compose-only-node-servers.yml`, arrancan **sin exigir `cluster.config`**, persisten `/jettra/cluster-state` (`JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state`) en su volumen dedicado y esperan detección por el `PRIMARY` o incorporación dinámica para recibir `cluster-state.config`.
-   - **Shell y Explorer:** `JettraStoreShell/Dockerfile`, `JettraStoreExplorer/Dockerfile` y sus `docker-compose.yml` no requieren `cluster.config`; persisten `connection.config` en `/app/config` (`JETTRA_CONNECTION_CONFIG_DIR=/app/config`), se conectan mediante `CLUSTER_IP_NODES` (`cluster.ip.nodes`) y persisten su caché de estado en `/app/cluster-state` (`JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state`).
+   - **Nodos `SECONDARY` (`jettra-node-02`, `jettra-node-03`, ...):** En `docker-compose.yml`, `JettraStore/docker/docker-compose.yml`, `JettraStore/docker/hub/docker-compose-hub.yml` (`avbravo/jettrastore:1.0-SNAPSHOT`), `JettraStore/docker/ip/docker-compose-node-servers.yml` y `docker-compose-only-node-servers.yml`, arrancan **sin exigir `cluster.config`**, persisten `/jettra/cluster-state` (`JETTRA_CLUSTERSTATE_PATH=/jettra/cluster-state`) en su volumen dedicado y esperan detección por el `PRIMARY` o incorporación dinámica para recibir `cluster-state.config`.
+   - **Shell y Explorer:** `JettraStoreShell/Dockerfile`, `JettraStoreExplorer/Dockerfile` y sus `docker-compose.yml` no requieren `cluster.config`; persisten `connection.config` en `/app/config` (`JETTRA_CONNECTION_CONFIG_DIR=/app/config`), se conectan mediante `CLUSTER_IP_NODES` (`cluster.ip.nodes`) y persisten su caché de estado en `/app/cluster-state` (`JETTRA_CLUSTERSTATE_PATH=/app/cluster-state`).
 
 3. **Arranque por rol en `script/start-node.sh`:**
    ```bash
-   # Nodo PRIMARY (resuelve cluster.config y jettra.cluster_state_config_dir)
+   # Nodo PRIMARY (resuelve cluster.config y jettra.clusterstate.path)
    ./script/start-node.sh node-01 PRIMARY
 
    # Nodo SECONDARY (arranca sin exigir cluster.config; persiste cluster-state.config al sincronizar)
    ./script/start-node.sh node-02 SECONDARY
    ```
-   - `script/start-node.sh` detecta el rol (`PRIMARY` vs `SECONDARY`), resuelve y crea `jettra.cluster_state_config_dir`, aplica `-Dcluster.config.path` automáticamente solo al rol `PRIMARY` (o cuando se indica explícitamente), y permite el arranque limpio de nodos `SECONDARY` en espera de detección/sincronización.
+   - `script/start-node.sh` detecta el rol (`PRIMARY` vs `SECONDARY`), resuelve y crea `jettra.clusterstate.path`, aplica `-Dcluster.config.path` automáticamente solo al rol `PRIMARY` (o cuando se indica explícitamente), y permite el arranque limpio de nodos `SECONDARY` en espera de detección/sincronización.
 
 ---
 
@@ -3649,27 +3655,27 @@ cluster.node.role=PRIMARY
 cluster.node.ip=127.0.0.1
 cluster.node.grpc.port=50001
 cluster.node.rest.port=60001
-jettra.cluster_state_config_dir=~/jettra-cluster-state/
+jettra.clusterstate.path=~/jettra-cluster-state/
 ```
 
 #### 1. Evento 1 — Ejecución como nodo `PRIMARY`
-1. Lee `cluster.node.id`, `cluster.node.role`, `cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port` y `jettra.cluster_state_config_dir` desde `microprofile-config.properties` (o propiedades/variables equivalentes).
-2. Si aún no existe `cluster-state.config` en `jettra.cluster_state_config_dir`, localiza `cluster.config`, verifica que exista la entrada `cluster.node.<n>.id` coincidente con `cluster.node.id` y que su rol sea `PRIMARY`.
+1. Lee `cluster.node.id`, `cluster.node.role`, `cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port` y `jettra.clusterstate.path` desde `microprofile-config.properties` (o propiedades/variables equivalentes).
+2. Si aún no existe `cluster-state.config` en `jettra.clusterstate.path`, localiza `cluster.config`, verifica que exista la entrada `cluster.node.<n>.id` coincidente con `cluster.node.id` y que su rol sea `PRIMARY`.
 3. Valida de forma estricta **antes de publicar el estado** que `cluster.node.ip`, `cluster.node.grpc.port` y `cluster.node.rest.port` coincidan exactamente con `cluster.node.<n>.ip`, `cluster.node.<n>.grpc.port` y `cluster.node.<n>.rest.port` en `cluster.config`; ante cualquier discrepancia o ausencia, detiene el arranque de forma explícita sin crear `cluster-state.config`.
-4. Superada la validación, inicializa o conserva `cluster-state.config` en `jettra.cluster_state_config_dir` (sin sobrescribir nunca un `cluster-state.config` existente, replicándolo a los nodos incorporados y consultándolo en caso de failover).
+4. Superada la validación, inicializa o conserva `cluster-state.config` en `jettra.clusterstate.path` (sin sobrescribir nunca un `cluster-state.config` existente, replicándolo a los nodos incorporados y consultándolo en caso de failover).
 
 #### 2. Evento 2 — Ejecución como nodo `SECONDARY`
 1. **Sin lectura de `cluster.config`:** Todo nodo con `cluster.node.role=SECONDARY` (por ejemplo, `node-02`, `cluster.node.ip=127.0.0.1`, `cluster.node.grpc.port=50002`, `cluster.node.rest.port=60002`) **no lee ni exige** `cluster.config`.
 2. Inicia escuchando en su IP y puertos declarados en `microprofile-config.properties` en estado `STANDBY`, esperando detección automática del `PRIMARY` o incorporación dinámica mediante **JettraStoreDriver**, **JettraStoreShell** (`ADD NODE`) o **JettraStoreExplorer** (`/cluster`).
-3. Al detectarse o incorporarse, el `PRIMARY` actualiza `cluster-state.config` y replica la copia al nodo `SECONDARY`, que la almacena atómicamente dentro de `jettra.cluster_state_config_dir`.
+3. Al detectarse o incorporarse, el `PRIMARY` actualiza `cluster-state.config` y replica la copia al nodo `SECONDARY`, que la almacena atómicamente dentro de `jettra.clusterstate.path`.
 
 #### 3. Simplificación de `script/start-node.sh` y variables Docker (`RF-37`)
-* `./script/start-node.sh` lee directamente `cluster.node.id`, `cluster.node.role`, `cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port` y `jettra.cluster_state_config_dir` desde `microprofile-config.properties`, pasando `-Dcluster.config.path` únicamente cuando el rol es `PRIMARY`.
-* En `JettraStore/Dockerfile` y los manifiestos `docker-compose` (`docker-compose.yml`, `docker-compose-single-node.yml`, `JettraStore/docker/docker-compose.yml`, `JettraStore/docker/hub/docker-compose-hub.yml` para `avbravo/jettrastore:1.0-SNAPSHOT` y `JettraStore/docker/ip/docker-compose-*.yml`), se inyectan `CLUSTER_NODE_IP`, `CLUSTER_NODE_GRPC_PORT`, `CLUSTER_NODE_REST_PORT` y `JETTRA_CLUSTER_STATE_CONFIG_DIR`, montando `cluster.config` únicamente en `PRIMARY`.
+* `./script/start-node.sh` lee directamente `cluster.node.id`, `cluster.node.role`, `cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port` y `jettra.clusterstate.path` desde `microprofile-config.properties`, pasando `-Dcluster.config.path` únicamente cuando el rol es `PRIMARY`.
+* En `JettraStore/Dockerfile` y los manifiestos `docker-compose` (`docker-compose.yml`, `docker-compose-single-node.yml`, `JettraStore/docker/docker-compose.yml`, `JettraStore/docker/hub/docker-compose-hub.yml` para `avbravo/jettrastore:1.0-SNAPSHOT` y `JettraStore/docker/ip/docker-compose-*.yml`), se inyectan `CLUSTER_NODE_IP`, `CLUSTER_NODE_GRPC_PORT`, `CLUSTER_NODE_REST_PORT` y `JETTRA_CLUSTERSTATE_PATH`, montando `cluster.config` únicamente en `PRIMARY`.
 
 #### 4. Diagnóstico Diferenciado y Menú Interactivo ante Incompatibilidad en `PRIMARY`
 * Si el conflicto en el arranque del `PRIMARY` ocurre contra `cluster.config` (arranque inicial sin `cluster-state.config`), el banner señala explícitamente `cluster.config`.
-* Si `cluster-state.config` ya existe en `jettra.cluster_state_config_dir` y presenta diferencias de IP o puertos respecto a `microprofile-config.properties`, el banner identifica **`cluster-state.config`** y presenta el menú de recuperación para asegurar el arranque del nodo `PRIMARY`:
+* Si `cluster-state.config` ya existe en `jettra.clusterstate.path` y presenta diferencias de IP o puertos respecto a `microprofile-config.properties`, el banner identifica **`cluster-state.config`** y presenta el menú de recuperación para asegurar el arranque del nodo `PRIMARY`:
   ```text
   Acciones:
   1. Modifique cluster-state.config con microprofile-config.properties
@@ -3830,7 +3836,7 @@ Es fundamental distinguir **dos planos distintos** de configuración: **parámet
 | Plano / Parámetro | Ejecución directa `java -jar JettraStore-1.0-SNAPSHOT-uber.jar` | Ejecución mediante `./start-node.sh` | ¿Quién tiene privilegio efectivo? |
 | :--- | :--- | :--- | :--- |
 | **Memoria JVM (`-Xms`, `-Xmx2g`, `MaxMetaspaceSize`, `MaxDirectMemorySize`, `-XX:+UseZGC`, `-XX:+UseCompactObjectHeaders`)** | `microprofile-config.properties` **NO** controla el Heap JVM. Si no pasas `-Xmx2g` ni flags GC en el comando `java` (o vía `JAVA_OPTS`/`JAVA_TOOL_OPTIONS` exportadas), la JVM usa sus valores ergonómicos por defecto. | `start-node.sh` define `JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"` y arranca la JVM con esos flags (`--enable-preview`, `--enable-native-access=ALL-UNNAMED`). | **`start-node.sh`** (o `JAVA_OPTS` del entorno si ya está exportada antes de ejecutar `start-node.sh`). Nunca `microprofile-config.properties`. |
-| **Identidad, Red y Directorio de Estado** (`cluster.node.id`, `cluster.node.role`, `cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port`, `jettra.cluster_state_config_dir`) | `JettraStoreConfig` aplica: **1)** `-D...` en línea de comandos, **2)** Variables de entorno (`CLUSTER_NODE_*`, `JETTRA_*`), **3)** `microprofile-config.properties`, **4)** Valores por defecto. | `start-node.sh` resuelve `arg CLI ($1/$2/$3/$4)` > `ENV` > `microprofile-config.properties` y **los inyecta como `-D...`** al ejecutar `java`. Por ello, dentro de Java prevalecen los `-D...` de `start-node.sh`. | **Flags `-D` / argumentos de `start-node.sh`** > **Variables de entorno** > **`microprofile-config.properties`**. |
+| **Identidad, Red y Directorio de Estado** (`cluster.node.id`, `cluster.node.role`, `cluster.node.ip`, `cluster.node.grpc.port`, `cluster.node.rest.port`, `jettra.clusterstate.path`) | `JettraStoreConfig` aplica: **1)** `-D...` en línea de comandos, **2)** Variables de entorno (`CLUSTER_NODE_*`, `JETTRA_*`), **3)** `microprofile-config.properties`, **4)** Valores por defecto. | `start-node.sh` resuelve `arg CLI ($1/$2/$3/$4)` > `ENV` > `microprofile-config.properties` y **los inyecta como `-D...`** al ejecutar `java`. Por ello, dentro de Java prevalecen los `-D...` de `start-node.sh`. | **Flags `-D` / argumentos de `start-node.sh`** > **Variables de entorno** > **`microprofile-config.properties`**. |
 | **Motor de Almacenamiento y Memoria Interna** (`jettra.storage.memtable.size.mb`, `jettra.storage.ram.global.limit.mb`, `jettra.storage.mode`, `jettra.storage.path`, `jettrapolice.*`, `jettra.index.*`) | Se leen en orden `-D...` > `ENV` (`JETTRA_*`) > `microprofile-config.properties` (`-Dmicroprofile.config.file=...` o archivo ubicado por `JettraConfigValidator`). | `start-node.sh` pasa `-Dmicroprofile.config.file="${MP_CONFIG}"` pero **no** sobrescribe con `-D` estas claves por defecto, por lo que toma directamente los valores de `microprofile-config.properties` (ej. `128` MB y `2048` MB), salvo que el operador añada `-D` o variables de entorno. | **`-D...` / `ENV` explícitos > `microprofile-config.properties`** (con `start-node.sh` respetando `microprofile-config.properties` en estas claves). |
 
 #### 3. Resumen Operativo para Despliegue con `2 GB` de Heap
@@ -4167,7 +4173,7 @@ A partir de **RF-82**, el arranque de un nodo **JettraStore** es completamente a
    * **Modo `STANDBY` inicial:** si un nodo `SECONDARY` arranca sin `cluster-state.config` y sin `cluster.config`/peers configurados, permanece en espera (`STANDBY`) hasta ser incorporado por el `PRIMARY`.
 
 2. **Flujos de inicialización y recuperación según existencia de `cluster-state.config`:**
-   * Al iniciar, se resuelve `jettra.cluster_state_config_dir` desde `microprofile-config.properties` (incluyendo `/config/microprofile-config.properties` en contenedores) y se garantiza la existencia del directorio y la comprobación de `cluster-state.config`.
+   * Al iniciar, se resuelve `jettra.clusterstate.path` desde `microprofile-config.properties` (incluyendo `/config/microprofile-config.properties` en contenedores) y se garantiza la existencia del directorio y la comprobación de `cluster-state.config`.
    * **Alternativa-1 (`cluster-state.config` no existe):** genera `cluster-state.config` desde `cluster.config`, verifica la presencia de un `PRIMARY` activo en el clúster; si existe uno activo, descarga el `cluster-state.config` del `PRIMARY` y se convierte en `SECONDARY`; si no existe, consolida su rol `PRIMARY` y actualiza el estado del clúster.
    * **Alternativa-2 (`cluster-state.config` ya existe):** conecta al clúster indicado en `cluster-state.config`; si existe un `PRIMARY` activo, descarga su `cluster-state.config` e inicia como `SECONDARY`; si no hay ningún `PRIMARY` activo, asume el rol `PRIMARY` y actualiza `cluster-state.config`.
 
@@ -4193,7 +4199,7 @@ Para eliminar de raíz la condición anómala en la que todos los nodos activos 
 2. **Invariante de liderazgo y convergencia implementada:**
    * **Desempate determinista en `resolveDualPrimaryConflict(...)`:** ante empate de término/versión (`term` o `cluster.state.version`), conserva el rol `PRIMARY` el nodo con menor identificador lexicográfico y únicamente el par de mayor ID pasa a `SECONDARY`.
    * **Supervisor continuo idempotente (`startFailoverWatchdog` + `ensureClusterHasActivePrimary`):** todo nodo no `STANDBY` mantiene activo el supervisor; cuando detecta ausencia real de `PRIMARY` activo (incluyendo el caso en que ningún par reporte rol `PRIMARY` mediante `TYPE_SYNC_CATALOG_REQ` / `queryNodeCatalogInfo`), dispara elección determinista (`TYPE_LEADER_ELECTION`) y, ante diferimientos inconclusos consecutivos, ejecuta toma de liderazgo directa para garantizar exactamente **1 `PRIMARY` activo** siempre que haya al menos un nodo sano.
-   * **Sincronización coherente de topología y `cluster-state.config`:** `applySyncedPeersToRuntime` actualiza los roles vigentes en `DynamicRingEngine`, valida si existe `PRIMARY` real antes de refrescar el temporizador de latidos y garantiza coherencia continua en `jettra.cluster_state_config_dir`.
+   * **Sincronización coherente de topología y `cluster-state.config`:** `applySyncedPeersToRuntime` actualiza los roles vigentes en `DynamicRingEngine`, valida si existe `PRIMARY` real antes de refrescar el temporizador de latidos y garantiza coherencia continua en `jettra.clusterstate.path`.
 
 
 ---
@@ -4220,7 +4226,7 @@ Al iniciar un nodo de **JettraStore**, [`JettraConfigValidator`](../src/main/jav
 
 1. **Claves procesadas y resolución de rutas:**
    * `jettra.storage.path`: directorio de datos, bases de datos, índices y usuarios sincronizados del nodo.
-   * `jettra.cluster_state_config_dir`: directorio permanente de estado del clúster donde se almacena y respalda `cluster-state.config`.
+   * `jettra.clusterstate.path`: directorio permanente de estado del clúster donde se almacena y respalda `cluster-state.config`.
    * Ambas claves soportan expansión de `~` y placeholders de entorno (`${HOME}`, `${VAR}`), ignorando valores vacíos o en blanco sin provocar `NullPointerException`.
 2. **Creación idempotente con `Files.createDirectories(...)`:**
    * Antes de inicializar el motor de almacenamiento, la lectura o generación de `cluster-state.config` y el arranque de `JettraStoreServer`, `JettraConfigValidator.ensureDirectoryReady(...)` invoca `Files.createDirectories(...)` creando automáticamente el directorio destino y todos sus directorios padres intermedios si aún no existen.
@@ -4238,7 +4244,7 @@ Para garantizar que cada instancia de **JettraStore** que se ejecute resuelva de
 1. **Prioridad de búsqueda en `JettraConfigValidator`:**
    * [`JettraConfigValidator.locateMicroProfileConfigFile()`](../src/main/java/io/jettra/store/core/JettraConfigValidator.java) y `locateExternalConfMicroProfileConfig()` verifican explícitamente `/conf/microprofile-config.properties`, `conf/microprofile-config.properties` y `../conf/microprofile-config.properties` antes de `/config/` y `config/` (y el `ENTRYPOINT` de [Dockerfile](../Dockerfile) también prioriza `/conf/microprofile-config.properties` si está montado).
 2. **Creación automática en cada instancia (`JettraStoreServer.start()`):**
-   * Al iniciar cada instancia (`JettraConfigValidator.validateAndBootstrapOrHalt(...)`, `JettraStoreConfig.load()` y `JettraStoreServer.start()`), `ensureConfiguredDirectoriesFromConfFile(...)` lee `jettra.storage.path` y `jettra.clusterstate.path` (con compatibilidad retroactiva para `jettra.cluster_state_config_dir`), expande `~` y `$HOME` y crea automáticamente ambos directorios con `Files.createDirectories(...)` si aún no existen.
+   * Al iniciar cada instancia (`JettraConfigValidator.validateAndBootstrapOrHalt(...)`, `JettraStoreConfig.load()` y `JettraStoreServer.start()`), `ensureConfiguredDirectoriesFromConfFile(...)` lee `jettra.storage.path` y `jettra.clusterstate.path` (con compatibilidad retroactiva para `jettra.clusterstate.path`), expande `~` y `$HOME` y crea automáticamente ambos directorios con `Files.createDirectories(...)` si aún no existen.
 
 
 ---
@@ -4261,11 +4267,11 @@ A partir de **RF-92**, **JettraStore** unifica la expansión del directorio pers
      ```
 
 2. **ACCION-1 — `create-nodes.sh` no crea `~/jettra-cluster-state`:**
-   * [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) dejó de usar o crear la ruta heredada `~/jettra-cluster-state` y ya no escribe `jettra.cluster_state_config_dir` en los nodos generados.
+   * [`JettraStore/script/create-nodes.sh`](../script/create-nodes.sh) dejó de usar o crear la ruta heredada `~/jettra-cluster-state` y ya no escribe `jettra.clusterstate.path` en los nodos generados.
    * Cada nodo se inicializa únicamente con los directorios correspondientes a `jettra.storage.path` y `jettra.clusterstate.path`.
 
 3. **ACCION-2 — Propiedad `jettra.clusterstate.path` y regla de incremento en `create-nodes.sh`:**
-   * La propiedad `jettra.clusterstate.path` en [`src/main/resources/META-INF/microprofile-config.properties`](../src/main/resources/META-INF/microprofile-config.properties) (por ejemplo `jettra.clusterstate.path =~/jettra-storage/jettra-cluster-state`) define el directorio donde cada instancia de **JettraStore** almacena y actualiza `cluster-state.config` (`<home>/jettra-storage/jettra-cluster-state/cluster-state.config`), manteniendo respaldo automático en `<jettra.storage.path>/jettra-cluster/state` si la propiedad se omite (RF-90) y compatibilidad con la clave heredada `jettra.cluster_state_config_dir` o la variable `JETTRA_CLUSTERSTATE_PATH`.
+   * La propiedad `jettra.clusterstate.path` en [`src/main/resources/META-INF/microprofile-config.properties`](../src/main/resources/META-INF/microprofile-config.properties) (por ejemplo `jettra.clusterstate.path =~/jettra-storage/jettra-cluster-state`) define el directorio donde cada instancia de **JettraStore** almacena y actualiza `cluster-state.config` (`<home>/jettra-storage/jettra-cluster-state/cluster-state.config`), manteniendo respaldo automático en `<jettra.storage.path>/jettra-cluster/state` si la propiedad se omite (RF-90) y compatibilidad con la clave heredada `jettra.clusterstate.path` o la variable `JETTRA_CLUSTERSTATE_PATH`.
    * Al ejecutar [`script/create-nodes.sh`](../script/create-nodes.sh), la opción elegida en el menú **"Ajustes del path en microprofile-config.properties"** (`--path-mode 1|2`) se aplica de manera idéntica a `jettra.storage.path` y a `jettra.clusterstate.path`:
 
 | Modo (`--path-mode`) | Valor base en `microprofile-config.properties` | Nodo `node-01` | Nodo `node-02` |
@@ -4275,6 +4281,28 @@ A partir de **RF-92**, **JettraStore** unifica la expansión del directorio pers
 | `2` (Con `$HOME`) | `$HOME/jettra-storage/data`<br>`$HOME/jettra-storage/jettra-cluster-state` | `$HOME/jettra-storage-01/data`<br>`$HOME/jettra-storage-01/jettra-cluster-state` | `$HOME/jettra-storage-02/data`<br>`$HOME/jettra-storage-02/jettra-cluster-state` |
 
    * Tanto [`script/start-node.sh`](../script/start-node.sh) como [`Dockerfile`](../Dockerfile) leen `jettra.clusterstate.path` (y `JETTRA_CLUSTERSTATE_PATH`), expanden `~` y `$HOME`, y crean automáticamente el directorio antes de arrancar el nodo.
+
+
+---
+
+### 7.26 Adaptación de Imágenes Docker, `Dockerfile` y `docker-compose.yml` a `jettra.clusterstate.path` y `HOME=/jettra` (RF-96)
+
+Al publicar imágenes basadas en `bellsoft/liberica-runtime-container:jre-25-stream-musl` ejecutándose con usuario sin privilegios (`USER 1000:1000`), si `HOME` no está definido explícitamente en la imagen, el contenedor hereda `HOME=/` y `user.home=?`. En consecuencia, la propiedad `jettra.clusterstate.path=$HOME/jettra-storage/jettra-cluster-state` de `microprofile-config.properties` resolvía a `/jettra-storage/jettra-cluster-state`, provocando `java.nio.file.AccessDeniedException: /jettra-storage` al arrancar con `docker compose up -d`.
+
+**RF-96** resuelve de raíz este escenario y consolida la migración completa hacia `jettra.clusterstate.path`:
+
+1. **`JettraStore/Dockerfile` y manifiestos Docker Compose (`JettraStore/docker-compose.yml`, `JettraStore/docker-compose-test-cluster-nodes.yml`, `docker-compose.yml`, `docker-compose-single-node.yml`):**
+   * Definen `HOME=/jettra` (propiedad de `1000:1000`) y `JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state`, pre-creando `/jettra/data/jettra-cluster-state` dentro del volumen persistente `/jettra/data`.
+   * El `ENTRYPOINT` garantiza que `HOME` nunca sea `/` (`if [ "$HOME" = "/" ]; then HOME="/jettra"; fi`), crea `$STORAGE_DIR` y `$STATE_DIR` e inyecta explícitamente `-Djettra.storage.path=${STORAGE_DIR}` y `-Djettra.clusterstate.path=${STATE_DIR}`.
+   * `JettraStoreShell` y `JettraStoreExplorer` (`Dockerfile`, `start.sh`, `docker-compose.yml` y `META-INF/microprofile-config.properties`) también fueron migrados a `JETTRA_CLUSTERSTATE_PATH` y `jettra.clusterstate.path`.
+
+2. **Protección defensiva en el núcleo Java (`JettraConfigValidator`):**
+   * `resolveCurrentUserHome()` evita devolver `/` cuando detecta un entorno Docker con `HOME=/` o `user.home=?`, resolviendo de forma segura hacia `/jettra` (o `/app` / `/tmp` escribible).
+   * En entornos Docker, si `jettra.clusterstate.path` resolviera a una ruta no escribible bajo raíz, `resolveClusterStateConfigDirPath(...)` redirige automáticamente hacia `<jettra.storage.path>/jettra-cluster-state` (`/jettra/data/jettra-cluster-state`), eliminando cualquier posibilidad de `AccessDeniedException` incluso al ejecutar manifiestos heredados.
+
+3. **Reconstrucción y despliegue en Docker Hub:**
+   * Tras actualizar el JAR y las imágenes (`./script/generate-docker-image-to-dockerhub.sh` o `docker compose up -d --build`), los contenedores arrancan de inmediato con `/jettra/data` y `/jettra/data/jettra-cluster-state/cluster-state.config` persistentes y escribibles bajo `USER 1000:1000`.
+
 
 
 

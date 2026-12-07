@@ -524,10 +524,29 @@ public final class JettraConfigValidator {
         if (home == null || home.isBlank() || "?".equals(home.trim())) {
             home = System.getenv("HOME");
         }
-        if (home == null || home.isBlank()) {
-            home = ".";
+        String norm = (home != null) ? home.trim().replace('\\', '/') : "";
+        // RF-96: En contenedores Docker (USER 1000:1000 en Alpaquita/musl), HOME puede ser "/" o user.home="?",
+        // provocando que "$HOME/jettra-storage/..." resuelva a "/jettra-storage/..." (AccessDeniedException).
+        if (norm.isBlank() || "?".equals(norm) || ("/".equals(norm) && isDockerEnvironment())) {
+            if (isDockerEnvironment()) {
+                Path jettraBase = Path.of("/jettra");
+                if (canCreateOrWriteDirectory(jettraBase)) {
+                    return "/jettra";
+                }
+                Path appBase = Path.of("/app");
+                if (canCreateOrWriteDirectory(appBase)) {
+                    return "/app";
+                }
+                String tmp = System.getProperty("java.io.tmpdir", "/tmp");
+                return (tmp != null && !tmp.isBlank()) ? tmp.trim().replace('\\', '/') : "/tmp";
+            }
+            return ".";
         }
-        return home.trim().replace('\\', '/');
+        if ("/".equals(norm) && !canCreateOrWriteDirectory(Path.of("/"))) {
+            String tmp = System.getProperty("java.io.tmpdir", "/tmp");
+            return (tmp != null && !tmp.isBlank()) ? tmp.trim().replace('\\', '/') : ".";
+        }
+        return norm;
     }
 
     /**
@@ -713,7 +732,19 @@ public final class JettraConfigValidator {
         }
         String expanded = expandPathPlaceholders(configured);
         try {
-            return Path.of(expanded).toAbsolutePath().normalize();
+            Path candidate = Path.of(expanded).toAbsolutePath().normalize();
+            // RF-96: En Docker, si jettra.clusterstate.path heredado de microprofile-config.properties
+            // apunta a una ruta no escribible bajo raíz (ej. /jettra-storage/... cuando HOME=/),
+            // redirigir automáticamente a <jettra.storage.path>/jettra-cluster-state (/jettra/data/jettra-cluster-state).
+            if (isDockerEnvironment() && !canCreateOrWriteDirectory(candidate)) {
+                Path rawStorage = resolveStoragePathDirPath(mpProps);
+                Path effectiveStorage = resolveEffectiveStorageDirectory(rawStorage, rawStorage.toString());
+                Path dockerFallback = effectiveStorage.resolve("jettra-cluster-state").toAbsolutePath().normalize();
+                if (canCreateOrWriteDirectory(dockerFallback)) {
+                    return dockerFallback;
+                }
+            }
+            return candidate;
         } catch (java.nio.file.InvalidPathException ex) {
             String msg = "Ruta inválida en 'jettra.clusterstate.path' ('" + configured + "'): " + ex.getMessage();
             System.err.println("[JettraStore] " + msg);
@@ -919,11 +950,11 @@ public final class JettraConfigValidator {
     }
 
     /**
-     * Garantiza que {@code jettra.cluster_state_config_dir} exista (creándolo con {@code Files.createDirectories})
+     * Garantiza que {@code jettra.clusterstate.path} exista (creándolo con {@code Files.createDirectories})
      * y posea permisos efectivos de lectura y escritura antes de iniciar el nodo.
      */
     public static Path ensureClusterStateConfigDirExists(Properties mpProps) {
-        return ensureDirectoryReady(resolveClusterStateConfigDirPath(mpProps), "jettra.cluster_state_config_dir");
+        return ensureDirectoryReady(resolveClusterStateConfigDirPath(mpProps), "jettra.clusterstate.path");
     }
 
     /**
@@ -3012,7 +3043,7 @@ cluster.index.max.inmemory.keys = 100000
         System.out.println("[JettraStore] ================================================================================");
         System.out.printf("[JettraStore] Leyendo configuración de nodo (%s): %s%n",
             dbFileName, dbPath != null ? dbPath.toAbsolutePath().normalize() : "classpath:/META-INF/microprofile-config.properties");
-        System.out.printf("[JettraStore] Directorio de estado persistente (jettra.cluster_state_config_dir): %s%n",
+        System.out.printf("[JettraStore] Directorio de estado persistente (jettra.clusterstate.path): %s%n",
             stateFile.getParent().toAbsolutePath().normalize());
         if (stateProps != null) {
             System.out.printf("[JettraStore] Estado persistente de clúster cargado (cluster-state.config): %s%n",

@@ -3055,7 +3055,7 @@ public final class JettraClient implements AutoCloseable {
 
     /**
      * Lee el estado persistente {@code cluster-state.config} vigente desde el nodo PRIMARY (requiere rol {@code admin}),
-     * con respaldo al archivo local en {@code jettra.cluster_state_config_dir}.
+     * con respaldo al archivo local en {@code jettra.clusterstate.path}.
      */
     public String readPrimaryClusterConfig() {
         assertClusterAvailable("readPrimaryClusterConfig");

@@ -370,12 +370,12 @@ public class ClusterStateInStorageSubdirRf90Test {
         }
 
         String dockerfile = Files.readString(Path.of("Dockerfile"), StandardCharsets.UTF_8);
-        assertTrue(dockerfile.contains("/jettra/data/jettra-cluster/state"),
-                "Dockerfile debe pre-crear /jettra/data/jettra-cluster/state");
-        assertTrue(dockerfile.contains("${STORAGE_DIR}/jettra-cluster/state"),
-                "Dockerfile debe derivar STATE_DIR como ${STORAGE_DIR}/jettra-cluster/state");
-        assertFalse(dockerfile.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state"),
-                "Dockerfile no debe forzar ENV JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state");
+        assertTrue(dockerfile.contains("/jettra/data/jettra-cluster-state"),
+                "Dockerfile debe pre-crear /jettra/data/jettra-cluster-state");
+        assertTrue(dockerfile.contains("${STORAGE_DIR}/jettra-cluster-state"),
+                "Dockerfile debe derivar STATE_DIR como ${STORAGE_DIR}/jettra-cluster-state");
+        assertFalse(dockerfile.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR"),
+                "Dockerfile no debe usar la variable legada JETTRA_CLUSTER_STATE_CONFIG_DIR");
     }
 
     @Test

@@ -495,7 +495,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
     private volatile boolean clusterEventListenerRegistered = false;
     private volatile boolean closed = false;
     private final String initialClusterConfigPathProp = System.getProperty("cluster.config.path");
-    private final String initialClusterStateDirProp = System.getProperty("jettra.cluster_state_config_dir");
+    private final String initialClusterStateDirProp = System.getProperty(
+            "jettra.clusterstate.path", System.getProperty("jettra.cluster_state_config_dir"));
     private volatile java.util.function.Consumer<io.jettra.store.cluster.ClusterLiveEvent> clusterEventListener;
     private volatile io.jettra.driver.config.JettraConnectionConfigManager.ConnectionState activeClusterConnectionState;
     private volatile io.jettra.driver.JettraClient.PrimaryClusterStatusSnapshot latestPrimaryClusterStatus;
@@ -627,7 +628,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
      */
     private boolean isSameConfigContext() {
         return Objects.equals(initialClusterConfigPathProp, System.getProperty("cluster.config.path"))
-                && Objects.equals(initialClusterStateDirProp, System.getProperty("jettra.cluster_state_config_dir"));
+                && Objects.equals(initialClusterStateDirProp, System.getProperty(
+                        "jettra.clusterstate.path", System.getProperty("jettra.cluster_state_config_dir")));
     }
 
     public void handleClusterLiveEvent(io.jettra.store.cluster.ClusterLiveEvent event) {

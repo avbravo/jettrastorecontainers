@@ -360,4 +360,146 @@ public class HomeSynonymAndClusterStatePathRf92Test {
         assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", g1, 3000));
         assertTrue(JettraStoreServer.awaitTcpPortAvailable("127.0.0.1", r1, 3000));
     }
+
+    @Test
+    @DisplayName("RF-96: Imágenes Docker y docker-compose usan HOME=/jettra y jettra.clusterstate.path sin AccessDeniedException en /jettra-storage")
+    public void testDockerImagesAndRootHomeProtectionRf96() throws Exception {
+        // 1. Simular contenedor donde user.home="/" (no escribible por USER 1000:1000): nunca debe resolver a /jettra-storage/...
+        String prevHome = System.getProperty("user.home");
+        try {
+            System.setProperty("user.home", "/");
+            if (!Files.isWritable(Path.of("/"))) {
+                String expanded = JettraConfigValidator.expandPathPlaceholders("$HOME/jettra-storage/jettra-cluster-state");
+                Path resolved = Path.of(expanded).toAbsolutePath().normalize();
+                assertFalse(resolved.toString().equals("/jettra-storage/jettra-cluster-state"),
+                        "Con user.home='/' no escribible, $HOME/jettra-storage/jettra-cluster-state nunca debe resolver a /jettra-storage/jettra-cluster-state");
+            }
+        } finally {
+            System.setProperty("user.home", prevHome);
+        }
+
+        // 2. Verificar JettraStore/Dockerfile
+        String storeDockerfile = Files.readString(Path.of("Dockerfile"), StandardCharsets.UTF_8);
+        assertTrue(storeDockerfile.contains("HOME=/jettra"), "Dockerfile debe definir ENV HOME=/jettra");
+        assertTrue(storeDockerfile.contains("JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state"),
+                "Dockerfile debe definir ENV JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state");
+        assertTrue(storeDockerfile.contains("-Djettra.clusterstate.path=${STATE_DIR}"),
+                "Dockerfile debe pasar -Djettra.clusterstate.path=${STATE_DIR}");
+        assertFalse(storeDockerfile.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR"),
+                "Dockerfile no debe contener referencias a JETTRA_CLUSTER_STATE_CONFIG_DIR");
+        assertFalse(storeDockerfile.contains("jettra.cluster_state_config_dir"),
+                "Dockerfile no debe contener referencias a jettra.cluster_state_config_dir");
+
+        // 2b. Validar que ENTRYPOINT de cada Dockerfile sea JSON estricto válido (exec-form) y script POSIX sh válido
+        for (Path dfPath : java.util.List.of(
+                Path.of("Dockerfile"),
+                Path.of("../JettraStoreShell/Dockerfile"),
+                Path.of("../JettraStoreExplorer/Dockerfile"))) {
+            if (!Files.exists(dfPath)) continue;
+            String dfContent = Files.readString(dfPath, StandardCharsets.UTF_8);
+            int epIdx = dfContent.lastIndexOf("ENTRYPOINT ");
+            assertTrue(epIdx >= 0, dfPath + " debe declarar ENTRYPOINT");
+            String epJson = dfContent.substring(epIdx + "ENTRYPOINT ".length())
+                    .replace("\\\r\n", "")
+                    .replace("\\\n", "")
+                    .trim();
+            java.util.List<String> args = parseStrictJsonStringArray(epJson, dfPath.toString());
+            assertTrue(args.size() >= 3 && "sh".equals(args.get(0)) && "-c".equals(args.get(1)),
+                    dfPath + " ENTRYPOINT debe ser un arreglo JSON exec-form [\"sh\", \"-c\", \"...\"] válido");
+            String shScript = args.get(2);
+            Process shCheck = new ProcessBuilder("sh", "-n", "-c", shScript).redirectErrorStream(true).start();
+            String shErr = new String(shCheck.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, shCheck.waitFor(), dfPath + " ENTRYPOINT debe tener sintaxis POSIX sh válida: " + shErr);
+        }
+
+        // 3. Verificar JettraStore/docker-compose.yml y docker-compose-test-cluster-nodes.yml
+        for (Path composePath : java.util.List.of(
+                Path.of("docker-compose.yml"),
+                Path.of("docker-compose-test-cluster-nodes.yml"),
+                Path.of("../docker-compose.yml"),
+                Path.of("../docker-compose-single-node.yml"))) {
+            if (!Files.exists(composePath)) continue;
+            String yaml = Files.readString(composePath, StandardCharsets.UTF_8);
+            assertTrue(yaml.contains("JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state"),
+                    composePath + " debe definir JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state");
+            assertTrue(yaml.contains("HOME=/jettra"),
+                    composePath + " debe definir HOME=/jettra en los servicios JettraStore");
+            assertFalse(yaml.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR"),
+                    composePath + " no debe contener referencias legadas a JETTRA_CLUSTER_STATE_CONFIG_DIR");
+            assertFalse(yaml.contains("jettra.cluster_state_config_dir"),
+                    composePath + " no debe contener referencias legadas a jettra.cluster_state_config_dir");
+        }
+
+        // 4. Verificar Dockerfiles de Shell y Explorer
+        for (Path df : java.util.List.of(
+                Path.of("../JettraStoreShell/Dockerfile"),
+                Path.of("../JettraStoreExplorer/Dockerfile"))) {
+            if (!Files.exists(df)) continue;
+            String txt = Files.readString(df, StandardCharsets.UTF_8);
+            assertTrue(txt.contains("JETTRA_CLUSTERSTATE_PATH=/app/cluster-state"), df + " debe usar JETTRA_CLUSTERSTATE_PATH");
+            assertTrue(txt.contains("-Djettra.clusterstate.path="), df + " debe pasar -Djettra.clusterstate.path");
+            assertFalse(txt.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR"), df + " no debe contener JETTRA_CLUSTER_STATE_CONFIG_DIR");
+        }
+
+        // 5. Verificar documentación RF-96 y ausencia de clave legada en JettraStore/guide/book.md
+        String bookMd = Files.readString(Path.of("guide/book.md"), StandardCharsets.UTF_8);
+        assertTrue(bookMd.contains("RF-96"), "guide/book.md debe documentar RF-96");
+        assertFalse(bookMd.contains("jettra.cluster_state_config_dir"),
+                "guide/book.md no debe contener referencias a jettra.cluster_state_config_dir");
+        assertFalse(bookMd.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR"),
+                "guide/book.md no debe contener referencias a JETTRA_CLUSTER_STATE_CONFIG_DIR");
+    }
+
+    private static java.util.List<String> parseStrictJsonStringArray(String json, String source) {
+        int i = 0;
+        int n = json.length();
+        while (i < n && Character.isWhitespace(json.charAt(i))) i++;
+        assertTrue(i < n && json.charAt(i) == '[', source + ": JSON debe iniciar con '['");
+        i++;
+        java.util.List<String> result = new java.util.ArrayList<>();
+        while (i < n) {
+            while (i < n && Character.isWhitespace(json.charAt(i))) i++;
+            if (i < n && json.charAt(i) == ']') {
+                return result;
+            }
+            assertTrue(i < n && json.charAt(i) == '"', source + ": Se esperaba '\"' en posición " + i);
+            i++;
+            StringBuilder sb = new StringBuilder();
+            boolean closed = false;
+            while (i < n) {
+                char c = json.charAt(i++);
+                if (c == '"') {
+                    closed = true;
+                    break;
+                }
+                if (c == '\\') {
+                    assertTrue(i < n, source + ": Escape incompleto al final de cadena JSON");
+                    char esc = json.charAt(i++);
+                    switch (esc) {
+                        case '"' -> sb.append('"');
+                        case '\\' -> sb.append('\\');
+                        case '/' -> sb.append('/');
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        default -> fail(source + ": Secuencia de escape JSON inválida '\\" + esc + "' en ENTRYPOINT");
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            assertTrue(closed, source + ": Cadena JSON sin comilla de cierre");
+            result.add(sb.toString());
+            while (i < n && Character.isWhitespace(json.charAt(i))) i++;
+            if (i < n && json.charAt(i) == ',') {
+                i++;
+            } else {
+                assertTrue(i < n && json.charAt(i) == ']', source + ": Se esperaba ',' o ']' en posición " + i);
+            }
+        }
+        fail(source + ": Arreglo JSON sin ']' de cierre");
+        return result;
+    }
 }

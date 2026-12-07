@@ -442,7 +442,8 @@ public class ClusterStatePersistenceTest {
         String hubCompose = Files.readString(hubComposePath, StandardCharsets.UTF_8);
         assertTrue(hubCompose.contains("JETTRA_CLUSTER_CONFIG_PATH=${JETTRA_CLUSTER_CONFIG_PATH:-}"));
         assertTrue(hubCompose.contains("JETTRA_STORAGE_PATH=/jettra/data"));
-        assertTrue(hubCompose.contains("jettra-cluster/state"));
+        assertTrue(hubCompose.contains("JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state"));
+        assertTrue(hubCompose.contains("-Djettra.clusterstate.path="));
 
         Path rootComposePath = Path.of("../docker-compose.yml");
         if (Files.exists(rootComposePath)) {
@@ -464,12 +465,12 @@ public class ClusterStatePersistenceTest {
         Path shellDockerfile = Path.of("../JettraStoreShell/Dockerfile");
         if (Files.exists(shellDockerfile)) {
             String txt = Files.readString(shellDockerfile, StandardCharsets.UTF_8);
-            assertTrue(txt.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state"));
+            assertTrue(txt.contains("JETTRA_CLUSTERSTATE_PATH=/app/cluster-state"));
         }
         Path explorerDockerfile = Path.of("../JettraStoreExplorer/Dockerfile");
         if (Files.exists(explorerDockerfile)) {
             String txt = Files.readString(explorerDockerfile, StandardCharsets.UTF_8);
-            assertTrue(txt.contains("JETTRA_CLUSTER_STATE_CONFIG_DIR=/app/cluster-state"));
+            assertTrue(txt.contains("JETTRA_CLUSTERSTATE_PATH=/app/cluster-state"));
         }
     }
 

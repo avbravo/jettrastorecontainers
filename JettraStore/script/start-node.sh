@@ -72,9 +72,6 @@ if [ ! -d "${STORAGE_DIR}" ]; then
 fi
 
 STATE_DIR_OVERRIDE="${JETTRA_CLUSTERSTATE_PATH:-$(read_mp_prop 'jettra\.clusterstate\.path')}"
-if [ -z "${STATE_DIR_OVERRIDE}" ]; then
-    STATE_DIR_OVERRIDE="${JETTRA_CLUSTER_STATE_CONFIG_DIR:-$(read_mp_prop 'jettra\.cluster_state_config_dir')}"
-fi
 if [ -n "${STATE_DIR_OVERRIDE}" ]; then
     STATE_DIR_OVERRIDE="$(expand_home_path "${STATE_DIR_OVERRIDE}")"
 fi

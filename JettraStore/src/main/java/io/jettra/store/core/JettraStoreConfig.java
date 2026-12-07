@@ -523,12 +523,12 @@ public final class JettraStoreConfig {
                 stateDir = Path.of(this.clusterStateConfigDir);
             } catch (java.nio.file.InvalidPathException ex) {
                 throw new JettraConfigurationException(
-                    "Ruta inválida en 'jettra.cluster_state_config_dir' ('" + this.clusterStateConfigDir + "'): " + ex.getMessage(), ex);
+                    "Ruta inválida en 'jettra.clusterstate.path' ('" + this.clusterStateConfigDir + "'): " + ex.getMessage(), ex);
             }
             JettraConfigValidator.ensureDirectoryReady(
                 stateDir,
                 this.clusterStateDirExplicit
-                    ? "jettra.cluster_state_config_dir"
+                    ? "jettra.clusterstate.path"
                     : "jettra.storage.path/" + JettraConfigValidator.CLUSTER_STATE_RELATIVE_SUBDIR);
         }
     }
