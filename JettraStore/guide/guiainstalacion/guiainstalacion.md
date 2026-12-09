@@ -6,7 +6,109 @@
 Para generar los nodos ejecute
 ./script/create-nodes.sh
 
-Se le solicita la cantidad de nodos a crear.
+Genera el menu de estas opciones:
+
+
+### Cantidad de nodos
+```bash
+:::::::::::::::::::::::::::::::::::::::::::::::::::::::
+ 
+ 
+ Creacion de nodos
+ 
+ 
+:::::::::::::::::::::::::::::::::::::::::::::::::::::::
+Ingrese la cantidad de nodos a crear (por defecto 3): 3
+
+
+```
+
+### Puertos
+Si desea usar o no los mismos puertos en todos los nodos.
+
+**Recomendado**: Opción 1 para entorno de producción.
+ 
+```bash
+=============================================================================
+|   Configurar Puertos grpc/rest de (microprofile-config.properties)
+=============================================================================
+| 
+|     1. Usar los mismos puertos para todos los nodos
+|     2. Incrementar automaticamente los puertos con cada nodo
+  Ingrese 1 o 2: 1
+
+
+
+
+```
+
+### IP
+
+Si desea cambiar el IP por el del computador actual.
+
+**Recomendado**: Opción 2 para entorno de producción.
+
+```bash
+
+=============================================================================
+|
+|   Modificar cluster.node.ip de microprofile-config.properties
+=============================================================================
+|     1. Conservar el establecido en cluster.node.ip
+|     2. Reemplazarlo por el IP del computador actual
+Seleccione 1 o 2.: 2
+
+
+```
+
+### RAM
+Asigne la memoria RAM para el Heap (JVM) que considere para su proyecto.
+
+
+```bash
+=============================================================================
+               Memoria Asignada al Heap (JVM)                                
+=============================================================================
+0. 512m  (-Xms128m  -Xmx512m | G1GC | Metaspace 256m | Direct 256m)
+1. 1GB   (-Xms256m  -Xmx1g   | G1GC | Metaspace 256m | Direct 384m)
+2. 2GB   (-Xms512m  -Xmx2g   | ZGC  | Metaspace 384m | Direct 512m) [Por defecto]
+3. 3GB   (-Xms768m  -Xmx3g   | ZGC  | Metaspace 384m | Direct 768m)
+4. 4GB   (-Xms1g    -Xmx4g   | ZGC  | Metaspace 512m | Direct 1g)
+5. 5GB   (-Xms1280m -Xmx5g   | ZGC  | Metaspace 512m | Direct 1280m)
+6. 6GB   (-Xms1536m -Xmx6g   | ZGC  | Metaspace 512m | Direct 1536m)
+7. 7GB   (-Xms1792m -Xmx7g   | ZGC  | Metaspace 640m | Direct 1792m)
+8. 8GB   (-Xms2g    -Xmx8g   | ZGC  | Metaspace 768m | Direct 2g)
+-----------------------------------------------------------------------------
+Seleccione memoria Heap JVM (0-8) [2]: 
+
+```
+
+### Path
+
+Indique la configuración del path de los directorios para almacenar base de datos y registros de cluster.
+
+**Recomendado**: Opción 1 para entorno de producción.
+
+```bash
+=============================================================================
+  Ajustes del path en microprofile-config.properties
+      (jettra.storage.path)
+      (jettra.clusterstate.path)
+     1. Mantener el mismo en todos los nodos
+     2. Incrementar con el numero de nodo
+=============================================================================
+
+```
+
+
+
+
+
+
+
+
+
+##
 
 Genera las carpetas jettra-node-# (numero de nodo)
 
@@ -24,13 +126,14 @@ y replicara informacion a otros nodos.
 
 El archivo /config/microprofile-config.properties tiene la configuracion del nodo a ejecutar
 
-![](images/02-microprofile.png)
 
 
 **microprofile-config.properties**
-Utiliza los parametros
+
+Utiliza los parametros:
+
 * jettra.storage.path: Ruta para almacenar las bases de datos y objetos.
-* jettra.cluster_state_config_dir: Directorio donde se almacena el archivo de informacion del cluster que se distribuye
+* jettra.clusterstate.path: Directorio donde se almacena el archivo de informacion del cluster que se distribuye
                                    de manera automatica a todos los nodos del cluster.
 * cluster.node.id: El identificador del nodo, debe ser unico en el cluster.
 * cluster.node.role : Indica si el nodo es PRIMARY o SECONDARY
@@ -41,11 +144,11 @@ Utiliza los parametros
 Por ejemplo nodo PRIMARY
 
 ``` 
-# Perfil activo de configuraciÃ³n MicroProfile
+
+# Perfil activo de configuración MicroProfile
 mp.config.profile=production
-jettra.storage.path = ~/jettra-storage-02/data
-# Configuracion para almacenamiento permanente del estado persistente del clÃºster (cluster-state.config)
-jettra.cluster_state_config_dir=~/jettra-storage-02/statedir
+jettra.storage.path =$HOME/jettra-storage/data
+jettra.clusterstate.path =$HOME/jettra-storage/jettra-cluster-state
 
 # Identificador y Rol del Nodo Local en el ClÃºster (enlaza con cluster.config)
 cluster.node.id=node-01
@@ -53,6 +156,8 @@ cluster.node.role=PRIMARY
 cluster.node.ip = 127.0.0.1
 cluster.node.grpc.port = 50001
 cluster.node.rest.port = 60001
+
+
 ``` 
 
 Nota: Es recomendable especificar el ip del servidor cuando se usa en un cluster con maquinas con diversos ip.
@@ -70,7 +175,7 @@ Verifica en start-node.sh las configuraciones de la memoria RAM para el JETTRA_J
 
 **Ajustes parametros de la maquina Virtual**
 
-
+```bash
 JETTRA_JAVA_OPTS="${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=384m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}"
 
 
@@ -86,7 +191,7 @@ ${JAVA_OPTS:-...}: Sintaxis de shell que aplica el valor por defecto solo cuando
 
 -XX:MaxDirectMemorySize=192m: Límite máximo para la memoria directa (off-heap, como ByteBuffer.allocateDirect()), habitual en E/S de red, buffers y frameworks reactivos o servidores HTTP.
 
-
+```
 
 
 
@@ -99,7 +204,38 @@ Se muestra la salida en consola
 
 Ingrese al directorio del segundo nodo y revise el archivo microprofile-config.properties
 
-![](images/04-node2.png)
+```
+# ==============================================================================
+# ECLIPSE MICROPROFILE CONFIGURATION (MicroProfile Config 3.1)
+# JettraStore Multi-Model Distributed Database (Java 25+ & Project Loom)
+# ==============================================================================
+
+# Perfil activo de configuraciÃ³n MicroProfile
+mp.config.profile=production
+jettra.storage.path = $HOME/jettra-storage-02/data
+jettra.clusterstate.path = $HOME/jettra-storage-02/jettra-cluster-state
+
+# Identificador y Rol del Nodo Local en el ClÃºster (enlaza con cluster.config)
+cluster.node.id=node-02
+cluster.node.role=SECONDARY
+cluster.node.ip = 127.0.0.1
+cluster.node.grpc.port = 50002
+cluster.node.rest.port = 60002
+
+
+# TopologÃ­a Multinodo y Consenso
+cluster.multinode.active=on
+
+# Modo de Almacenamiento (OFF_HEAP, DISK_MEMORY, JVM_RAM)
+jettra.storage.mode=OFF_HEAP
+storage.mode=OFF_HEAP
+jettra.storage.file.extension=.jettra
+
+# Red y Virtual Threads (cluster.node.ip/grpc.port/rest.port define
+
+```
+
+
 
 Si es necesario algun cambio ajuste los parametros del nodo-02, en el archico microprofile-config.properties.
 
@@ -124,11 +260,11 @@ Lo recomendable es que en **cluster.node.ip** utilice la ip de su equipo y no **
 
 
 ```  
-# Perfil activo de configuraciÃ³n MicroProfile
+
+# Perfil activo de configuración MicroProfile
 mp.config.profile=production
-jettra.storage.path = ~/jettra-storage-04/data
-# Configuracion para almacenamiento permanente del estado persistente del clÃºster (cluster-state.config)
-jettra.cluster_state_config_dir=~/jettra-storage-04/statedir
+jettra.storage.path = $HOME/jettra-storage-02/data
+jettra.clusterstate.path = $HOME/jettra-storage-02/jettra-cluster-state
 
 # Identificador y Rol del Nodo Local en el ClÃºster (enlaza con cluster.config)
 cluster.node.id=node-04
@@ -136,6 +272,7 @@ cluster.node.role=SECONDARY
 cluster.node.ip = 127.0.0.1
 cluster.node.grpc.port = 50004
 cluster.node.rest.port = 60004
+
 
 
 ``` 
@@ -209,11 +346,10 @@ Pasos:
 1. En el nodo de ejemplo jettra-node-09, revise la configuración del archivo microprofile-config.properties
 
 ``` 
-# Perfil activo de configuraciÃ³n MicroProfile
+# Perfil activo de configuración MicroProfile
 mp.config.profile=production
-jettra.storage.path = ~/jettra-storage-09/data
-# Configuracion para almacenamiento permanente del estado persistente del clÃºster (cluster-state.config)
-jettra.cluster_state_config_dir=~/jettra-storage-09/statedir
+jettra.storage.path = $HOME/jettra-storage-02/data
+jettra.clusterstate.path = $HOME/jettra-storage-02/jettra-cluster-state
 
 # Identificador y Rol del Nodo Local en el ClÃºster (enlaza con cluster.config)
 cluster.node.id=node-09
@@ -221,6 +357,7 @@ cluster.node.role=SECONDARY
 cluster.node.ip = 127.0.0.1
 cluster.node.grpc.port = 50009
 cluster.node.rest.port = 60009
+
 
 ```
 
@@ -350,6 +487,7 @@ services:
       - "${JETTRA_CONTAINER_GRPC_PORT:-50001}"
       - "${JETTRA_CONTAINER_REST_PORT:-60001}"
     environment:
+      - HOME=/jettra
       - CLUSTER_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-01}}
       - CLUSTER_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}
       # AUTO detecta automáticamente la IP LAN del host mediante hostname -I / ip route
@@ -360,8 +498,8 @@ services:
       - JETTRA_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-PRIMARY}}
       - JETTRA_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
       - JETTRA_STORAGE_PATH=/jettra/data
+      - JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state
       - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
       - JETTRA_CLUSTER_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
@@ -372,15 +510,19 @@ services:
       - JETTRA_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
       - JETTRA_ADMIN_USERNAME=${JETTRA_ADMIN_USERNAME:-admin}
       - JETTRA_ADMIN_PASSWORD=${JETTRA_ADMIN_PASSWORD:-admin-jettra}
-      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}
+      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}   
       - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}
-      #- JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
+#      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
     entrypoint:
       - sh
       - -c
       - |
-        STATE_DIR="$${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}"
-        mkdir -p "$$STATE_DIR" "$${JETTRA_STORAGE_PATH:-/jettra/data}"
+        HOME="$${HOME:-/jettra}"
+        if [ "$$HOME" = "/" ]; then HOME="/jettra"; fi
+        export HOME
+        STORAGE_DIR="$${JETTRA_STORAGE_PATH:-/jettra/data}"
+        STATE_DIR="$${JETTRA_CLUSTERSTATE_PATH:-$${STORAGE_DIR}/jettra-cluster-state}"
+        mkdir -p "$$STORAGE_DIR" "$$STATE_DIR"
         NODE_ID_VAL="$${CLUSTER_NODE_ID:-$${JETTRA_NODE_ID:-node-01}}"
         ROLE_UPPER=$$(printf '%s' "$${CLUSTER_NODE_ROLE:-$${JETTRA_NODE_ROLE:-PRIMARY}}" | tr '[:lower:]' '[:upper:]')
         NODE_IP_VAL="$${CLUSTER_NODE_IP:-$${JETTRA_NODE_IP:-AUTO}}"
@@ -412,8 +554,8 @@ services:
           -Dcluster.node.ip=$$NODE_IP_VAL \
           -Dcluster.node.grpc.port=$$GRPC_PORT_VAL \
           -Dcluster.node.rest.port=$$REST_PORT_VAL \
-          -Djettra.storage.path=$${JETTRA_STORAGE_PATH:-/jettra/data} \
-          -Djettra.cluster_state_config_dir=$$STATE_DIR \
+          -Djettra.storage.path=$$STORAGE_DIR \
+          -Djettra.clusterstate.path=$$STATE_DIR \
           -Djettra.storage.mode=$${JETTRA_STORAGE_MODE:-OFF_HEAP} \
           -Dcluster.multinode.active=$${JETTRA_MULTINODE_ACTIVE:-on} \
           -Djettra.samples.autoload=$${JETTRA_SAMPLES_AUTOLOAD:-false} \
@@ -424,10 +566,9 @@ services:
     mem_reservation: 128m
     cpus: 1.0
     volumes:
-      # Persistencia permanente en disco (sobrevive a `docker compose down` y `docker rmi`):
+      # Persistencia permanente en disco (incluye /jettra/data/jettra-cluster-state/cluster-state.config, RF-96):
       - ${JETTRA_DATA_VOLUME:-jettrastore_hub_data}:/jettra/data
       - ${JETTRA_CHECKPOINT_VOLUME:-jettrastore_hub_checkpoint}:/jettra/checkpoint
-      - ${JETTRA_STATE_VOLUME:-jettrastore_hub_state}:/jettra/cluster-state
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${CLUSTER_NODE_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}/api/v1/health || exit 1"]
       interval: 10s
@@ -441,9 +582,6 @@ volumes:
     driver: local
   jettrastore_hub_checkpoint:
     name: ${JETTRA_CHECKPOINT_VOLUME_NAME:-jettrastore_hub_checkpoint}
-    driver: local
-  jettrastore_hub_state:
-    name: ${JETTRA_STATE_VOLUME_NAME:-jettrastore_hub_state}
     driver: local
 
 
@@ -477,7 +615,7 @@ por
 SECONDARY
 
 
-archivo docker-compose.yml del nodo-02
+## Archivo docker-compose.yml del nodo-02
 
 ``` 
 services:
@@ -492,6 +630,7 @@ services:
       - "${JETTRA_CONTAINER_GRPC_PORT:-50001}"
       - "${JETTRA_CONTAINER_REST_PORT:-60001}"
     environment:
+      - HOME=/jettra
       - CLUSTER_NODE_ID=${CLUSTER_NODE_ID:-${JETTRA_NODE_ID:-node-02}}
       - CLUSTER_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-SECONDARY}}
       # AUTO detecta automáticamente la IP LAN del host mediante hostname -I / ip route
@@ -502,8 +641,8 @@ services:
       - JETTRA_NODE_ROLE=${CLUSTER_NODE_ROLE:-${JETTRA_NODE_ROLE:-SECONDARY}}
       - JETTRA_NODE_IP=${CLUSTER_NODE_IP:-${JETTRA_NODE_IP:-AUTO}}
       - JETTRA_STORAGE_PATH=/jettra/data
+      - JETTRA_CLUSTERSTATE_PATH=/jettra/data/jettra-cluster-state
       - JETTRA_INDEX_STORAGE_PATH=/jettra/data/indexes
-      - JETTRA_CLUSTER_STATE_CONFIG_DIR=/jettra/cluster-state
       - JETTRA_STORAGE_MODE=${JETTRA_STORAGE_MODE:-OFF_HEAP}
       - JETTRA_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
       - JETTRA_CLUSTER_MULTINODE_ACTIVE=${JETTRA_MULTINODE_ACTIVE:-on}
@@ -514,15 +653,19 @@ services:
       - JETTRA_REST_PORT=${CLUSTER_NODE_REST_PORT:-${JETTRA_HOST_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}}
       - JETTRA_ADMIN_USERNAME=${JETTRA_ADMIN_USERNAME:-admin}
       - JETTRA_ADMIN_PASSWORD=${JETTRA_ADMIN_PASSWORD:-admin-jettra}
-      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}
+      - JETTRA_SAMPLES_AUTOLOAD=${JETTRA_SAMPLES_AUTOLOAD:-false}   
       - JAVA_OPTS=${JAVA_OPTS:--Xms512m -Xmx2g -XX:MaxMetaspaceSize=256m -XX:MaxDirectMemorySize=512m -XX:+UseZGC -XX:+UseCompactObjectHeaders}
-      #- JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
+#      - JAVA_OPTS=${JAVA_OPTS:--Xms96m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:MaxDirectMemorySize=192m}
     entrypoint:
       - sh
       - -c
       - |
-        STATE_DIR="$${JETTRA_CLUSTER_STATE_CONFIG_DIR:-/jettra/cluster-state}"
-        mkdir -p "$$STATE_DIR" "$${JETTRA_STORAGE_PATH:-/jettra/data}"
+        HOME="$${HOME:-/jettra}"
+        if [ "$$HOME" = "/" ]; then HOME="/jettra"; fi
+        export HOME
+        STORAGE_DIR="$${JETTRA_STORAGE_PATH:-/jettra/data}"
+        STATE_DIR="$${JETTRA_CLUSTERSTATE_PATH:-$${STORAGE_DIR}/jettra-cluster-state}"
+        mkdir -p "$$STORAGE_DIR" "$$STATE_DIR"
         NODE_ID_VAL="$${CLUSTER_NODE_ID:-$${JETTRA_NODE_ID:-node-02}}"
         ROLE_UPPER=$$(printf '%s' "$${CLUSTER_NODE_ROLE:-$${JETTRA_NODE_ROLE:-SECONDARY}}" | tr '[:lower:]' '[:upper:]')
         NODE_IP_VAL="$${CLUSTER_NODE_IP:-$${JETTRA_NODE_IP:-AUTO}}"
@@ -554,8 +697,8 @@ services:
           -Dcluster.node.ip=$$NODE_IP_VAL \
           -Dcluster.node.grpc.port=$$GRPC_PORT_VAL \
           -Dcluster.node.rest.port=$$REST_PORT_VAL \
-          -Djettra.storage.path=$${JETTRA_STORAGE_PATH:-/jettra/data} \
-          -Djettra.cluster_state_config_dir=$$STATE_DIR \
+          -Djettra.storage.path=$$STORAGE_DIR \
+          -Djettra.clusterstate.path=$$STATE_DIR \
           -Djettra.storage.mode=$${JETTRA_STORAGE_MODE:-OFF_HEAP} \
           -Dcluster.multinode.active=$${JETTRA_MULTINODE_ACTIVE:-on} \
           -Djettra.samples.autoload=$${JETTRA_SAMPLES_AUTOLOAD:-false} \
@@ -566,10 +709,9 @@ services:
     mem_reservation: 128m
     cpus: 1.0
     volumes:
-      # Persistencia permanente en disco (sobrevive a `docker compose down` y `docker rmi`):
+      # Persistencia permanente en disco (incluye /jettra/data/jettra-cluster-state/cluster-state.config, RF-96):
       - ${JETTRA_DATA_VOLUME:-jettrastore_hub_data}:/jettra/data
       - ${JETTRA_CHECKPOINT_VOLUME:-jettrastore_hub_checkpoint}:/jettra/checkpoint
-      - ${JETTRA_STATE_VOLUME:-jettrastore_hub_state}:/jettra/cluster-state
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${CLUSTER_NODE_REST_PORT:-${JETTRA_CONTAINER_REST_PORT:-60001}}/api/v1/health || exit 1"]
       interval: 10s
@@ -583,9 +725,6 @@ volumes:
     driver: local
   jettrastore_hub_checkpoint:
     name: ${JETTRA_CHECKPOINT_VOLUME_NAME:-jettrastore_hub_checkpoint}
-    driver: local
-  jettrastore_hub_state:
-    name: ${JETTRA_STATE_VOLUME_NAME:-jettrastore_hub_state}
     driver: local
 
 
@@ -605,7 +744,9 @@ docker compose up -d
 
 Ejecute JettraStoreExplorer
 
-y añada el nodo ![](image/20-add.png)
+y añada el nodo
+
+ ![](images/20-add.png)
 
 Es importante que los nodos usen en lugar de 127.0.0.1 el IP del servidor donde se ejecutan
 
