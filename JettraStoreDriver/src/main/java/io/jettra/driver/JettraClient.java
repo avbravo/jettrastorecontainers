@@ -3676,21 +3676,30 @@ public final class JettraClient implements AutoCloseable {
 
     public String upsertBucketRecord(
             String databaseName, String engineType, String bucketName, String id, Map<String, Object> record) {
+        String cleanBucket = bucketName.trim();
         String effectiveId = (id != null && !id.isBlank())
                 ? id.trim()
                 : (record != null && record.get("_id") != null && !String.valueOf(record.get("_id")).isBlank()
                         ? String.valueOf(record.get("_id")).trim()
                         : io.jettra.store.core.JettraId.generate(databaseName, bucketName).toHexString());
         JettraDatabase db = getDatabase(databaseName);
-        boolean existed = db.getDocumentEngine(bucketName.trim()).findById(effectiveId) != null;
-        String storedId = db.upsertBucketRecord(engineType, bucketName, effectiveId, record);
+        boolean existed = db.getDocumentEngine(cleanBucket).findById(effectiveId) != null;
+        if (!existed && resolveActiveServer() == null && hasRemoteClusterEndpoints()) {
+            try {
+                if (syncDatabaseFromPrimary(null, 0, databaseName)) {
+                    db = getDatabase(databaseName);
+                    existed = db.getDocumentEngine(cleanBucket).findById(effectiveId) != null;
+                }
+            } catch (Exception ignored) {}
+        }
+        String storedId = db.upsertBucketRecord(engineType, cleanBucket, effectiveId, record);
         Map<String, Object> persisted = null;
         try {
-            persisted = db.getDocumentEngine(bucketName.trim()).findById(storedId);
-            replicatePutDocument(databaseName, bucketName.trim(), storedId, persisted != null ? persisted : record);
+            persisted = db.getDocumentEngine(cleanBucket).findById(storedId);
+            replicatePutDocument(databaseName, cleanBucket, storedId, persisted != null ? persisted : record);
         } catch (Exception ignored) {}
         versionManager.recordVersion(
-                databaseName, bucketName.trim(), storedId,
+                databaseName, cleanBucket, storedId,
                 existed ? VersionOperation.UPDATE : VersionOperation.CREATE,
                 persisted != null ? persisted : record,
                 currentVersionAuthor(),
@@ -3967,6 +3976,13 @@ public final class JettraClient implements AutoCloseable {
         restoredDoc.put("_id", cleanId);
 
         JettraDatabase db = getDatabase(cleanDb);
+        Map<String, Object> currentDoc = db.getDocumentEngine(cleanBucket).findById(cleanId);
+        long latestHistoryVer = history.get(history.size() - 1).versionNumber();
+        long currentDocVer = io.jettra.store.core.JettraDatabase.extractDocumentVersion(currentDoc);
+        long nextRestoredVer = Math.max(latestHistoryVer, Math.max(1L, currentDocVer)) + 1L;
+        restoredDoc.put("_version", nextRestoredVer);
+        restoredDoc.put("_updatedAt", java.time.Instant.now().toString());
+
         db.getDocumentEngine(cleanBucket).insert(cleanId, restoredDoc);
         try {
             db.getIndexManager().onDocumentInsert(cleanBucket, cleanId, restoredDoc);

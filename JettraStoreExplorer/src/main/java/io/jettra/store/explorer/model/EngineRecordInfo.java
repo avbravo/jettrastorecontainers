@@ -97,6 +97,60 @@ public class EngineRecordInfo implements Serializable {
         this.versionHistory.add(0, new EngineRecordVersion(this.version, this.timestamp, this.summary, this.details, author, note));
     }
 
+    /**
+     * Sincroniza el estado del registro y su historial de versiones a partir de los datos
+     * persistidos en {@code JettraStore} / {@code JettraVersionManager}, preservando versiones previas
+     * y reflejando inmediatamente los incrementos de {@code _version}.
+     */
+    public synchronized void syncFromStore(String freshSummary,
+                                           String freshDetails,
+                                           String freshTimestamp,
+                                           long freshVersion,
+                                           List<EngineRecordVersion> persistedHistoryDesc) {
+        long effectiveVersion = Math.max(1L, freshVersion);
+        String effectiveTs = (freshTimestamp != null && !freshTimestamp.isBlank())
+                ? freshTimestamp
+                : (this.timestamp != null && !this.timestamp.isBlank()
+                        ? this.timestamp
+                        : LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        boolean versionAdvanced = effectiveVersion > this.version;
+        boolean contentChanged = freshDetails != null && !freshDetails.equals(this.details);
+
+        this.summary = (freshSummary != null && !freshSummary.isBlank()) ? freshSummary : this.summary;
+        this.details = freshDetails != null ? freshDetails : this.details;
+        this.timestamp = effectiveTs;
+        this.version = effectiveVersion;
+
+        if (persistedHistoryDesc != null && !persistedHistoryDesc.isEmpty()) {
+            this.versionHistory.clear();
+            this.versionHistory.addAll(persistedHistoryDesc);
+            boolean hasLatest = this.versionHistory.stream().anyMatch(v -> v.getVersion() == effectiveVersion);
+            if (!hasLatest) {
+                this.versionHistory.add(0, new EngineRecordVersion(
+                        effectiveVersion, effectiveTs, this.summary, this.details, "system",
+                        effectiveVersion > 1L ? "Actualización de registro (v" + effectiveVersion + ")" : "Creación inicial del registro (v1)"));
+            }
+            ensureRootVersionPresent();
+            return;
+        }
+
+        ensureRootVersionPresent();
+        if (versionAdvanced) {
+            boolean alreadyRecorded = this.versionHistory.stream().anyMatch(v -> v.getVersion() == effectiveVersion);
+            if (!alreadyRecorded) {
+                this.versionHistory.add(0, new EngineRecordVersion(
+                        effectiveVersion, effectiveTs, this.summary, this.details, "system",
+                        "Actualización sincronizada desde JettraStore (v" + effectiveVersion + ")"));
+            }
+        } else if (contentChanged && !this.versionHistory.isEmpty()) {
+            EngineRecordVersion head = this.versionHistory.get(0);
+            if (head.getVersion() == effectiveVersion) {
+                this.versionHistory.set(0, new EngineRecordVersion(
+                        effectiveVersion, effectiveTs, this.summary, this.details, head.getAuthor(), head.getChangeNote()));
+            }
+        }
+    }
+
     public synchronized boolean restoreVersion(long targetVersionNumber) {
         ensureRootVersionPresent();
         for (EngineRecordVersion v : versionHistory) {

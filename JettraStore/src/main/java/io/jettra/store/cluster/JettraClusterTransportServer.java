@@ -904,19 +904,38 @@ public final class JettraClusterTransportServer implements AutoCloseable {
                 try {
                     if (server != null) {
                         JettraDatabase db = server.getOrCreateDatabaseInternal(dbName, false);
+                        byte[] forwardPayload = frame.payload();
+                        boolean isClientOrigin = "jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
+                                || "jettra-client".equalsIgnoreCase(frame.senderNodeId());
                         if (db != null) {
                             String jsonStr = frame.getPayloadAsString();
                             Map<String, Object> doc = parseDocumentPayloadToMap(jsonStr, id);
-                            db.getDocumentEngine(colName).applyReplicatedInsert(id, doc);
+                            var docEngine = db.getDocumentEngine(colName);
+                            Map<String, Object> previous = docEngine.findById(id);
+                            if (isClientOrigin && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                                long incomingVer = JettraDatabase.extractDocumentVersion(doc);
+                                long authoritativeVer = (previous != null)
+                                        ? Math.max(Math.max(1L, JettraDatabase.extractDocumentVersion(previous)) + 1L, incomingVer)
+                                        : Math.max(1L, incomingVer);
+                                doc.put("_version", authoritativeVer);
+                                doc.put("_updatedAt", java.time.Instant.now().toString());
+                                forwardPayload = new io.jettra.json.JettraJson().toJson(doc)
+                                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            } else if (JettraDatabase.extractDocumentVersion(doc) <= 0L) {
+                                doc.put("_version", 1L);
+                            }
+                            if (previous != null) {
+                                db.getIndexManager().onDocumentDelete(colName, id, previous);
+                            }
+                            docEngine.applyReplicatedInsert(id, doc);
                             db.getIndexManager().onDocumentInsert(colName, id, doc);
                             db.flushPersistentStorage();
                             server.recordSyncProcess("Transferring .jettra page", dbName + "/" + colName,
-                                    "PUT doc=" + id + " (" + (frame.payload() != null ? frame.payload().length : 0) + " B) desde " + frame.senderNodeId(), 100);
+                                    "PUT doc=" + id + " v" + JettraDatabase.extractDocumentVersion(doc)
+                                            + " (" + (forwardPayload != null ? forwardPayload.length : 0) + " B) desde " + frame.senderNodeId(), 100);
                         }
-                        if (("jettra-explorer".equalsIgnoreCase(frame.senderNodeId())
-                                || "jettra-client".equalsIgnoreCase(frame.senderNodeId()))
-                                && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
-                            server.replicatePutDocument(dbName, colName, id, frame.payload());
+                        if (isClientOrigin && server.getConfig().getNodeRole() == ClusterNode.Role.PRIMARY) {
+                            server.replicatePutDocument(dbName, colName, id, forwardPayload);
                         }
                     }
                     JettraClusterEventBus.getInstance().publish(

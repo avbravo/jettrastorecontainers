@@ -75,11 +75,18 @@ public class JettraVersionManager {
         String key = compositeKey(bucket, id);
         List<RecordVersion> versions = dbMap.computeIfAbsent(key, k -> new ArrayList<>());
 
-        long nextVersion = versions.isEmpty() ? 1L : versions.get(versions.size() - 1).versionNumber() + 1L;
+        long seqNext = versions.isEmpty() ? 1L : versions.get(versions.size() - 1).versionNumber() + 1L;
+        long docVersion = io.jettra.store.core.JettraDatabase.extractDocumentVersion(snapshot);
+        long nextVersion = (op == VersionOperation.CREATE && versions.isEmpty())
+                ? Math.max(1L, docVersion)
+                : Math.max(seqNext, docVersion);
         String versionId = id + "@v" + nextVersion;
         String effectiveAuthor = (author != null && !author.isBlank()) ? author.trim() : "system";
         String effectiveNote = (note != null && !note.isBlank()) ? note.trim() : defaultNote(op, restoredFromVersion);
         Map<String, Object> safeSnapshot = deepCopyMap(snapshot);
+        if (!safeSnapshot.isEmpty() && op != VersionOperation.DELETE) {
+            safeSnapshot.put("_version", nextVersion);
+        }
 
         RecordVersion entry = new RecordVersion(
                 nextVersion,

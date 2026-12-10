@@ -358,8 +358,32 @@ public final class DocumentEngine implements Iterable<Map<String, Object>> {
         wLock.lock();
         try {
             Map<String, Object> existing = documents.get(id);
+            if (existing == null && database != null && database.getStorageMode().isDiskMemory()) {
+                Map<String, Object> diskDoc = loadFromDiskMemory(id);
+                if (diskDoc != null) {
+                    existing = UnifiedMap.newMap(Math.max(4, diskDoc.size() + 2));
+                    existing.putAll(diskDoc);
+                    documents.put(id, existing);
+                }
+            }
+            if (existing == null && database != null && database.getStorageMode().isOffHeap()) {
+                Map<String, Object> offDoc = loadFromOffHeap(id);
+                if (offDoc != null) {
+                    existing = UnifiedMap.newMap(Math.max(4, offDoc.size() + 2));
+                    existing.putAll(offDoc);
+                    documents.put(id, existing);
+                }
+            }
             if (existing != null) {
+                long prevVersion = Math.max(1L, io.jettra.store.core.JettraDatabase.extractDocumentVersion(existing));
+                long incomingVersion = io.jettra.store.core.JettraDatabase.extractDocumentVersion(updates);
+                long nextVersion = Math.max(prevVersion + 1L, incomingVersion);
                 existing.putAll(updates);
+                existing.put("_id", id);
+                existing.put("_version", nextVersion);
+                if (!updates.containsKey("_updatedAt") || updates.get("_updatedAt") == null) {
+                    existing.put("_updatedAt", java.time.Instant.now().toString());
+                }
                 if (database != null && database.getStorageMode().isDiskMemory()) {
                     persistToDiskMemory(id, existing);
                 } else if (database != null && database.getStorageMode().isOffHeap()) {

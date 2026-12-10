@@ -4306,3 +4306,12 @@ Al publicar imágenes basadas en `bellsoft/liberica-runtime-container:jre-25-str
 
 
 
+
+---
+
+## RF-05: Incremento Atómico de `_version` en Buckets y Replicación Raft
+
+- **`JettraDatabase.insertBucketRecord` / `upsertBucketRecord`:** Asignan `_version = 1` al insertar y calculan atómicamente `Math.max(prevVersion + 1, incomingVersion)` junto con `_updatedAt` (ISO-8601) al actualizar un registro existente, garantizando la persistencia del metadato en los tres modos (`JVM_RAM`, `DISK_MEMORY` y `OFF_HEAP`).
+- **`DocumentEngine.update`:** Recupera documentos persistidos en `DISK_MEMORY` u `OFF_HEAP` si no se encuentran en caché de heap y garantiza el incremento monotónico de `_version`.
+- **`JettraClusterTransportServer` (`TYPE_PUT_DOCUMENT`):** El nodo `PRIMARY` calcula la versión autoritativa para escrituras provenientes de `jettra-client` o `jettra-explorer` y replica el documento con `_version` y `_updatedAt` a todos los `SECONDARY`.
+- **`JettraClient` & `JettraVersionManager`:** Sincronizan `_version` con el historial inmutable en `<databaseName>_versions.json` y preservan incrementos monotónicos también en `restoreVersion`.

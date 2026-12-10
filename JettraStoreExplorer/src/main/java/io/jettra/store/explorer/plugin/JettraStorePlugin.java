@@ -4449,11 +4449,39 @@ public class JettraStorePlugin {
                     }
                     totalBytes += detailsJson.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
 
-                    String summary = (existingRec != null && existingRec.getSummary() != null
-                            && !existingRec.getSummary().isBlank())
-                                    ? existingRec.getSummary()
-                                    : buildRecordSummary(doc, recId);
-                    long version = doc.get("_version") instanceof Number vn ? Math.max(1L, vn.longValue()) : 1L;
+                    String summary = buildRecordSummary(doc, recId);
+                    long docVersion = io.jettra.store.core.JettraDatabase.extractDocumentVersion(doc);
+                    long version = Math.max(1L, docVersion);
+
+                    List<EngineRecordVersion> mappedHistory = new ArrayList<>();
+                    try {
+                        List<io.jettra.driver.version.RecordVersion> drvHist = client.getVersionHistory(cleanDb, bName, recId);
+                        if (drvHist != null && !drvHist.isEmpty()) {
+                            long maxHistVer = drvHist.get(drvHist.size() - 1).versionNumber();
+                            if (maxHistVer > version) {
+                                version = maxHistVer;
+                            }
+                            for (int hi = drvHist.size() - 1; hi >= 0; hi--) {
+                                io.jettra.driver.version.RecordVersion rv = drvHist.get(hi);
+                                String snapJson;
+                                try {
+                                    snapJson = mapper.writerWithDefaultPrettyPrinter().writeValueAsString(rv.snapshot());
+                                } catch (Exception ex) {
+                                    snapJson = String.valueOf(rv.snapshot());
+                                }
+                                String snapSummary = buildRecordSummary(rv.snapshot(), recId);
+                                mappedHistory.add(new EngineRecordVersion(
+                                        rv.versionNumber(),
+                                        rv.timestamp() != null ? rv.timestamp() : nowTs,
+                                        snapSummary,
+                                        snapJson,
+                                        rv.author() != null ? rv.author() : "system",
+                                        rv.note() != null ? rv.note() : ("Versión v" + rv.versionNumber())
+                                ));
+                            }
+                        }
+                    } catch (Exception ignored) {}
+
                     if (existingRec != null && existingRec.getVersion() > version) {
                         version = existingRec.getVersion();
                     }
@@ -4461,7 +4489,17 @@ public class JettraStorePlugin {
                             ? String.valueOf(doc.get("_updatedAt"))
                             : (doc.get("timestamp") != null ? String.valueOf(doc.get("timestamp")) : nowTs);
 
-                    recordInfos.add(new EngineRecordInfo(recId, engType, bName, summary, detailsJson, ts, version));
+                    EngineRecordInfo syncedRec;
+                    if (existingRec != null) {
+                        existingRec.syncFromStore(summary, detailsJson, ts, version, mappedHistory);
+                        syncedRec = existingRec;
+                    } else {
+                        syncedRec = new EngineRecordInfo(recId, engType, bName, summary, detailsJson, ts, version);
+                        if (!mappedHistory.isEmpty()) {
+                            syncedRec.syncFromStore(summary, detailsJson, ts, version, mappedHistory);
+                        }
+                    }
+                    recordInfos.add(syncedRec);
                 }
 
                 List<EngineRecordInfo> syncedList = new ArrayList<>();
@@ -5935,8 +5973,8 @@ public class JettraStorePlugin {
                 if (bucket.getSampleRecords().stream().noneMatch(r -> r.getId().equalsIgnoreCase(id))) {
                     bucket.getRecordOverrides().put(target.getId().toUpperCase(Locale.ROOT), target);
                 }
-                byte[] docBytes = (details != null && !details.isBlank() ? details : "{\"id\":\"" + id + "\"}")
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                String versionedDetails = stampVersionMetadata(details, id, target.getVersion(), target.getTimestamp());
+                byte[] docBytes = versionedDetails.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putDocument(1L, 0L, "jettra-explorer",
                         dbName, bucketName, id, docBytes));
                 refreshBucketPageMetrics(dbName, bucket);
@@ -5957,9 +5995,8 @@ public class JettraStorePlugin {
                     if (bucket.getSampleRecords().stream().noneMatch(r -> r.getId().equalsIgnoreCase(id))) {
                         bucket.getRecordOverrides().put(target.getId().toUpperCase(Locale.ROOT), target);
                     }
-                    String details = target.getDetails();
-                    byte[] docBytes = (details != null && !details.isBlank() ? details : "{\"id\":\"" + id + "\"}")
-                            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    String details = stampVersionMetadata(target.getDetails(), target.getId(), target.getVersion(), target.getTimestamp());
+                    byte[] docBytes = details.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                     sendFrameToPrimaryNode(io.jettra.store.cluster.JettraRaftFrame.putDocument(
                             1L, 0L, "jettra-explorer", dbName, bucketName, target.getId(), docBytes));
                     logPoliceIncident("MemTable Purge Dog",
@@ -5971,6 +6008,21 @@ public class JettraStorePlugin {
             }
         }
         return false;
+    }
+
+    private String stampVersionMetadata(String rawDetails, String id, long version, String timestamp) {
+        Map<String, Object> parsed = parseJsonRecordMap(rawDetails);
+        Map<String, Object> map = parsed != null ? new LinkedHashMap<>(parsed) : new LinkedHashMap<>();
+        if (id != null && !id.isBlank()) {
+            map.putIfAbsent("_id", id);
+        }
+        map.put("_version", Math.max(1L, version));
+        map.put("_updatedAt", (timestamp != null && !timestamp.isBlank()) ? timestamp : java.time.Instant.now().toString());
+        try {
+            return mapper.writeValueAsString(map);
+        } catch (Exception e) {
+            return (rawDetails != null && !rawDetails.isBlank()) ? rawDetails : ("{\"_id\":\"" + id + "\",\"_version\":" + Math.max(1L, version) + "}");
+        }
     }
 
     public synchronized void deleteRecord(String dbName, String bucketName, String id) {

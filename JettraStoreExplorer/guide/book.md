@@ -1003,3 +1003,15 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
    - El backend registra `[JettraStore Explorer] ⚡ Cambio de conexión ... completado en X ms` y expone `switchLatencyMs`, `lastConnectionSwitchMs` y `connectionSwitchEpoch` en `/api/connections/switch` y `/api/cluster/status`.
 
 
+
+---
+
+## Sincronización Atómica de Versiones (`_version`) e Historial (RF-05)
+
+1. **Incremento atómico en `JettraStore` (`JettraDatabase`, `DocumentEngine`, `JettraClusterTransportServer`):**
+   - `JettraDatabase.insertBucketRecord` asigna `_version = 1` y `_updatedAt` al crear un documento; `upsertBucketRecord` y `DocumentEngine.update` leen el registro previo y calculan atómicamente `nextVersion = Math.max(prevVersion + 1, incomingVersion)` evitando sobrescrituras o reinicios de versión.
+   - Al recibir tramas Raft `TYPE_PUT_DOCUMENT` desde `jettra-client` o `jettra-explorer`, el nodo `PRIMARY` aplica el incremento autoritativo de `_version` y replica el payload ya versionado hacia todos los nodos `SECONDARY`.
+2. **Coherencia en `JettraStoreExplorer` (`EngineRecordInfo` y `JettraStorePlugin`):**
+   - `JettraStorePlugin` lee `_version` con `JettraDatabase.extractDocumentVersion(doc)`, reconstruye el `summary` actualizado y sincroniza el historial real desde `JettraClient.getVersionHistory(...)` mediante `EngineRecordInfo.syncFromStore(...)`.
+   - `updateRecord` y `restoreRecordVersion` estampan `_version` y `_updatedAt` en la trama Raft `TYPE_PUT_DOCUMENT` enviada al `PRIMARY`.
+   - Verificado con `JettraTest` en `VersionIncrementRf05ExplorerTest`.

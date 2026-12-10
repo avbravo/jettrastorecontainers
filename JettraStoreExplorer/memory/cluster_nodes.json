@@ -1,8 +1,8 @@
 [ {
   "id" : "node-02",
   "name" : "node-02",
-  "role" : "PRIMARY",
-  "host" : "192.168.60.246",
-  "port" : 50001,
+  "role" : "SECONDARY",
+  "host" : "127.0.0.1",
+  "port" : 45231,
   "heapMaxMb" : 2048
 } ]

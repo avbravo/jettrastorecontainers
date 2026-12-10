@@ -3389,6 +3389,8 @@ public final class JettraDatabase implements AutoCloseable {
         Map<String, Object> payload = new LinkedHashMap<>();
         if (record != null) payload.putAll(record);
         payload.put("_id", effectiveId);
+        payload.put("_version", Math.max(1L, extractDocumentVersion(payload)));
+        payload.put("_updatedAt", java.time.Instant.now().toString());
 
         DocumentEngine docEngine = getDocumentEngine(bucketName.trim());
         if (docEngine.findById(effectiveId) != null) {
@@ -3405,7 +3407,8 @@ public final class JettraDatabase implements AutoCloseable {
 
     /**
      * Inserta o actualiza un registro en un bucket aplicando validación de estructura ({@code NONE}/{@code DEFINED}),
-     * manteniendo coherentes los índices secundarios del bucket y persistiendo en disco.
+     * manteniendo coherentes los índices secundarios del bucket, incrementando atómicamente {@code _version}
+     * en cada actualización y persistiendo en disco.
      */
     public synchronized String upsertBucketRecord(String engineType, String bucketName, String id, Map<String, Object> record) {
         assertWritable();
@@ -3423,15 +3426,41 @@ public final class JettraDatabase implements AutoCloseable {
 
         DocumentEngine docEngine = getDocumentEngine(bucketName.trim());
         Map<String, Object> previous = docEngine.findById(effectiveId);
+        String nowIso = java.time.Instant.now().toString();
         if (previous != null) {
+            long prevVersion = Math.max(1L, extractDocumentVersion(previous));
+            long incomingVersion = extractDocumentVersion(payload);
+            long nextVersion = Math.max(prevVersion + 1L, incomingVersion);
+            payload.put("_version", nextVersion);
+            payload.put("_updatedAt", nowIso);
             indexManager.onDocumentDelete(bucketName.trim(), effectiveId, previous);
             docEngine.update(effectiveId, payload);
         } else {
+            payload.put("_version", Math.max(1L, extractDocumentVersion(payload)));
+            payload.put("_updatedAt", nowIso);
             docEngine.insert(effectiveId, payload);
         }
         indexManager.onDocumentInsert(bucketName.trim(), effectiveId, payload);
         saveToDisk();
         return effectiveId;
+    }
+
+    /**
+     * Extrae de forma segura el número de versión ({@code _version}) de un documento.
+     * Retorna {@code 0L} si no existe o no es numérico.
+     */
+    public static long extractDocumentVersion(Map<String, Object> doc) {
+        if (doc == null) return 0L;
+        Object raw = doc.get("_version");
+        if (raw instanceof Number n) {
+            return Math.max(0L, n.longValue());
+        }
+        if (raw != null) {
+            try {
+                return Math.max(0L, (long) Double.parseDouble(String.valueOf(raw).trim()));
+            } catch (Exception ignored) {}
+        }
+        return 0L;
     }
 
     private String resolveJettraId(String bucketName, String id, Map<String, Object> record) {
