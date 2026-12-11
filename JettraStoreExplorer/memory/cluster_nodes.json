@@ -1,1 +1,8 @@
-[ ]
+[ {
+  "id" : "node-02",
+  "name" : "node-02",
+  "role" : "SECONDARY",
+  "host" : "127.0.0.1",
+  "port" : 45897,
+  "heapMaxMb" : 2048
+} ]
