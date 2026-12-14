@@ -3,6 +3,6 @@
   "name" : "node-02",
   "role" : "SECONDARY",
   "host" : "127.0.0.1",
-  "port" : 33405,
+  "port" : 37103,
   "heapMaxMb" : 2048
 } ]
