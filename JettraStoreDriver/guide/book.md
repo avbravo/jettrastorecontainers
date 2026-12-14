@@ -1584,3 +1584,22 @@ En el modelo de arranque desacoplado de **JettraStore**:
 3. **Notificación y bloqueo de `showNodes()` y operaciones sin nodos disponibles:**
    - Si ningún nodo del clúster está disponible (durante la conexión inicial o si todos los nodos se detienen posteriormente), `JettraClient` emite notificación de error (`getLastConnectionNotification()`, `addConnectionNotificationListener(...)`), **`showNodes()` y `executeCommand("SHOW NODES")` no muestran nodos**, y las operaciones sobre bases de datos, administración de nodos o consultas quedan bloqueadas lanzando `IllegalStateException` mientras no haya nodos activos en el clúster.
 
+---
+
+## Formato Compacto de Respaldo y Restauración `.jettraback` (RF-33)
+
+1. **Códec Oficial `JettrabackCodec` (`io.jettra.driver.admin.JettrabackCodec`):**
+   - **Extensión estándar:** `.jettraback` (`Content-Type: application/x-jettraback`) y convención de nombre `<base-de-dato><yyyyMMddHHmmss>.jettraback` (generada mediante `JettrabackCodec.buildFileName(databaseName)`).
+   - **Estructura binaria (`JETTRABACK_V1`):**
+     1. Cabecera mágica fija de 8 bytes ASCII: `JTBK0001`.
+     2. Flujo comprimido **GZIP** de una tabla columnar simplificada por bucket (`{"f":"JTBK","v":1,"db":...,"ts":...,"by":...,"sm":...,"n":...,"m":[...],"b":{"<bucket>":{"k":[campos],"r":[[valores],...]}}}`), donde los nombres de campos se almacenan una sola vez por bucket (`k`) y las filas (`r`) contienen únicamente valores ordenados, omitiendo buckets vacíos y `_version`.
+   - **Interoperabilidad total:** Los archivos `.jettraback` generados por `JettraStoreDriver`, `JettraStoreShell`, `JettraStoreExplorer` o aplicaciones `JettraServer` (`saseipback`) son completamente intercambiables.
+   - Incluye soporte para expansión de `~` y `$HOME` (`JettrabackCodec.resolveUserPath(...)`), validación de firma (`hasValidMagic`), verificación de extensión (`isJettrabackFileName`) y codificación Base64.
+2. **Operaciones Programáticas en `JettraAdminClient`:**
+   - `backupDatabase(String databaseName, BackupOptions options)` y `backupDatabase(String databaseName, Path targetPath)`: generan archivos `.jettraback` incluyendo esquemas de buckets, índices secundarios (`includeSecondaryIndexes`) y registros, reportando tamaño final y porcentaje de ahorro.
+   - `exportJettraback(String databaseName)` / `exportJettraback(JettraDatabase, boolean)`: exportan el respaldo binario `.jettraback` en memoria con métricas (`EncodedBackup`: `bytes`, `rawJsonBytes`, `compactJsonBytes`, `spaceSavedPercent`, `compressionRatio`).
+   - `restoreDatabase(String databaseName, Path snapshotPath)` / `restoreJettraback(String databaseName, byte[] jettrabackBytes)`: validan la firma `JTBK0001`, recrean base de datos, esquemas, índices y registros en `JettraStore` (manteniendo compatibilidad de lectura con snapshots físicos heredados `JETTRAST`) y rechazan archivos inválidos.
+   - `listJettrabackFiles(Path directory)`: lista archivos `.jettraback` disponibles ordenados por fecha descendente.
+3. **Verificación (`JettraTestRunner`):**
+   - `JettraClientTest.testDriverBackupAndRestore` y `JettraClientTest.testAdminBackupOptionsAndResults` verifican la sintaxis `<db><yyyyMMddHHmmss>.jettraback`, firma `JTBK0001`, listado del directorio, restauración completa de registros hacia una nueva base de datos destino y rechazo de archivos no-`.jettraback` inválidos.
+

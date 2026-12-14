@@ -34,6 +34,9 @@ public class ActiveNodeValidationShellTest {
     private static String prevMpProp;
     private static String prevStorageProp;
     private static String prevNodesBaseDirProp;
+    private static String prevConnDirProp;
+    private static String prevConnFileProp;
+    private static String prevConnCfgFileProp;
     private static JettraClusterStateBackupManager.BackupHandle suiteStateBackup;
 
     private static int freePort() throws Exception {
@@ -49,6 +52,9 @@ public class ActiveNodeValidationShellTest {
         prevMpProp = System.getProperty("jettra.shell.config.file");
         prevStorageProp = System.getProperty("jettra.storage.path");
         prevNodesBaseDirProp = System.getProperty("jettra.nodes.base.dir");
+        prevConnDirProp = System.getProperty("jettra.shell.connections.dir");
+        prevConnFileProp = System.getProperty("jettra.shell.connections.file");
+        prevConnCfgFileProp = System.getProperty("jettra.connection.config.file");
 
         if (JettraStoreServer.getActiveInstance() != null) {
             try {
@@ -65,6 +71,9 @@ public class ActiveNodeValidationShellTest {
         System.setProperty("jettra.nodes.base.dir", tempDir.toAbsolutePath().toString());
         System.setProperty("cluster.config.path", tempClusterFile.toAbsolutePath().toString());
         System.setProperty("jettra.shell.config.file", tempMpFile.toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.dir", tempDir.resolve("conecction").toAbsolutePath().toString());
+        System.setProperty("jettra.shell.connections.file", tempDir.resolve("connections.properties").toAbsolutePath().toString());
+        System.setProperty("jettra.connection.config.file", tempDir.resolve("connection.config").toAbsolutePath().toString());
     }
 
     @AfterAll
@@ -79,6 +88,9 @@ public class ActiveNodeValidationShellTest {
             restoreProp("cluster.config.path", prevClusterProp);
             restoreProp("jettra.shell.config.file", prevMpProp);
             restoreProp("jettra.storage.path", prevStorageProp);
+            restoreProp("jettra.shell.connections.dir", prevConnDirProp);
+            restoreProp("jettra.shell.connections.file", prevConnFileProp);
+            restoreProp("jettra.connection.config.file", prevConnCfgFileProp);
             JettraShellTestCleanup.deleteRecursively(tempDir);
             if (suiteStateBackup != null) {
                 suiteStateBackup.close();

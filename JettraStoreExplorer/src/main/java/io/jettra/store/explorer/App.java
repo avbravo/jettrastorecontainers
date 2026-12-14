@@ -2091,7 +2091,7 @@ public class App {
             String targetDb = form.get("target_db");
             if (uploaded == null || uploaded.bytes() == null || uploaded.bytes().length == 0) {
                 redirect(resp, "/backups?error=true&detail=" + java.net.URLEncoder.encode(
-                        "Debe seleccionar un archivo de respaldo (.jbk, .snap, .json) para restaurar.", StandardCharsets.UTF_8));
+                        "Debe seleccionar un archivo de respaldo (.jettraback) para restaurar.", StandardCharsets.UTF_8));
                 return;
             }
             var res = plugin.restoreBackupFromBytes(uploaded.bytes(), uploaded.fileName(), targetDb);
@@ -2123,15 +2123,19 @@ public class App {
             resp.body("Archivo de respaldo no encontrado para el snapshot '" + (id != null ? id : "") + "'.");
             return;
         }
-        String fileName = "backup_" + snap.getDatabaseName() + "_" + snap.getId() + ".jbk";
+        String fileName = io.jettra.driver.admin.JettrabackCodec.buildFileName(snap.getDatabaseName());
         if (snap.getFilePath() != null && !snap.getFilePath().isBlank()) {
             Path p = JettraStorePlugin.resolveUserPath(snap.getFilePath());
             if (p.getFileName() != null) {
                 fileName = p.getFileName().toString().replace("\"", "");
             }
         }
-        resp.contentType("application/octet-stream");
+        String contentType = io.jettra.driver.admin.JettrabackCodec.isJettrabackFileName(fileName)
+                ? io.jettra.driver.admin.JettrabackCodec.CONTENT_TYPE
+                : "application/octet-stream";
+        resp.contentType(contentType);
         resp.header("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
+        resp.header("X-Jettraback-Filename", fileName);
         resp.header("Cache-Control", "no-cache, no-store, must-revalidate");
         resp.body(bytes);
     }

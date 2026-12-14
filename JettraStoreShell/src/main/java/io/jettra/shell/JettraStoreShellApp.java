@@ -1,6 +1,9 @@
 package io.jettra.shell;
 
 import io.jettra.driver.JettraClient;
+import io.jettra.driver.admin.BackupResult;
+import io.jettra.driver.admin.JettrabackCodec;
+import io.jettra.driver.admin.RestoreResult;
 import io.jettra.driver.listener.JettraPoliceEventListener;
 import io.jettra.driver.migrator.*;
 import io.jettra.driver.version.RecordVersion;
@@ -1904,9 +1907,9 @@ public final class JettraStoreShellApp implements AutoCloseable {
         if (u.startsWith("LOAD SAMPLE "))
             return "Carga una muestra específica (factura, hospital, ambiental)";
         if (u.startsWith("BACKUP DATABASE"))
-            return "Genera copia de respaldo física de la base de datos";
+            return "Genera copia de respaldo compacta .jettraback de la base de datos";
         if (u.startsWith("RESTORE DATABASE"))
-            return "Restaura base de datos a partir de respaldo";
+            return "Restaura base de datos a partir de archivo .jettraback";
         if (u.startsWith("CONNECT "))
             return "Configura endpoint de nodo o carga perfil guardado";
         if (u.startsWith("LOGIN "))
@@ -6757,23 +6760,41 @@ public final class JettraStoreShellApp implements AutoCloseable {
         try {
             String after = command.substring("BACKUP DATABASE".length()).trim();
             String dbName = currentDatabase;
-            String dest = "./data/jettra/backup_" + dbName + "_" + System.currentTimeMillis() + ".snap";
+            String destRaw = null;
             if (!after.isBlank()) {
-                if (after.toUpperCase().contains(" TO ")) {
-                    String[] parts = after.split("(?i)\s+TO\s+");
-                    dbName = cleanQuotes(parts[0].trim());
-                    dest = cleanQuotes(parts[1].trim());
+                if (after.toUpperCase(Locale.ROOT).contains(" TO ")) {
+                    String[] parts = after.split("(?i)\\s+TO\\s+");
+                    if (parts.length > 0 && !parts[0].trim().isBlank()) {
+                        dbName = cleanQuotes(parts[0].trim());
+                    }
+                    if (parts.length > 1 && !parts[1].trim().isBlank()) {
+                        destRaw = cleanQuotes(parts[1].trim());
+                    }
                 } else {
-                    String[] parts = after.split("\s+");
+                    String[] parts = after.split("\\s+");
                     dbName = cleanQuotes(parts[0]);
-                    if (parts.length > 1)
-                        dest = cleanQuotes(parts[1]);
+                    if (parts.length > 1) {
+                        destRaw = cleanQuotes(parts[1]);
+                    }
                 }
             }
-            JettraDatabase db = client.getDatabase(dbName);
-            var meta = BackupManager.backupDatabase(db, Path.of(dest));
-            return String.format("[SUCCESS] Respaldo de '%s' completado en '%s'. Tamaño: %d bytes (CRC32: %d).",
-                    meta.databaseName(), dest, meta.sizeBytes(), meta.checksum());
+            Path targetPath;
+            if (destRaw == null || destRaw.isBlank()) {
+                targetPath = Path.of("./data/jettra", JettrabackCodec.buildFileName(dbName));
+            } else {
+                Path resolved = JettrabackCodec.resolveUserPath(destRaw);
+                if (destRaw.endsWith("/") || destRaw.endsWith("\\") || Files.isDirectory(resolved)) {
+                    targetPath = resolved.resolve(JettrabackCodec.buildFileName(dbName));
+                } else {
+                    targetPath = JettrabackCodec.ensureJettrabackExtension(resolved, dbName);
+                }
+            }
+            BackupResult res = client.admin().backupDatabase(dbName, targetPath);
+            if (!res.isSuccess()) {
+                return "[ERROR] Error al crear respaldo: " + res.message();
+            }
+            return String.format("[SUCCESS] Respaldo .jettraback de '%s' completado en '%s'. Tamaño: %d bytes (%d ms). %s",
+                    dbName, res.snapshotPath(), res.sizeBytes(), res.durationMs(), res.message());
         } catch (Exception e) {
             return "[ERROR] Error al crear respaldo: " + e.getMessage();
         }
@@ -6783,22 +6804,42 @@ public final class JettraStoreShellApp implements AutoCloseable {
         try {
             String after = command.substring("RESTORE DATABASE".length()).trim();
             Path snap;
-            String targetDb;
-            if (after.toUpperCase().contains(" FROM ")) {
-                String[] parts = after.split("(?i)\s+FROM\s+");
+            String targetDb = null;
+            if (after.toUpperCase(Locale.ROOT).startsWith("FROM ")) {
+                String pathPart = after.substring("FROM ".length()).trim();
+                snap = JettrabackCodec.resolveUserPath(cleanQuotes(pathPart));
+            } else if (after.toUpperCase(Locale.ROOT).contains(" FROM ")) {
+                String[] parts = after.split("(?i)\\s+FROM\\s+");
                 targetDb = cleanQuotes(parts[0].trim());
-                snap = Path.of(cleanQuotes(parts[1].trim()));
+                snap = JettrabackCodec.resolveUserPath(cleanQuotes(parts[1].trim()));
             } else {
-                String[] parts = after.split("\s+");
-                if (parts.length < 2)
-                    return "[ERROR] Uso: RESTORE DATABASE <archivo.snap> <nombreBaseDatosDestino> o RESTORE DATABASE <db> FROM '<archivo.snap>'";
-                snap = Path.of(cleanQuotes(parts[0]));
+                String[] parts = after.split("\\s+");
+                if (parts.length < 2) {
+                    return "[ERROR] Uso: RESTORE DATABASE <archivo.jettraback> <nombreBaseDatosDestino> o RESTORE DATABASE <db> FROM '<archivo.jettraback>'";
+                }
+                snap = JettrabackCodec.resolveUserPath(cleanQuotes(parts[0]));
                 targetDb = cleanQuotes(parts[1]);
             }
-            JettraDatabase db = client.getDatabase(targetDb);
-            boolean ok = BackupManager.restoreDatabase(snap, db);
-            return ok ? String.format("[SUCCESS] Snapshot '%s' restaurado en base de datos '%s'.", snap, targetDb)
-                    : "[ERROR] Falló la restauración del snapshot.";
+            if (!Files.isRegularFile(snap)) {
+                return "[ERROR] El archivo de respaldo no existe: " + snap;
+            }
+            byte[] raw = Files.readAllBytes(snap);
+            if (!JettrabackCodec.isJettrabackFileName(snap.getFileName().toString()) && !JettrabackCodec.hasValidMagic(raw)) {
+                return "[ERROR] Formato no soportado en '" + snap.getFileName()
+                        + "'. La restauración requiere un archivo de respaldo con extensión .jettraback válido (cabecera JTBK0001).";
+            }
+            if (targetDb == null || targetDb.isBlank()) {
+                if (JettrabackCodec.hasValidMagic(raw)) {
+                    targetDb = JettrabackCodec.decode(raw).databaseName();
+                } else {
+                    targetDb = currentDatabase;
+                }
+            }
+            RestoreResult res = client.admin().restoreDatabase(targetDb, snap);
+            return res.isSuccess()
+                    ? String.format("[SUCCESS] Respaldo .jettraback '%s' restaurado en base de datos '%s' (%d ms). %s",
+                            snap, targetDb, res.durationMs(), res.message())
+                    : "[ERROR] " + res.message();
         } catch (Exception e) {
             return "[ERROR] Error al restaurar respaldo: " + e.getMessage();
         }
@@ -7730,8 +7771,8 @@ public final class JettraStoreShellApp implements AutoCloseable {
                   count <bucket> / count all                Cuenta registros de un bucket o de toda la BD activa.
                   show samples / INSTALL SAMPLES            Lista o instala las bases de datos de ejemplo estándar.
                   LOAD SAMPLE <nombre_sample_db>            Carga un dataset de ejemplo (p.ej. example_factura_db).
-                  backup database [nombre] [destino]        Genera un snapshot físico .snap de la base de datos.
-                  restore database <archivo> <nombre>       Restaura un snapshot .snap en una base de datos.
+                  backup database [nombre] [destino]        Genera un respaldo compacto .jettraback de la base de datos.
+                  restore database <archivo.jettraback> <db> Restaura un archivo .jettraback en una base de datos.
 
                 4. CONSULTAS POLÍGLOTAS (JETTRAQL, JETTRASQL) Y ALMACENAMIENTO:
                   JQL FROM <col> [WHERE campo = valor]      Consulta declarativa multimodelo sobre documentos.

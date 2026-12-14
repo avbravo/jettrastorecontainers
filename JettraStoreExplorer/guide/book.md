@@ -1015,3 +1015,19 @@ El acceso a la pestaña superior **"💻 Consola SQL"** (`#topbar-query-console-
    - `JettraStorePlugin` lee `_version` con `JettraDatabase.extractDocumentVersion(doc)`, reconstruye el `summary` actualizado y sincroniza el historial real desde `JettraClient.getVersionHistory(...)` mediante `EngineRecordInfo.syncFromStore(...)`.
    - `updateRecord` y `restoreRecordVersion` estampan `_version` y `_updatedAt` en la trama Raft `TYPE_PUT_DOCUMENT` enviada al `PRIMARY`.
    - Verificado con `JettraTest` en `VersionIncrementRf05ExplorerTest`.
+
+---
+
+## Soporte del Formato Compacto `.jettraback` y Barras de Progreso en `/backups` (RF-33)
+
+1. **Generación y Descarga `.jettraback` (`JettraStorePlugin`, `App`):**
+   - `JettraStorePlugin.createBackup(...)` codifica todos los buckets, esquemas (`StructureType` y `AttributeRule`), índices y registros mediante `JettrabackCodec` (`io.jettra.driver.admin.JettrabackCodec`: cabecera mágica `JTBK0001` + representación tabular columnar + GZIP) con extensión **`.jettraback`** y convención `<base-de-dato><yyyyMMddHHmmss>.jettraback`.
+   - `GET /backups/download?id=...` entrega el archivo con `Content-Type: application/x-jettraback`, `Content-Disposition: attachment; filename="<archivo>.jettraback"` y cabecera `X-Jettraback-Filename`.
+   - `resolveUserPath(...)` delega en `JettrabackCodec.resolveUserPath(...)` soportando tanto `~` como `$HOME`.
+2. **Detección, Exploración de Directorios y Restauración Interoperable:**
+   - `loadSnapshotsFromDirectory(...)` y `listBackupFilesInDirectory(...)` detectan automáticamente archivos `.jettraback` (leyendo metadatos directamente desde `JettrabackCodec.decode(...)` aun sin archivo `.meta.json` sidecar) manteniendo compatibilidad con respaldos heredados (`.jbk`, `.snap`, `.jettra`, `.json`).
+   - `restoreBackupFromFile(...)` y `restoreBackupFromBytes(...)` detectan la firma `JTBK0001` y restauran base de datos, modo de almacenamiento, esquemas, índices y registros tanto de archivos generados por **JettraStoreExplorer** / **JettraStoreDriver** / **JettraStoreShell** como de archivos `.jettraback` exportados por aplicaciones **JettraServer** (`saseipback`).
+3. **Interfaz Web JettraFlux (`BackupFluxView`):**
+   - Actualiza botones, textos, selector `FileUpload` (`accept=".jettraback,.jbk,.snap,.json,.gz,.jettra"`) y placeholders al formato `.jettraback`, incorporando barras de progreso accesibles (`role="progressbar"`, `#explorer-backup-progress` y `#explorer-restore-progress`) durante generación y restauración.
+4. **Verificación (`JettraTestRunner`):**
+   - `JettraStoreExplorerTest.testBackupDownloadAndRestoreFromDirectoryAndUpload` verifica la UI `/backups` (`.jettraback` y barras de progreso), descarga `application/x-jettraback` con cabecera `JTBK0001`, detección y restauración desde directorio, restauración por subida multipart `.jettraback` e interoperabilidad con archivos `.jettraback` generados sin bloque `m`.

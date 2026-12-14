@@ -3337,3 +3337,24 @@ Cuando **JettraStoreShell** se conecta a un servidor o clúster remoto (`CONNECT
    - El canal en vivo (`registerClusterConfigSyncListener`) procesa eventos de bases de datos, buckets, índices, registros y transferencia de usuarios para refrescar el estado en tiempo real ante paradas, reinicios y *failover*.
 2. **Administración sincronizada de usuarios y roles:**
    - Los comandos `show users`, `show grants for <user>`, `create user`, `drop user`, `alter user`, `grant` y `revoke` se sincronizan directamente con el nodo `PRIMARY` vigente mediante `/api/v1/cluster/users` (`JettraClient`), garantizando su replicación hacia todos los `SECONDARY` y visibilidad inmediata en **JettraStoreExplorer**.
+
+---
+
+## Respaldo y Restauración en Formato Compacto `.jettraback` (RF-33)
+
+1. **Comando `BACKUP DATABASE` (generación `.jettraback`):**
+   - Sintaxis soportada:
+     - `BACKUP DATABASE` (respalda la base activa en `./data/jettra/<db><yyyyMMddHHmmss>.jettraback`)
+     - `BACKUP DATABASE <nombre_db> TO '<directorio_o_archivo.jettraback>'`
+     - `BACKUP DATABASE <nombre_db> <directorio_o_archivo.jettraback>`
+   - Expande automáticamente `~` y `$HOME` en la ruta de destino. Si se indica un directorio, genera `<nombre_db><yyyyMMddHHmmss>.jettraback` dentro de él; si se indica una ruta de archivo sin extensión `.jettraback`, asegura automáticamente la extensión `.jettraback`.
+   - Utiliza `JettraClient.admin().backupDatabase(...)` (`JettrabackCodec`: cabecera `JTBK0001` + tabla columnar + GZIP) e informa tamaño final en bytes, duración en ms, buckets, registros y porcentaje de ahorro.
+2. **Comando `RESTORE DATABASE` (restauración desde `.jettraback`):**
+   - Sintaxis soportada:
+     - `RESTORE DATABASE <nombre_db_destino> FROM '<archivo.jettraback>'`
+     - `RESTORE DATABASE FROM '<archivo.jettraback>'` (auto-detecta el nombre de la base desde la cabecera del `.jettraback`)
+     - `RESTORE DATABASE <archivo.jettraback> <nombre_db_destino>`
+   - Valida existencia del archivo, extensión `.jettraback` y cabecera `JTBK0001`, rechazando formatos no soportados con mensaje claro de error.
+   - Restaura esquemas, índices y registros completos, siendo 100% interoperable con respaldos `.jettraback` creados desde **JettraStoreDriver**, **JettraStoreExplorer** y aplicaciones **JettraServer**.
+3. **Verificación (`JettraTestRunner`):**
+   - `JettraStoreShellTest.testShellBackupRestore` valida `BACKUP DATABASE ... TO '...jettraback'`, cabecera `JTBK0001`, restauración completa de registros hacia una nueva base de datos con `RESTORE DATABASE ... FROM '...jettraback'` y rechazo de archivos `.json` inválidos.

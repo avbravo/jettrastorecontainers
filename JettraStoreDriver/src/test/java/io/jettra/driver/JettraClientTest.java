@@ -2,6 +2,7 @@ package io.jettra.driver;
 
 import io.jettra.driver.admin.BackupOptions;
 import io.jettra.driver.admin.BackupResult;
+import io.jettra.driver.admin.JettrabackCodec;
 import io.jettra.driver.admin.RestoreResult;
 import io.jettra.driver.config.JettraClientConfig;
 import io.jettra.driver.listener.JettraPoliceEventListener;
@@ -132,10 +133,12 @@ public class JettraClientTest {
             JettraDatabase db = client.getDatabase("analytics_db");
             db.getDocumentEngine("metrics").insert("m1", Map.of("cpu", 15.4));
 
-            Path backupPath = Files.createTempFile("driver_bak", ".jettra_bak");
+            Path backupPath = Files.createTempFile("driver_bak", ".jettraback");
             var backupRes = client.admin().backupDatabase(db, backupPath);
             assertTrue(backupRes.success());
             assertTrue(backupRes.durationMs() >= 0);
+            byte[] raw = Files.readAllBytes(backupPath);
+            assertTrue(JettrabackCodec.hasValidMagic(raw), "El respaldo debe tener cabecera JTBK0001 (.jettraback)");
 
             var restoreRes = client.admin().restoreDatabase(backupPath, db);
             assertTrue(restoreRes.success());
@@ -351,7 +354,7 @@ public class JettraClientTest {
             Path backupDir = Files.createTempDirectory("driver_backup_test");
             BackupOptions options = BackupOptions.builder()
                 .targetDirectory(backupDir.toString())
-                .compress(false)
+                .compress(true)
                 .includeSecondaryIndexes(true)
                 .build();
 
@@ -360,14 +363,30 @@ public class JettraClientTest {
             assertTrue(backupRes.success());
             assertNotNull(backupRes.snapshotPath());
             assertTrue(backupRes.durationMs() >= 0);
-            assertTrue(Files.exists(Path.of(backupRes.snapshotPath())));
+            Path snapPath = Path.of(backupRes.snapshotPath());
+            assertTrue(Files.exists(snapPath));
+            assertTrue(snapPath.getFileName().toString().matches("^corporate_db\\d{14}\\.jettraback$"),
+                    "El archivo generado debe tener sintaxis <db><yyyyMMddHHmmss>.jettraback: " + snapPath.getFileName());
+            byte[] encodedBytes = Files.readAllBytes(snapPath);
+            assertTrue(JettrabackCodec.hasValidMagic(encodedBytes), "Debe iniciar con cabecera mágica JTBK0001");
+            assertEquals(1, client.admin().listJettrabackFiles(backupDir).size());
 
-            RestoreResult restoreRes = client.admin().restoreDatabase("corporate_db", backupRes.snapshotPath());
+            // Restaurar en una nueva BD destino y verificar integridad del documento
+            RestoreResult restoreRes = client.admin().restoreDatabase("corporate_restored_db", backupRes.snapshotPath());
             assertTrue(restoreRes.isSuccess());
             assertTrue(restoreRes.success());
             assertTrue(restoreRes.durationMs() >= 0);
+            var restoredRecs = client.findAllBucketRecords("corporate_restored_db", "contracts");
+            assertFalse(restoredRecs.isEmpty(), "Los registros de contracts deben restaurarse desde .jettraback");
 
-            Files.deleteIfExists(Path.of(backupRes.snapshotPath()));
+            // Rechazar archivo inválido no-.jettraback
+            Path invalidFile = backupDir.resolve("invalido.txt");
+            Files.writeString(invalidFile, "contenido no valido");
+            RestoreResult invalidRes = client.admin().restoreDatabase("corporate_db", invalidFile);
+            assertFalse(invalidRes.isSuccess(), "Un archivo no-.jettraback inválido debe ser rechazado");
+
+            Files.deleteIfExists(invalidFile);
+            Files.deleteIfExists(snapPath);
             Files.deleteIfExists(backupDir);
         }
     }

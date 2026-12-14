@@ -3698,7 +3698,7 @@ public class JettraStoreExplorerTest {
         }
 
         @Test
-        @DisplayName("RF-51: Backup descargable (.jbk) y Restauración desde directorio y archivo subido")
+        @DisplayName("RF-51 / RF-33: Backup descargable (.jettraback) y Restauración desde directorio y archivo subido")
         public void testBackupDownloadAndRestoreFromDirectoryAndUpload() throws Exception {
                 ensureSharedServer();
                 JettraStorePlugin plugin = JettraStorePlugin.getInstance();
@@ -3707,6 +3707,7 @@ public class JettraStoreExplorerTest {
                 System.setProperty("jettra.backups.dir", tempBackupDir.toAbsolutePath().toString());
                 String dbName = "bkp_verify_db";
                 String uploadedDb = "bkp_uploaded_db";
+                String interopDb = "bkp_interop_db";
                 try {
                         plugin.createDatabase(dbName, "Base para prueba de backup/restore");
                         plugin.addBucket(dbName, "Clientes", "DOCUMENT", "Clientes de prueba", "DEFINED",
@@ -3715,9 +3716,18 @@ public class JettraStoreExplorerTest {
                                         new java.util.LinkedHashMap<>(java.util.Map.of("nombre", "Empresa Alpha")));
                         plugin.syncDatabaseContentsFromDriver(dbName);
 
-                        // 1. Generar Backup en el directorio temporal
+                        // 0. Verificar UI /backups con soporte .jettraback y progress bars
+                        HttpResponse<String> viewRes = get("/backups");
+                        JettraAssert.assertEquals(200, viewRes.statusCode(), "GET /backups debe responder 200");
+                        JettraAssert.assertTrue(viewRes.body().contains(".jettraback"),
+                                        "La vista /backups debe anunciar el formato .jettraback");
+                        JettraAssert.assertTrue(viewRes.body().contains("explorer-backup-progress")
+                                        && viewRes.body().contains("explorer-restore-progress"),
+                                        "La vista /backups debe incluir barras de progreso");
+
+                        // 1. Generar Backup en el directorio temporal (.jettraback)
                         String formCreate = "action=create&db_name=" + dbName
-                                        + "&algo=ZSTD_SIMD&path="
+                                        + "&algo=JETTRABACK_GZIP&path="
                                         + java.net.URLEncoder.encode(tempBackupDir.toAbsolutePath().toString(),
                                                         java.nio.charset.StandardCharsets.UTF_8);
                         HttpResponse<String> createRes = post("/backups", formCreate);
@@ -3733,17 +3743,20 @@ public class JettraStoreExplorerTest {
                         }
                         downloadId = java.net.URLDecoder.decode(downloadId, java.nio.charset.StandardCharsets.UTF_8);
 
-                        // 2. Descargar el archivo de respaldo (.jbk)
+                        // 2. Descargar el archivo de respaldo (.jettraback)
                         HttpResponse<byte[]> dlRes = getBytes("/backups/download?id="
                                         + java.net.URLEncoder.encode(downloadId, java.nio.charset.StandardCharsets.UTF_8));
                         JettraAssert.assertEquals(200, dlRes.statusCode(),
                                         "GET /backups/download debe responder HTTP 200");
                         String contentDisp = dlRes.headers().firstValue("Content-Disposition").orElse("");
-                        JettraAssert.assertTrue(contentDisp.contains("attachment") && contentDisp.contains(".jbk"),
-                                        "Debe enviar Content-Disposition attachment con archivo .jbk");
+                        JettraAssert.assertTrue(contentDisp.contains("attachment") && contentDisp.contains(".jettraback"),
+                                        "Debe enviar Content-Disposition attachment con archivo .jettraback: " + contentDisp);
+                        String contentType = dlRes.headers().firstValue("Content-Type").orElse("");
+                        JettraAssert.assertTrue(contentType.contains("application/x-jettraback"),
+                                        "Debe enviar Content-Type application/x-jettraback: " + contentType);
                         byte[] backupBytes = dlRes.body();
-                        JettraAssert.assertTrue(backupBytes != null && backupBytes.length > 20,
-                                        "El archivo de respaldo descargado debe contener bytes válidos");
+                        JettraAssert.assertTrue(io.jettra.driver.admin.JettrabackCodec.hasValidMagic(backupBytes),
+                                        "El archivo descargado debe tener cabecera mágica JTBK0001 (.jettraback)");
 
                         // 3. Eliminar BD y explorar el directorio para restaurar desde ruta
                         plugin.deleteDatabase(dbName);
@@ -3758,8 +3771,10 @@ public class JettraStoreExplorerTest {
 
                         var filesInDir = plugin.listBackupFilesInDirectory(tempBackupDir.toAbsolutePath().toString());
                         JettraAssert.assertFalse(filesInDir.isEmpty(),
-                                        "Debe detectar el archivo .jbk en el directorio");
+                                        "Debe detectar el archivo .jettraback en el directorio");
                         String selectedPath = filesInDir.get(0).fullPath();
+                        JettraAssert.assertTrue(selectedPath.endsWith(".jettraback"),
+                                        "El archivo detectado debe terminar en .jettraback: " + selectedPath);
 
                         HttpResponse<String> restorePathRes = post("/backups",
                                         "action=restore_path&selected_file="
@@ -3774,22 +3789,35 @@ public class JettraStoreExplorerTest {
                         JettraAssert.assertFalse(restoredRecords.isEmpty(),
                                         "Los registros del bucket Clientes deben restaurarse");
 
-                        // 4. Restaurar mediante subida multipart de archivo (.jbk) en otra BD destino
+                        // 4. Restaurar mediante subida multipart de archivo (.jettraback) en otra BD destino
                         java.util.Map<String, String> uploadFields = new java.util.LinkedHashMap<>();
                         uploadFields.put("action", "restore_upload");
                         uploadFields.put("target_db", uploadedDb);
                         HttpResponse<String> restoreUploadRes = postMultipart("/backups", uploadFields,
-                                        "backup_file", "respaldo_cliente.jbk", backupBytes);
+                                        "backup_file", "respaldo_cliente.jettraback", backupBytes);
                         JettraAssert.assertEquals(302, restoreUploadRes.statusCode(),
                                         "POST /backups restore_upload multipart debe redirigir");
                         JettraAssert.assertTrue(plugin.getDatabaseNames().contains(uploadedDb),
-                                        "La base '" + uploadedDb + "' debe haberse creado tras subir archivo .jbk");
+                                        "La base '" + uploadedDb + "' debe haberse creado tras subir archivo .jettraback");
                         var uploadedRecords = plugin.getDriverClient().findAllBucketRecords(uploadedDb, "Clientes");
                         JettraAssert.assertFalse(uploadedRecords.isEmpty(),
-                                        "Los registros subidos en el archivo .jbk deben existir en la BD restaurada");
+                                        "Los registros subidos en el archivo .jettraback deben existir en la BD restaurada");
+
+                        // 5. Interoperabilidad: restaurar .jettraback generado sin bloque 'm' (como saseipback/Driver)
+                        var simpleBuckets = new java.util.LinkedHashMap<String, java.util.List<java.util.Map<String, Object>>>();
+                        simpleBuckets.put("paises", java.util.List.of(
+                                        new java.util.LinkedHashMap<>(java.util.Map.of("_id", "PA", "nombre", "Panamá"))));
+                        byte[] interopBytes = io.jettra.driver.admin.JettrabackCodec
+                                        .encode(interopDb, "saseip.admin", "OFF-HEAP", null, simpleBuckets).bytes();
+                        var interopRes = plugin.restoreBackupFromBytes(interopBytes, "saseip_lsema_db20261214154500.jettraback", interopDb);
+                        JettraAssert.assertTrue(interopRes.success(),
+                                        "Debe restaurar archivos .jettraback interoperables: " + interopRes.message());
+                        JettraAssert.assertFalse(plugin.getDriverClient().findAllBucketRecords(interopDb, "paises").isEmpty(),
+                                        "El bucket 'paises' del .jettraback interoperable debe restaurarse");
                 } finally {
                         plugin.deleteDatabase(dbName);
                         plugin.deleteDatabase(uploadedDb);
+                        plugin.deleteDatabase(interopDb);
                         if (prevBackupProp == null) {
                                 System.clearProperty("jettra.backups.dir");
                         } else {

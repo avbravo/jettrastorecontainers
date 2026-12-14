@@ -455,21 +455,35 @@ public class JettraStoreShellTest {
     }
 
     @Test
-    @DisplayName("Debe ejecutar comando BACKUP DATABASE y RESTORE DATABASE desde el shell")
+    @DisplayName("RF-33: Debe ejecutar comando BACKUP DATABASE y RESTORE DATABASE en formato .jettraback desde el shell")
     public void testShellBackupRestore() throws IOException {
         try (JettraClient client = JettraClient.connect("127.0.0.1", sharedGrpcPort, "admin", "admin-jettra")) {
             JettraStoreShellApp shell = new JettraStoreShellApp(client);
             shell.executeCommand("INSTALL SAMPLES");
 
-            Path tempBackup = Files.createTempFile("shell_backup", ".jettra_bak");
+            Path tempBackup = Files.createTempFile("shell_backup", ".jettraback");
             String backupOutput = shell
                     .executeCommand("BACKUP DATABASE example_factura_db TO '" + tempBackup.toAbsolutePath() + "'");
             assertTrue(backupOutput.contains("[SUCCESS]"));
+            assertTrue(backupOutput.contains(".jettraback"), "Salida debe confirmar formato .jettraback: " + backupOutput);
+            byte[] rawBytes = Files.readAllBytes(tempBackup);
+            assertTrue(io.jettra.driver.admin.JettrabackCodec.hasValidMagic(rawBytes),
+                    "El respaldo generado por el shell debe tener cabecera JTBK0001");
 
             String restoreOutput = shell
-                    .executeCommand("RESTORE DATABASE example_factura_db FROM '" + tempBackup.toAbsolutePath() + "'");
-            assertTrue(restoreOutput.contains("[SUCCESS]"));
+                    .executeCommand("RESTORE DATABASE example_factura_restored_db FROM '" + tempBackup.toAbsolutePath() + "'");
+            assertTrue(restoreOutput.contains("[SUCCESS]"), "Restauración .jettraback debe ser exitosa: " + restoreOutput);
+            assertFalse(client.findAllBucketRecords("example_factura_restored_db", "clientes").isEmpty(),
+                    "Los registros deben existir en la BD restaurada desde .jettraback");
 
+            // Rechazar archivo no-.jettraback inválido
+            Path badJson = Files.createTempFile("invalid_backup", ".json");
+            Files.writeString(badJson, "{\"invalid\":true}");
+            String badRestore = shell.executeCommand("RESTORE DATABASE example_factura_db FROM '" + badJson.toAbsolutePath() + "'");
+            assertTrue(badRestore.contains("[ERROR]") && badRestore.contains(".jettraback"),
+                    "Debe rechazar archivos no-.jettraback: " + badRestore);
+
+            Files.deleteIfExists(badJson);
             Files.deleteIfExists(tempBackup);
         }
     }

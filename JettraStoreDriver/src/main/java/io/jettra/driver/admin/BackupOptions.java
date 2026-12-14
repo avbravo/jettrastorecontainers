@@ -23,7 +23,7 @@ public record BackupOptions(
 
     public static final class Builder {
         private String targetDirectory = "./backup";
-        private boolean compress = false;
+        private boolean compress = true;
         private boolean includeSecondaryIndexes = true;
 
         public Builder targetDirectory(String targetDirectory) {
